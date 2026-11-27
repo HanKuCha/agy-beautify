@@ -4,9 +4,11 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBeautifyInjector } from './injector.mjs';
 import { openTargetWithDefaultApp, openTerminalInFolder, revealInFileManager } from './path_utils.mjs';
+import { createProxyBridge } from './proxy_bridge.mjs';
 import {
   createSettingsStore,
   deleteCustomWallpaper,
+  getConfigDir,
   getPresetPatch,
   importWallpaperFromLocalPath,
   listWallpapers,
@@ -104,6 +106,11 @@ const updater = createPluginUpdater({
   },
 });
 
+const proxyBridge = createProxyBridge({
+  configDir: getConfigDir(),
+  getSettings: () => settingsStore.read(),
+});
+
 function bumpAckRev(payload) {
   const r = Number(payload?.clientRev);
   if (Number.isInteger(r) && r > ackClientRev) ackClientRev = r;
@@ -132,6 +139,67 @@ function getWallpaperCatalogForPage() {
 function handleInvoke(payload = {}) {
   const { action, raw } = payload;
 
+  // Built-in No-TUN Proxy Bridge Actions (from Quick Studio / Page)
+  if (action === 'proxyToggle') {
+    const cur = settingsStore.read();
+    const enable = typeof payload.enabled === 'boolean' ? payload.enabled : !cur.noTunEnabled;
+    const next = settingsStore.update({
+      noTunEnabled: enable,
+      noTunShortcutBootstrapped: true,
+      ...(enable ? { noTunNoticeDismissed: false } : {}),
+    });
+    return proxyBridge.applySettings(next).then(res => {
+      sidecarRev++;
+      void injectorRef?.tick();
+      if (!res.ok) return { message: `免 TUN 代理配置失败：${res.error}`, isError: true };
+      if (!enable) return { message: '已关闭免 TUN 代理，并还原原有快捷方式与环境变量', isError: false };
+      const px = res.status?.effectiveProxy?.url || '系统代理';
+      const hasDesk = Boolean(res.status?.desktopShortcut);
+      return {
+        message: res.status?.running?.injected
+          ? `免 TUN 代理已开启 (${px})${hasDesk ? ' · 桌面已生成「Antigravity (免 TUN)」图标' : ''}`
+          : `✓ 免 TUN 已开启 (${px})！${hasDesk ? '已在桌面生成「Antigravity (免 TUN)」快捷方式，以后双击它或点「重启生效」即可关 TUN' : '重启 Antigravity 后即可关闭 TUN 模式'}`,
+        isError: false,
+      };
+    });
+  }
+  if (action === 'proxyEnsureDesktop') {
+    const next = settingsStore.update({ noTunShortcutBootstrapped: true });
+    return proxyBridge.ensureDesktopShortcut(next).then(res => {
+      sidecarRev++;
+      void injectorRef?.tick();
+      if (!res.ok) return { message: `生成桌面快捷方式失败：${res.error}`, isError: true };
+      return {
+        message: '✓ 已在桌面生成「Antigravity (免 TUN)」快捷方式，关闭 TUN 后双击该图标即可启动',
+        isError: false,
+      };
+    });
+  }
+  if (action === 'proxyDismissNotice') {
+    bumpAckRev(payload);
+    settingsStore.update({ noTunNoticeDismissed: true });
+    sidecarRev++;
+    void injectorRef?.tick();
+    return { ok: true, silent: true };
+  }
+  if (action === 'proxyTest') {
+    return proxyBridge.testConnectivity(payload.proxyUrl || '').then(res => {
+      if (!res.ok) return { message: `代理测试失败：${res.error}`, isError: true };
+      const detail = res.rttMs ? `往返 ${res.rttMs}ms · 首次建连 ${res.latencyMs}ms` : `${res.latencyMs}ms`;
+      return {
+        message: `✓ HTTP 代理直通正常 (${res.proxyUrl} · ${detail})，可安全关闭 TUN 模式`,
+        isError: false,
+      };
+    });
+  }
+  if (action === 'proxyRestart') {
+    const next = settingsStore.update({ noTunEnabled: true });
+    return proxyBridge.restartIntoNoTun(next).then(res => ({
+      message: res.ok ? res.message : `重启失败：${res.error}`,
+      isError: !res.ok,
+    }));
+  }
+
   // Built-in GitHub Release Updater Actions
   if (action === 'checkUpdate') {
     return updater.checkForUpdate({ force: true }).then(st => {
@@ -149,6 +217,10 @@ function handleInvoke(payload = {}) {
   }
 
   // Quick Studio & In-Page Settings Actions
+  if (action === 'refreshTelemetry') {
+    void injectorRef?.tick();
+    return { ok: true, silent: true };
+  }
   if (action === 'refreshDashboard') {
     readUsageCached(true);
     void injectorRef?.tick();
@@ -242,6 +314,7 @@ if (isMain) {
       quotas: await telemetryEngine.fetchQuota(),
       dashboard: readUsageCached(false),
       update: updater.getState(),
+      proxy: await proxyBridge.getStatus({ force: false }),
     }),
     onInvoke: handleInvoke,
     onStatus: s => { lastStatus = s; },
@@ -287,7 +360,60 @@ if (isMain) {
         quotas: await telemetryEngine.fetchQuota(),
         usage: data?.includeUsage ? readUsageCached(false) : cachedUsage,
         update: updater.getState(),
+        proxy: await proxyBridge.getStatus({ force: Boolean(data?.forceProxy) }),
       };
+    }, 'POST');
+
+    app.api('/api/proxy/status', async data => ({
+      ok: true,
+      proxy: await proxyBridge.getStatus({ force: data?.force !== false }),
+    }), 'POST');
+
+    app.api('/api/proxy/apply', async data => {
+      const patch = {};
+      if (typeof data?.noTunEnabled === 'boolean') patch.noTunEnabled = data.noTunEnabled;
+      if (data?.noTunSource === 'auto' || data?.noTunSource === 'manual') patch.noTunSource = data.noTunSource;
+      if (typeof data?.noTunProxyUrl === 'string') patch.noTunProxyUrl = data.noTunProxyUrl;
+      if (typeof data?.noTunNoProxy === 'string') patch.noTunNoProxy = data.noTunNoProxy;
+      if (typeof data?.noTunSyncShortcuts === 'boolean') patch.noTunSyncShortcuts = data.noTunSyncShortcuts;
+      if (typeof data?.noTunSyncUserEnv === 'boolean') patch.noTunSyncUserEnv = data.noTunSyncUserEnv;
+      const next = settingsStore.update(patch);
+      const res = await proxyBridge.applySettings(next);
+      sidecarRev++;
+      void injector.tick();
+      return { ...res, settings: next };
+    }, 'POST');
+
+    app.api('/api/proxy/restore', async () => {
+      const next = settingsStore.update({
+        noTunEnabled: false,
+        noTunSyncUserEnv: false,
+        noTunShortcutBootstrapped: true,
+        noTunNoticeDismissed: true,
+      });
+      const res = await proxyBridge.applySettings(next);
+      sidecarRev++;
+      void injector.tick();
+      return { ...res, settings: next };
+    }, 'POST');
+
+    app.api('/api/proxy/desktop-shortcut', async () => {
+      const next = settingsStore.update({ noTunShortcutBootstrapped: true });
+      const res = await proxyBridge.ensureDesktopShortcut(next);
+      sidecarRev++;
+      void injector.tick();
+      return { ...res, settings: next };
+    }, 'POST');
+
+    app.api('/api/proxy/test', async data => {
+      return await proxyBridge.testConnectivity(data?.proxyUrl || '');
+    }, 'POST');
+
+    app.api('/api/proxy/restart', async () => {
+      const next = settingsStore.update({ noTunEnabled: true });
+      sidecarRev++;
+      void injector.tick();
+      return await proxyBridge.restartIntoNoTun(next);
     }, 'POST');
 
     app.api('/api/update/check', async data => {
@@ -377,6 +503,7 @@ if (isMain) {
     if (stopping) return;
     stopping = true;
     clearTimeout(initUpdateTimer);
+    clearTimeout(initShortcutTimer);
     clearInterval(periodicUpdateTimer);
     stopWatching();
     console.log('[agy-beautify] stopping:', reason);
@@ -384,6 +511,24 @@ if (isMain) {
     finally { process.exit(0); }
   };
   triggerShutdown = reason => { void shutdown(reason); };
+
+  // First-run Windows / macOS convenience: automatically prepare the non-invasive Desktop
+  // "Antigravity (免 TUN).lnk" (Windows) / "Antigravity (免 TUN).app" (macOS) launcher once
+  // (never modifies existing official shortcuts unless user opts in, and never recreates if user later deletes/restores it).
+  const initShortcutTimer = setTimeout(async () => {
+    if (process.platform !== 'win32' && process.platform !== 'darwin') return;
+    const cur = settingsStore.read();
+    if (cur.noTunShortcutBootstrapped) return;
+    try {
+      const res = await proxyBridge.ensureDesktopShortcut(cur);
+      settingsStore.update({ noTunShortcutBootstrapped: true });
+      if (res?.ok && res.desktopShortcut) {
+        sidecarRev++;
+        void injector.tick();
+      }
+    } catch {}
+  }, 1500);
+  initShortcutTimer.unref?.();
 
   // Passive background check on startup (10s delay) & every 6 hours when enabled
   const runAutoUpdateCheck = () => {

@@ -153,6 +153,13 @@ async function resolveLatestViaRedirect(owner, repo, timeoutMs = 10_000) {
         { env: { ...process.env, AGY_URL: latestWebUrl }, timeout: timeoutMs + 4000, windowsHide: true },
       );
       finalUrl = stdout.trim();
+    } else {
+      const { stdout } = await execFileAsync(
+        'curl',
+        ['-fsSL', '-o', '/dev/null', '-w', '%{url_effective}', '--max-time', '12', '-H', 'User-Agent: agy-beautify-updater', latestWebUrl],
+        { timeout: timeoutMs + 4000 },
+      );
+      finalUrl = stdout.trim();
     }
   }
   const m = /\/releases\/tag\/([^/?#]+)/i.exec(finalUrl);

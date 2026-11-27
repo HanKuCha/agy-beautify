@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-1.5.0-10b981?style=flat-square" alt="Version 1.5.0" />
+    <img src="https://img.shields.io/badge/Version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
   </p>
@@ -24,11 +24,12 @@
 | --- | --- |
 | **液态玻璃 & 深浅色主题** | `跟随系统 / 浅色 / 深色` 一键切换，自动同步 Windows 原生标题栏窗口控件与深浅色壁纸配对；支持 `液态玻璃 / 轻柔磨砂 / 纯净实体` 三种表面材质与阅读护眼玻璃底板 |
 | **壁纸工作室** | 内置 5 套浅/深双风格壁纸，支持本地选图、拖拽导入、`Ctrl+V` 粘贴截图、本地路径导入与遮罩微调 |
-| **快捷浮窗、重置倒计时 & 自动压缩** | 底栏 `✦ xx% · ↻ XhXXm` 胶囊实时显示上下文占比与配额重置倒计时；点开即可实时切换样式、查看 5 小时/周额度与重置时间，并内置手动 `/compact` 与 **可拖拽阈值进度条（40%–95%）** |
+| **快捷浮窗、左下角状态卡 & 自动压缩** | 左侧栏「设置」上方固定**左下角状态卡片**（支持一键折叠），常驻展示当前上下文占比、可拖拽自动压缩阈值进度条、`⚡ 立即压缩` 按钮与 `5 小时 / 周额度` 实时重置倒计时（支持 `Gemini / Claude` 池切换），压缩完成后立即更新占比；底栏 `✦ xx% · ↻ XhXXm` 胶囊点开可实时切换样式与查看用量 |
 | **Gemini 星尘模型滑条** | 自动屏蔽原生冗长下拉菜单，在输入框上方悬浮流动星尘滑条切思考强度，支持一键切模型家族与 `⚡` 加速（`Shift+点击` 开原生菜单） |
 | **左侧全屏「Token 与美元监控台」** | 分「总览 / 工具与耗时 / 全部会话」三视图，展示总 Token、美元、缓存节省、14 天趋势、Token/耗时环形图、20 周热力图、实时配额与重置时间、工具/命令/技能排行与可搜索会话卡片 |
 | **自动中文汉化 & 右键文件定位** | 开箱即用简体中文界面（跳过对话正文与代码块）；对话内任意文件右键支持打开所在文件夹、默认程序打开、复制路径与在终端打开目录 |
 | **一键在线检测与热更新** | 自动检测 GitHub 最新 Release；发现新版本后在浮窗、监控台与侧边栏轻提示，支持 SHA-256 校验、一键原子覆盖与免重启热重载（完整保留个人设置与自定义壁纸） |
+| **免 TUN 代理助手（v1.6.0 新增）** | **首次启用自动在桌面生成 `Antigravity (免 TUN).lnk` 快捷方式并弹出引导提示**：仅需保留梯子普通「系统代理」并关闭 TUN 模式，双击桌面图标即可通过无黑框专属启动器（零全局污染）自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` / `NODE_USE_ENV_PROXY`，另支持可选用户级环境变量同步、一键直通测速与一键还原 |
 
 ---
 
@@ -101,15 +102,41 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### 方式二：下载 Release 压缩包手动安装
 
-1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.5.0.zip`）。
+1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.6.0.zip`）。
 2. 解压到 Antigravity 插件目录，确保目录结构如下：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
    - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`
 3. 重启或打开 Antigravity，在左侧 **「自定义 / 插件」** 中启用 **AGY Beautify** 即可生效。
 
+---
+
+## 免 TUN 代理助手（Windows & macOS 均支持，告别 TUN 虚拟网卡）
+
+Antigravity 底层 `language_server` 默认不读取系统代理（Windows WinINet / macOS 系统网络代理），导致很多用户必须开着 Clash / Mihomo / Surge 的 TUN（增强）模式。**AGY Beautify `v1.6.0+`** 内置了零侵入的跨平台免 TUN 代理助手：
+
+- **自动生成桌面启动图标（推荐，零操作）**：
+  - **Windows**：首次启用插件会自动在桌面生成 **`Antigravity (免 TUN).lnk`**（无黑框静默启动器，**不修改**原程序与原快捷方式），并在右下角弹出引导卡片；
+  - **macOS**：首次启用插件会自动在桌面生成原生 **`Antigravity (免 TUN).app`** 应用包（自动继承 Antigravity 原生图标、零终端弹窗、纯原生 `scutil --proxy` 实时读取系统代理，兼容 ClashX / Clash Verge / Surge `6152` / V2Box 等），同样弹出引导卡片。
+- **日常使用只需 2 步**：
+  1. 代理软件只需开启普通 **「系统代理」**，**可以放心关闭 TUN / 增强模式**；
+  2. 点击弹窗/面板里的 **「⚡ 重启进入免 TUN 模式」**，或以后直接双击桌面 **`Antigravity (免 TUN)`** 图标启动即可畅连。
+- **首次启动前就想免 TUN？（未打开 Antigravity 时一键生成桌面图标）**：
+  - **Windows (PowerShell)**：
+    ```powershell
+    node "$env:USERPROFILE\.gemini\config\plugins\agy-beautify\sidecars\beautify_hub\setup_notun.mjs"
+    ```
+  - **macOS (Terminal)**：
+    ```bash
+    node ~/.gemini/config/plugins/agy-beautify/sidecars/beautify_hub/setup_notun.mjs
+    ```
+- **两种模式 & 随时一键还原**：
+  - **模式一（默认推荐）**：专属免 TUN 启动器（Windows 生成 `.lnk` 并可选备份接管官方快捷方式；macOS 生成原生 `.app`），仅对 Antigravity 生效、零污染其他软件；
+  - **模式二（可选）**：同步用户级/会话级环境变量（Windows 写入用户级环境变量；macOS 通过 `launchctl setenv` 同步，让 Dock / 聚焦搜索直接启动原图标也能免 TUN）；
+  - 在 `AGY Beautify 侧边栏 → 代理功能` 中随时可点击 **「🖥 生成/修复桌面图标」**、**「🔍 测试代理连通性」**（同时显示真实往返 RTT 与冷建连耗时）或 **「↩ 一键还原」**。
+
 ### 后续如何更新（v1.5.0+）
 
-- **自动一键更新（推荐）**：从 `v1.5.0` 起内置 GitHub Release 更新器。有新版本发布时，底栏快捷浮窗、监控台顶栏与侧边栏 **「功能更新」** 面板都会出现更新提示，点击 **「一键更新」** 即可自动下载、SHA-256 校验、覆盖并热重载生效，**你的个人配置与自定义壁纸完全保留**。
+- **自动一键更新（推荐）**：从 `v1.5.0` 起内置 GitHub Release 更新器。有新版本发布时，底栏快捷浮窗、监控台顶栏与侧边栏 **「代理功能」** 面板底部都会出现更新提示，点击 **「一键更新」** 即可自动下载、SHA-256 校验、覆盖并热重载生效，**你的个人配置与自定义壁纸完全保留**。
 - **手动检查更新**：点开底栏 `✦` 浮窗 →「用量速览」底部的 **「检查更新」**，或在侧边栏控制台中点击 **「检查更新」**。
 
 ---
@@ -130,6 +157,8 @@ agy-beautify/
 │   ├── i18n_dict.mjs                # 简体中文界面词典
 │   ├── path_utils.mjs               # 跨平台本地路径解析与文件管理器定位
 │   ├── updater.mjs                  # GitHub Release 检测、SHA-256 校验与原子热更新引擎
+│   ├── proxy_bridge.mjs             # 免 TUN 代理助手（自动生成桌面快捷方式、系统代理探测、专属无黑框启动器、一键备份还原与测速）
+│   ├── setup_notun.mjs              # 独立脚本：未打开 Antigravity 前也能一键生成桌面「Antigravity (免 TUN)」快捷方式
 │   ├── ui_html.mjs & ui_script.mjs  # 侧边栏美化控制台界面
 │   └── beautify.test.mjs            # Node 原生单元测试
 └── docs/screenshots/                # README 预览截图

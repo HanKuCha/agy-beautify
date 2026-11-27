@@ -142,8 +142,9 @@ function renderDashboard(data) {
   arc.setAttribute('stroke', pct >= 90 ? '#ef4444' : pct >= 70 ? '#f59e0b' : '#38bdf8');
   document.getElementById('ctxPctText').textContent = pct + '%';
   document.getElementById('ctxModel').textContent = ctx.modelName || '';
-  document.getElementById('ctxUsedMax').textContent = fmtTok(ctx.usedContext) + ' / ' + fmtTok(ctx.maxContext || 200000);
+  document.getElementById('ctxUsedMax').textContent = fmtTok(ctx.usedContext) + ' / ' + fmtTok(ctx.maxContext || 200000) + (ctx.compacted ? ' · 已压缩' : '');
   document.getElementById('ctxSubStats').textContent =
+    (ctx.compacted ? '已执行 /compact 压缩 · ' : '') +
     '缓存命中 ' + (ctx.cacheHitPct != null ? ctx.cacheHitPct + '%' : '—') +
     ' · 速率 ' + (ctx.speedTokPerSec ? ctx.speedTokPerSec + ' tok/s' : '—');
   document.getElementById('ctxCached').textContent = fmtTok(ctx.cachedIn);
@@ -256,6 +257,114 @@ function renderDashboard(data) {
   }
 
   renderUpdateStatus(data.update);
+  renderProxyStatus(data.proxy, data.settings);
+}
+
+function renderProxyStatus(px, s = {}) {
+  const badge = document.getElementById('noTunBadge');
+  const meta = document.getElementById('noTunMetaBox');
+  const chkEn = document.getElementById('chkNoTunEnabled');
+  const chkSc = document.getElementById('chkNoTunShortcuts');
+  const chkEnv = document.getElementById('chkNoTunUserEnv');
+  const inp = document.getElementById('inpNoTunUrl');
+  const chips = document.getElementById('proxyPortChips');
+  const restartBtn = document.getElementById('btnProxyRestart');
+  if (!px || !badge) return;
+
+  if (px.running?.injected) {
+    badge.textContent = '✓ 免 TUN 运行中';
+    badge.className = 'badge ok';
+  } else if (px.enabled) {
+    badge.textContent = '已配置 · 待重启生效';
+    badge.className = 'badge warn';
+  } else {
+    badge.textContent = '未启用';
+    badge.className = 'badge';
+  }
+
+  if (chkEn) chkEn.checked = Boolean(px.enabled);
+  if (chkSc) chkSc.checked = px.syncShortcuts !== false;
+  if (chkEnv) chkEnv.checked = Boolean(px.syncUserEnv);
+  if (inp && document.activeElement !== inp) {
+    inp.value = px.configuredProxyUrl || (px.source === 'manual' ? (px.effectiveProxy?.url || '') : '');
+  }
+  for (const b of document.querySelectorAll('#segNoTunSource button')) {
+    b.classList.toggle('active', b.dataset.src === (px.source || 'auto'));
+  }
+
+  const isMac = px.platform === 'darwin';
+  const supportsDesk = px.platform === 'win32' || isMac;
+  const deskName = px.desktopShortcutName || (isMac ? 'Antigravity (免 TUN).app' : 'Antigravity (免 TUN).lnk');
+
+  const scTitle = document.getElementById('noTunShortcutTitle');
+  const scSub = document.getElementById('noTunShortcutSub');
+  const envTitle = document.getElementById('noTunUserEnvTitle');
+  const envSub = document.getElementById('noTunUserEnvSub');
+  if (isMac) {
+    if (scTitle) scTitle.textContent = '模式一：桌面「Antigravity (免 TUN).app」无终端启动器（推荐）';
+    if (scSub) scSub.textContent = '自动读取 macOS 系统代理 (scutil)，仅对 Antigravity 生效、零终端弹窗，关闭即删除';
+    if (envTitle) envTitle.textContent = '模式二：同步到 macOS 会话环境变量 (launchctl)';
+    if (envSub) envSub.textContent = '通过 launchctl setenv 写入代理，让程序坞 (Dock) 与聚焦搜索启动的原图标也直接免 TUN';
+  }
+
+  if (meta) {
+    const lines = [];
+    const sysTxt = px.osProxy?.enabled
+      ? '已开启 (' + (px.osProxy.url || px.osProxy.rawServer) + ')'
+      : (px.effectiveProxy?.alive ? '未开系统代理，探测到 ' + px.effectiveProxy.url : '未开启（请先打开梯子普通系统代理）');
+    lines.push('系统代理：' + sysTxt);
+    lines.push('当前进程：' + (px.running?.injected ? '✓ 已注入代理 (' + px.running.proxyUrl + ')，可关闭 TUN' : '尚未注入（启用后点击「重启进入免 TUN 模式」生效）'));
+    if (px.tun?.active) {
+      const names = (px.tun.adapters || []).map(a => a.name).join(', ');
+      lines.push('TUN 状态：检测到 TUN 网卡 (' + names + ')' + (px.running?.injected ? ' — 现在可以放心关掉 TUN 了！' : ''));
+    } else {
+      lines.push('TUN 状态：✓ 未开启 TUN 虚拟网卡');
+    }
+    if (px.desktopShortcut) lines.push('桌面入口：✓ 已生成「' + deskName + '」（以后直接双击启动即可免 TUN）');
+    else if (supportsDesk) lines.push('桌面入口：尚未生成（点击下方「🖥 生成桌面图标」或启用免 TUN 即可自动创建）');
+    if (px.userEnv?.synced) lines.push((isMac ? 'macOS 会话环境变量' : '用户环境变量') + '：已同步 (' + px.userEnv.httpsProxy + ')');
+    meta.textContent = lines.join('\\n');
+    meta.style.whiteSpace = 'pre-line';
+  }
+  const deskBtn = document.getElementById('btnProxyDesktop');
+  if (deskBtn) {
+    deskBtn.style.display = supportsDesk ? 'inline-flex' : 'none';
+    deskBtn.textContent = px.desktopShortcut ? '↻ 修复桌面图标' : '🖥 生成桌面图标';
+  }
+
+  if (chips) {
+    const presets = [];
+    for (const item of (px.listening || []).slice(0, 3)) {
+      presets.push({ url: item.url, label: '● ' + item.port + ' (' + item.label.split(' ')[0] + ')' });
+    }
+    const fallbacks = isMac
+      ? [{ port: 7897, tag: 'Clash Verge' }, { port: 7890, tag: 'ClashX' }, { port: 6152, tag: 'Surge' }, { port: 10808, tag: 'V2Box' }]
+      : [{ port: 7897, tag: 'Clash Verge' }, { port: 7890, tag: 'Clash' }, { port: 10808, tag: 'v2rayN' }];
+    for (const fb of fallbacks) {
+      const u = 'http://127.0.0.1:' + fb.port;
+      if (!presets.some(x => x.url === u)) presets.push({ url: u, label: fb.port + ' ' + fb.tag });
+    }
+    chips.innerHTML = '';
+    for (const item of presets.slice(0, 4)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'f-pill' + ((px.configuredProxyUrl || px.effectiveProxy?.url) === item.url ? ' active' : '');
+      btn.textContent = item.label;
+      btn.onclick = async () => {
+        if (inp) inp.value = item.url;
+        const msg = document.getElementById('noTunMsg');
+        if (msg) msg.textContent = '正在应用代理 ' + item.url + '...';
+        const res = await post('/api/proxy/apply', { noTunSource: 'manual', noTunProxyUrl: item.url, noTunEnabled: true });
+        if (msg) msg.textContent = res.ok ? '✓ 已切换至 ' + item.url + '，重启 Antigravity 生效' : ('失败：' + (res.error || '未知错误'));
+        if (res.status && latestData) { latestData.proxy = res.status; renderProxyStatus(res.status, res.settings); }
+      };
+      chips.appendChild(btn);
+    }
+  }
+
+  if (restartBtn) {
+    restartBtn.textContent = px.running?.injected ? '↻ 重新加载免 TUN 代理' : '⚡ 重启进入免 TUN 模式';
+  }
 }
 
 function renderWallpapers(data) {
@@ -543,6 +652,130 @@ document.getElementById('btnImportPath').onclick = async () => {
 
 document.getElementById('btnCompactNow')?.addEventListener('click', async () => {
   await post('/api/compact', {});
+});
+
+// No-TUN Proxy Bridge controls
+async function applyProxyPatch(patch, doneText) {
+  const msg = document.getElementById('noTunMsg');
+  if (msg) msg.textContent = '正在应用免 TUN 代理配置...';
+  const res = await post('/api/proxy/apply', patch);
+  if (res?.status) {
+    if (latestData) latestData.proxy = res.status;
+    renderProxyStatus(res.status, res.settings);
+  }
+  if (msg) {
+    msg.textContent = res?.ok ? (doneText || '✓ 免 TUN 代理配置已更新') : ('配置失败：' + (res?.error || '未知错误'));
+  }
+}
+
+document.getElementById('chkNoTunEnabled')?.addEventListener('change', ev => {
+  const on = ev.target.checked;
+  void applyProxyPatch(
+    { noTunEnabled: on },
+    on ? '✓ 免 TUN 代理已开启，并在桌面生成了「Antigravity (免 TUN)」快捷方式！关闭 TUN 后双击该图标或点击「重启进入免 TUN 模式」即可使用' : '✓ 已关闭免 TUN 模式并删除桌面快捷方式、还原原有系统配置',
+  );
+});
+
+document.getElementById('btnProxyDesktop')?.addEventListener('click', async () => {
+  const msg = document.getElementById('noTunMsg');
+  const btn = document.getElementById('btnProxyDesktop');
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = '正在桌面生成「Antigravity (免 TUN)」快捷方式...';
+  try {
+    const res = await post('/api/proxy/desktop-shortcut', {});
+    if (res?.status) {
+      if (latestData) latestData.proxy = res.status;
+      renderProxyStatus(res.status, res.settings);
+    }
+    if (msg) {
+      msg.textContent = res?.ok
+        ? '✓ 已在桌面生成「Antigravity (免 TUN).lnk」！以后只需保留梯子普通系统代理（关闭 TUN），双击该图标启动即可'
+        : ('生成失败：' + (res?.error || '未知错误'));
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById('chkNoTunShortcuts')?.addEventListener('change', ev => {
+  void applyProxyPatch({ noTunSyncShortcuts: ev.target.checked }, ev.target.checked ? '✓ 已启用专属免 TUN 启动器与快捷方式接管' : '✓ 已还原原快捷方式');
+});
+
+document.getElementById('chkNoTunUserEnv')?.addEventListener('change', ev => {
+  const on = ev.target.checked;
+  void applyProxyPatch(
+    { noTunSyncUserEnv: on, ...(on ? { noTunEnabled: true } : {}) },
+    on ? '✓ 已同步写入 Windows 用户级代理环境变量（支持任务栏与 CLI）' : '✓ 已清除并还原用户级环境变量',
+  );
+});
+
+for (const b of document.querySelectorAll('#segNoTunSource button')) {
+  b.onclick = () => {
+    void applyProxyPatch({ noTunSource: b.dataset.src }, b.dataset.src === 'auto' ? '✓ 已设为自动跟随系统代理' : '✓ 已设为手动指定代理地址');
+  };
+}
+
+document.getElementById('btnProxyApply')?.addEventListener('click', () => {
+  const url = document.getElementById('inpNoTunUrl')?.value?.trim() || '';
+  void applyProxyPatch(
+    {
+      noTunEnabled: true,
+      noTunSource: url ? 'manual' : 'auto',
+      noTunProxyUrl: url,
+    },
+    '✓ 已保存并应用免 TUN 代理配置，重启 Antigravity 生效',
+  );
+});
+
+document.getElementById('btnProxyTest')?.addEventListener('click', async () => {
+  const msg = document.getElementById('noTunMsg');
+  const btn = document.getElementById('btnProxyTest');
+  const url = document.getElementById('inpNoTunUrl')?.value?.trim() || '';
+  if (btn) btn.disabled = true;
+  if (msg) msg.textContent = '正在通过本地 HTTP 代理直连测试 Antigravity 接口...';
+  try {
+    const res = await post('/api/proxy/test', { proxyUrl: url });
+    if (msg) {
+      msg.textContent = res?.ok
+        ? ('✓ 直通测试成功！通过 ' + res.proxyUrl + ' 往返延迟 ' + (res.rttMs || res.latencyMs) + 'ms（含首次 TLS 握手 ' + res.latencyMs + 'ms，' + (res.note || '可安全关闭 TUN 模式') + '）')
+        : ('✗ 测试失败：' + (res?.error || '连接异常'));
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+let proxyRestartArmedAt = 0;
+document.getElementById('btnProxyRestart')?.addEventListener('click', async () => {
+  const msg = document.getElementById('noTunMsg');
+  const btn = document.getElementById('btnProxyRestart');
+  const now = Date.now();
+  if (now - proxyRestartArmedAt > 8000) {
+    proxyRestartArmedAt = now;
+    if (btn) btn.textContent = '确认立即重启 Antigravity？(再次点击)';
+    if (msg) msg.textContent = '提示：将关闭当前 Antigravity 并以免 TUN 代理模式重新启动，请先确认无正在运行的任务。8 秒内再次点击确认。';
+    setTimeout(() => {
+      if (Date.now() - proxyRestartArmedAt >= 7900 && latestData?.proxy) {
+        renderProxyStatus(latestData.proxy, latestData.settings);
+      }
+    }, 8100);
+    return;
+  }
+  proxyRestartArmedAt = 0;
+  if (btn) { btn.disabled = true; btn.textContent = '正在重启...'; }
+  const res = await post('/api/proxy/restart', {});
+  if (msg) msg.textContent = res?.ok ? res.message : ('重启失败：' + (res?.error || '未知错误'));
+});
+
+document.getElementById('btnProxyRestore')?.addEventListener('click', async () => {
+  const msg = document.getElementById('noTunMsg');
+  if (msg) msg.textContent = '正在还原快捷方式与环境变量...';
+  const res = await post('/api/proxy/restore', {});
+  if (res?.status) {
+    if (latestData) latestData.proxy = res.status;
+    renderProxyStatus(res.status, res.settings);
+  }
+  if (msg) msg.textContent = res?.ok ? '✓ 已完全关闭免 TUN 模式并还原原有系统配置' : ('还原失败：' + (res?.error || '未知错误'));
 });
 
 document.getElementById('hdrUpdBtn')?.addEventListener('click', () => {

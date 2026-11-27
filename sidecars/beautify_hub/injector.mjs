@@ -71,6 +71,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   let localRev = 0;
   let lastSidecarRev = 0;
   let studioDragging = false;
+  let dockDragging = false;
   let wallpaperDataUri = '';
   const wpUriCache = new Map();
   let wallpaperCatalog = [];
@@ -220,7 +221,112 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (toastHost?.shadowRoot) toastHost.shadowRoot.innerHTML = '';
-    }, 2400);
+    }, String(msg).length > 26 ? 4200 : 2600);
+  };
+
+  // ---------------- First-Run No-TUN Desktop Shortcut Onboarding Banner ----------------
+  let noTunNoticeHost = null;
+  let noTunNoticeSig = '';
+  const syncNoTunNoticeBanner = () => {
+    const px = telemetry?.proxy;
+    const shouldShow = !disposed
+      && (px?.platform === 'win32' || px?.platform === 'darwin')
+      && Boolean(px?.desktopShortcut)
+      && !px?.running?.injected
+      && !settings.noTunNoticeDismissed;
+    if (!shouldShow) {
+      noTunNoticeHost?.remove();
+      noTunNoticeHost = null;
+      noTunNoticeSig = '';
+      return;
+    }
+    const dark = isDarkTheme();
+    const pxUrl = px.effectiveProxy?.url || '系统代理';
+    const sig = `${dark}:${pxUrl}:${px.tun?.active ? 1 : 0}`;
+    if (noTunNoticeHost?.isConnected && sig === noTunNoticeSig) return;
+    noTunNoticeSig = sig;
+    if (!noTunNoticeHost || !noTunNoticeHost.isConnected) {
+      noTunNoticeHost = document.createElement('div');
+      noTunNoticeHost.id = 'agy-beautify-notun-notice';
+      noTunNoticeHost.style.cssText = 'position:fixed;right:18px;bottom:64px;z-index:2147483645;pointer-events:none;';
+      noTunNoticeHost.attachShadow({ mode: 'open' });
+      document.documentElement.appendChild(noTunNoticeHost);
+    }
+    const shadow = noTunNoticeHost.shadowRoot;
+    shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; }
+        @keyframes agySlideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .card {
+          width: 326px; pointer-events: auto; border-radius: 16px; padding: 11px 13px;
+          font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+          color: ${dark ? '#f1f5f9' : '#0f172a'};
+          background: ${dark ? 'linear-gradient(145deg, rgba(22,30,52,0.92), rgba(14,20,36,0.88))' : 'linear-gradient(145deg, rgba(255,255,255,0.94), rgba(242,247,255,0.9))'};
+          border: 1px solid ${dark ? 'rgba(56,189,248,0.38)' : 'rgba(37,99,235,0.28)'};
+          box-shadow: ${dark ? '0 18px 44px rgba(0,0,0,0.52), inset 0 1px 0 rgba(255,255,255,0.16)' : '0 14px 36px rgba(15,23,42,0.16), inset 0 1px 0 rgba(255,255,255,0.95)'};
+          backdrop-filter: blur(22px) saturate(185%);
+          animation: agySlideUp 180ms cubic-bezier(.16,1,.3,1);
+        }
+        .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+        .title { font-size: 12px; font-weight: 700; line-height: 1.35; }
+        .x {
+          border: 0; background: transparent; color: ${dark ? '#94a3b8' : '#64748b'};
+          cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px;
+        }
+        .x:hover { color: ${dark ? '#f8fafc' : '#0f172a'}; }
+        .desc { font-size: 11px; line-height: 1.5; color: ${dark ? '#cbd5e1' : '#334155'}; margin-top: 5px; }
+        .desc b { color: ${dark ? '#7dd3fc' : '#1d4ed8'}; }
+        .acts { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
+        .btn {
+          border: 1px solid ${dark ? 'rgba(255,255,255,0.15)' : 'rgba(15,23,42,0.12)'};
+          background: ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.05)'};
+          color: ${dark ? '#e2e8f0' : '#334155'};
+          border-radius: 9px; padding: 5px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+        }
+        .btn.pri {
+          border-color: transparent; color: #ffffff;
+          background: linear-gradient(135deg, #2563eb, #7c3aed);
+          box-shadow: 0 2px 10px rgba(79,70,229,0.3);
+        }
+        .btn:hover { filter: brightness(1.08); }
+      </style>
+      <div class="card">
+        <div class="top">
+          <div class="title">🌐 已在桌面生成「Antigravity (免 TUN)」</div>
+          <button type="button" class="x" id="ntClose" title="不再提示">✕</button>
+        </div>
+        <div class="desc">
+          以后无需开启梯子的 TUN 模式：保留普通<b>系统代理</b>（已检测到 ${escHtml(pxUrl)}），双击桌面 <b>Antigravity (免 TUN)</b> 图标启动即可畅连，零修改原程序。
+        </div>
+        <div class="acts">
+          <button type="button" class="btn pri" id="ntRestart">⚡ 立即免 TUN 重启</button>
+          <button type="button" class="btn" id="ntOk">我知道了</button>
+        </div>
+      </div>
+    `;
+    const dismiss = () => {
+      const rev = ++localRev;
+      settings = { ...settings, noTunNoticeDismissed: true };
+      noTunNoticeHost?.remove();
+      noTunNoticeHost = null;
+      noTunNoticeSig = '';
+      invokeSidecar({ action: 'proxyDismissNotice', clientRev: rev });
+    };
+    shadow.getElementById('ntClose').onclick = dismiss;
+    shadow.getElementById('ntOk').onclick = dismiss;
+    const rsBtn = shadow.getElementById('ntRestart');
+    let armed = false;
+    rsBtn.onclick = () => {
+      if (!armed) {
+        armed = true;
+        rsBtn.textContent = '确认重启进入免 TUN？';
+        showToast('再次点击按钮将重启 Antigravity 进入免 TUN 模式');
+        return;
+      }
+      rsBtn.textContent = '正在重启...';
+      rsBtn.disabled = true;
+      invokeSidecar({ action: 'proxyRestart' });
+    };
   };
 
   // ---------------- Module 5: Humanized Theme + Liquid Glass + Wallpaper Engine ----------------
@@ -723,7 +829,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const compiledPatterns = zhPatterns.map(([p, r]) => [new RegExp(p), r]);
   const origTextMap = new WeakMap();
   const origAttrMap = new WeakMap();
-  const i18nSkipSelector = '[data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay';
+  const i18nSkipSelector = '[data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock';
 
   const translateStr = raw => {
     if (typeof raw !== 'string') return null;
@@ -1702,6 +1808,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           showToast('当前正在回复中，已预约在本轮对话结束后自动压缩上下文');
         }
         if (studioPopoverHost) renderStudioContent();
+        syncSidebarDock(true);
       }
       return false;
     }
@@ -1739,8 +1846,12 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         const pctNow = Math.round(telemetry?.context?.contextPct || 0);
         showToast(auto
           ? `上下文已达 ${pctNow}%（> ${settings.autoCompactThreshold ?? 80}%），已自动执行 /compact 压缩`
-          : '已触发 /compact 上下文压缩');
+          : '已触发 /compact 上下文压缩，完成后将立即更新占比');
         if (studioPopoverHost) renderStudioContent();
+        syncSidebarDock(true);
+        // Poll quickly in case /compact completes rapidly so UI drops to post-compact % immediately
+        setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1800);
+        setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 4200);
         return true;
       } catch {}
     }
@@ -1753,8 +1864,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       const sendBtn = ctrl.ib.querySelector('button[data-testid="send-button"]');
       if (sendBtn && !sendBtn.disabled) sendBtn.click();
       else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      showToast(auto ? '已自动发送 /compact 压缩上下文' : '已发送 /compact 压缩上下文');
+      showToast(auto ? '已自动发送 /compact 压缩上下文' : '已发送 /compact 压缩上下文，完成后将立即更新占比');
       if (studioPopoverHost) renderStudioContent();
+      syncSidebarDock(true);
+      setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1800);
+      setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 4200);
       return true;
     }
 
@@ -1786,6 +1900,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         oneShotCompactPending = false;
         oneShotCompactConvId = '';
         if (studioPopoverHost) renderStudioContent();
+        syncSidebarDock(true);
         return;
       }
       if (autoCompactTimer && autoCompactTimerKind === 'oneshot') return;
@@ -1802,8 +1917,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       return;
     }
 
-    // 2. Threshold-based auto compact after a turn completes
+    // 2. Always refresh live context telemetry immediately when ANY turn (including /compact) finishes!
     if (!justFinishedTurn) return;
+    invokeSidecar({ action: 'refreshTelemetry' });
+    setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1200);
+
     if (!settings.autoCompactEnabled) return;
 
     invokeSidecar({ action: 'refreshDashboard' });
@@ -2170,6 +2288,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       applyWallpaperAndTheme();
       syncContextCapsule();
       updateMonitorNavVisual();
+      syncSidebarDock(true);
       if (monitorOpen) renderMonitorOverlay(true);
       renderStudioContent();
       repositionStudio();
@@ -2391,7 +2510,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       const cSub = document.createElement('div');
       cSub.className = 'ctx-sub';
       const subLeft = document.createElement('span');
-      subLeft.innerHTML = `当前上下文 <b id="agyCtxPctVal">${pct}%</b>`;
+      subLeft.innerHTML = `当前上下文 <b id="agyCtxPctVal">${pct}%${ctx?.compacted ? ' (已压缩)' : ''}</b>`;
       const subRight = document.createElement('span');
       subRight.innerHTML = `> <b id="agyThVal">${thresh}%</b> 结束自动压缩`;
       cSub.append(subLeft, subRight);
@@ -2436,12 +2555,27 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         p.onclick = () => pushSetting({ [k]: !on });
         checks.appendChild(p);
       }
+      const pxSnap = telemetry?.proxy;
+      if (pxSnap) {
+        const pxPill = document.createElement('button');
+        pxPill.type = 'button';
+        const pxLive = Boolean(pxSnap.running?.injected);
+        pxPill.className = 'chk-pill' + (pxLive || pxSnap.enabled ? ' on' : '');
+        pxPill.textContent = pxLive ? '✓ 免 TUN 运行中' : (pxSnap.enabled ? '🌐 免 TUN · 待重启' : '🌐 免 TUN 代理');
+        pxPill.title = '切换到「用量速览」管理免 TUN 代理与桌面快捷方式';
+        pxPill.onclick = () => {
+          studioActiveTab = 'usage';
+          renderStudioContent();
+          repositionStudio();
+        };
+        checks.appendChild(pxPill);
+      }
       box.appendChild(checks);
     } else {
       // Tab 2: Live Context & Quota Usage Summary
       const head = document.createElement('div');
       head.className = 'u-row';
-      head.innerHTML = `<strong>上下文窗口</strong><span>${fmtTok(ctx.usedContext || 0)} / ${fmtTok(ctx.maxContext || 200000)} (${pct}%)</span>`;
+      head.innerHTML = `<strong>上下文窗口</strong><span>${fmtTok(ctx.usedContext || 0)} / ${fmtTok(ctx.maxContext || 200000)} (${pct}%${ctx.compacted ? ' · 已压缩' : ''})</span>`;
       const bar = document.createElement('div');
       bar.className = 'bar';
       bar.innerHTML = `<i style="width:${pct}%"></i>`;
@@ -2483,6 +2617,77 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           gBox.innerHTML = html;
           box.appendChild(gBox);
         }
+      }
+      // Compact No-TUN Proxy Bridge card inside Quick Studio Usage tab
+      const px = telemetry?.proxy;
+      if (px) {
+        const pxBox = document.createElement('div');
+        pxBox.style.cssText = 'margin-top:8px;padding:8px 10px;border-radius:11px;background:' + (dark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.038)') + ';border:1px solid ' + (dark ? 'rgba(255,255,255,0.1)' : 'rgba(15,23,42,0.08)') + ';';
+        const pxRunning = Boolean(px.running?.injected);
+        const pxEnabled = Boolean(px.enabled);
+        const pxUrl = px.running?.proxyUrl || px.effectiveProxy?.url || '未检测到代理';
+        const stBadgeColor = pxRunning ? (dark ? '#6ee7b7' : '#047857') : pxEnabled ? (dark ? '#fcd34d' : '#b45309') : (dark ? '#94a3b8' : '#64748b');
+        const stBadgeTxt = pxRunning ? '✓ 已免 TUN' : pxEnabled ? '待重启生效' : '未启用';
+        const supportsDesk = px.platform === 'win32' || px.platform === 'darwin';
+        const deskName = px.desktopShortcutName || 'Antigravity (免 TUN)';
+        pxBox.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+          <span style="font-size:11px;font-weight:700;">🌐 免 TUN 代理</span>
+          <span style="font-size:10px;font-weight:600;color:${stBadgeColor};">${escHtml(stBadgeTxt)}</span>
+        </div>
+        <div class="muted" style="font-size:10px;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(pxUrl)}${px.tun?.active ? (pxRunning ? ' · 可关 TUN' : ' · 当前 TUN 开启') : ' · TUN 已关'}</div>
+        ${px.desktopShortcut
+          ? `<div class="muted" style="font-size:10px;margin-bottom:6px;line-height:1.4;">${pxRunning ? `✓ 桌面「${escHtml(deskName)}」已就绪，以后直接双击打开即可` : `📌 桌面已生成「${escHtml(deskName)}」，关 TUN 后双击启动或点重启`}</div>`
+          : (supportsDesk ? `<div class="muted" style="font-size:10px;margin-bottom:6px;line-height:1.4;">可生成桌面「${escHtml(deskName)}」，关闭 TUN 后双击即用</div>` : '')}`;
+        const pxActs = document.createElement('div');
+        pxActs.style.cssText = 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;';
+        const btnTog = document.createElement('button');
+        btnTog.type = 'button';
+        btnTog.className = 'auto-switch' + (pxEnabled ? ' on' : '');
+        btnTog.textContent = pxEnabled ? '已开启' : '开启免 TUN';
+        btnTog.onclick = () => {
+          btnTog.textContent = '应用中...';
+          invokeSidecar({ action: 'proxyToggle', enabled: !pxEnabled });
+        };
+        const btnTest = document.createElement('button');
+        btnTest.type = 'button';
+        btnTest.className = 'mini-btn';
+        btnTest.textContent = '测速';
+        btnTest.onclick = () => {
+          btnTest.textContent = '测速中...';
+          invokeSidecar({ action: 'proxyTest' });
+        };
+        pxActs.append(btnTog, btnTest);
+        if (supportsDesk && !px.desktopShortcut) {
+          const btnDesk = document.createElement('button');
+          btnDesk.type = 'button';
+          btnDesk.className = 'mini-btn';
+          btnDesk.textContent = '生成桌面图标';
+          btnDesk.onclick = () => {
+            btnDesk.textContent = '生成中...';
+            invokeSidecar({ action: 'proxyEnsureDesktop' });
+          };
+          pxActs.appendChild(btnDesk);
+        }
+        if (pxEnabled && !pxRunning && supportsDesk) {
+          const btnRs = document.createElement('button');
+          btnRs.type = 'button';
+          btnRs.className = 'mini-btn';
+          let armed = false;
+          btnRs.textContent = '重启生效';
+          btnRs.onclick = () => {
+            if (!armed) {
+              armed = true;
+              btnRs.textContent = '确认重启?';
+              showToast('再次点击「确认重启?」将重启 Antigravity 进入免 TUN 模式');
+              return;
+            }
+            btnRs.textContent = '重启中...';
+            invokeSidecar({ action: 'proxyRestart' });
+          };
+          pxActs.appendChild(btnRs);
+        }
+        pxBox.appendChild(pxActs);
+        box.appendChild(pxBox);
       }
       // Subtle version & manual update check footer in Usage tab
       const uFoot = document.createElement('div');
@@ -2534,7 +2739,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       fill.style.width = `${pct}%`;
       fill.style.background = pct > thresh ? 'linear-gradient(90deg,#f59e0b,#ef4444)' : 'linear-gradient(90deg,#2563eb,#38bdf8)';
     }
-    if (lbl) lbl.textContent = `${pct}%`;
+    if (lbl) lbl.textContent = `${pct}%${telemetry?.context?.compacted ? ' (已压缩)' : ''}`;
   };
 
   const repositionStudio = () => {
@@ -2626,10 +2831,13 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const resetTipLines = quotaGroups.flatMap(g =>
       g.windows.map(w => `${g.name} · ${w.label}: ${w.pct}%${w.resetTime ? ' · ' + fmtResetTime(w.resetTime, false) : (w.pct >= 100 ? ' · 满额' : '')}`),
     );
-    const pillTitle = ['点击打开 AGY Beautify 美化与用量快捷面板', ...resetTipLines].join('\n');
+    const pillTitle = [
+      '点击打开 AGY Beautify 美化与用量快捷面板' + (ctx?.compacted ? '（当前上下文已压缩）' : ''),
+      ...resetTipLines,
+    ].join('\n');
     const useCompact = settings.compactCapsule === 'compact'
       || (settings.compactCapsule !== 'full' && hasSiblingAgyCapsule(footer));
-    const capSig = `${dark}:${glassStyle}:${pct}:${ctx?.usedContext || 0}:${ctx?.speedTokPerSec || ''}:${quotaPct}:${resetShort}:${useCompact}:${settings.showQuotaInFooter !== false}`;
+    const capSig = `${dark}:${glassStyle}:${pct}:${ctx?.compacted ? 1 : 0}:${ctx?.usedContext || 0}:${ctx?.speedTokPerSec || ''}:${quotaPct}:${resetShort}:${useCompact}:${settings.showQuotaInFooter !== false}`;
     if (capSig === lastCapsuleSig) return;
     lastCapsuleSig = capSig;
 
@@ -2753,7 +2961,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const resolveFileFromTarget = rawTarget => {
     const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
     if (!(target instanceof Element)) return '';
-    if (target.closest('#agy-beautify-menu-host, #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay, #agy-beautify-monitor-nav')) return '';
+    if (target.closest('#agy-beautify-menu-host, #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay, #agy-beautify-monitor-nav, #agy-beautify-sidebar-dock')) return '';
     const inInputBox = target.closest('[data-testid="agent-input-box"]');
     if (inInputBox && !target.closest('[data-uri]')) return '';
 
@@ -3027,7 +3235,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     if (!monitorOpen || disposed) return;
     const t = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
     if (!t) return;
-    if (t.closest('#agy-beautify-monitor-nav') || t.closest('#agy-beautify-monitor-overlay')) return;
+    if (t.closest('#agy-beautify-monitor-nav') || t.closest('#agy-beautify-monitor-overlay') || t.closest('#agy-beautify-sidebar-dock')) return;
     if (t.closest('[data-testid="sidebar-split"] > div:first-child')) {
       closeMonitorOverlay();
     }
@@ -3956,10 +4164,397 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     updateMonitorNavVisual();
   };
 
+  // ---------------- Module 6B: Bottom-Left Sidebar Dock (Quota Reset Countdown + Context Compact) ----------------
+  let sidebarDockHost = null;
+  let lastDockSig = '';
+  let dockPoolPref = null; // null = auto match active model, or explicit group index
+
+  const fmtDockReset = iso => {
+    if (!iso) return '';
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return '';
+    const diffMs = ts - Date.now();
+    if (diffMs <= 60_000) return '即将重置';
+    const totalMin = Math.ceil(diffMs / 60_000);
+    const days = Math.floor(totalMin / 1440);
+    const hrs = Math.floor((totalMin % 1440) / 60);
+    const mins = totalMin % 60;
+    const d = new Date(ts);
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const mmdd = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if (days > 0) return `${days}天${hrs}h · ${mmdd}`;
+    if (hrs > 0) return `${hrs}h${mins > 0 ? String(mins).padStart(2, '0') + 'm' : ''} · ${hhmm}`;
+    return `${mins}m · ${hhmm}`;
+  };
+
+  const shortPoolName = name => {
+    const n = String(name || '').trim();
+    if (/gemini/i.test(n)) return 'Gemini';
+    if (/claude|gpt|3p/i.test(n)) return 'Claude';
+    return n.split(/\s+/)[0].slice(0, 8) || '配额';
+  };
+
+  const findSidebarDockAnchor = () => {
+    const settingsBtn = document.querySelector('button[data-testid="settings-button"]');
+    const footerWrap = settingsBtn?.parentElement;
+    const sidebarCol = footerWrap?.parentElement;
+    if (!sidebarCol || !footerWrap) return null;
+    const prev = footerWrap.previousElementSibling;
+    const anchor = prev && prev !== sidebarDockHost && prev.childElementCount === 0 && String(prev.className || '').includes('h-px')
+      ? prev
+      : footerWrap;
+    return { parent: sidebarCol, anchor };
+  };
+
+  const pushDockSetting = patch => {
+    const rev = ++localRev;
+    const fullPatch = { activePreset: settings.activePreset, ...patch };
+    settings = { ...settings, ...fullPatch };
+    syncSidebarDock(true);
+    if (studioPopoverHost) renderStudioContent();
+    invokeSidecar({ action: 'updateSettings', patch: fullPatch, clientRev: rev });
+  };
+
+  const syncSidebarDock = (force = false) => {
+    if (disposed || settings.showSidebarDock === false) {
+      sidebarDockHost?.remove();
+      sidebarDockHost = null;
+      lastDockSig = '';
+      return;
+    }
+    if (dockDragging && !force) return;
+
+    const spot = findSidebarDockAnchor();
+    if (!spot) return;
+
+    if (!sidebarDockHost || !sidebarDockHost.isConnected || sidebarDockHost.parentElement !== spot.parent || sidebarDockHost.nextElementSibling !== spot.anchor) {
+      sidebarDockHost?.remove();
+      sidebarDockHost = document.createElement('div');
+      sidebarDockHost.id = 'agy-beautify-sidebar-dock';
+      sidebarDockHost.style.cssText = 'flex-shrink:0;width:100%;padding:4px 8px 6px;box-sizing:border-box;min-width:0;';
+      sidebarDockHost.attachShadow({ mode: 'open' });
+      spot.parent.insertBefore(sidebarDockHost, spot.anchor);
+      lastDockSig = '';
+    }
+
+    const dark = isDarkTheme();
+    const glassStyle = settings.glassStyle || 'liquid';
+    const isLiquid = glassStyle === 'liquid';
+    const isSolid = glassStyle === 'solid';
+    const collapsed = Boolean(settings.sidebarDockCollapsed);
+    const ctx = telemetry?.context || {};
+    const pct = Math.min(100, Math.round(ctx.contextPct || 0));
+    const usedTok = ctx.usedContext || 0;
+    const maxTok = ctx.maxContext || 200000;
+    const compacted = Boolean(ctx.compacted);
+    const autoOn = Boolean(settings.autoCompactEnabled);
+    const thresh = Math.round(Number(settings.autoCompactThreshold ?? 80));
+    const quotas = Array.isArray(telemetry?.quotas) ? telemetry.quotas : [];
+    const quotaGroups = collectQuotaWindows(quotas);
+
+    let activePoolIdx = 0;
+    if (quotaGroups.length > 1) {
+      if (dockPoolPref !== null && dockPoolPref >= 0 && dockPoolPref < quotaGroups.length) {
+        activePoolIdx = dockPoolPref;
+      } else if (/claude|gpt|openai/i.test(ctx.modelName || '')) {
+        const idx = quotaGroups.findIndex(g => /claude|gpt|3p/i.test(g.name));
+        if (idx !== -1) activePoolIdx = idx;
+      }
+    }
+    const activeGroup = quotaGroups[activePoolIdx] || null;
+    const soonestReset = pickPrimaryReset(quotas);
+    const resetCompact = soonestReset ? fmtResetTime(soonestReset.resetTime, true) : '';
+    const winSig = activeGroup
+      ? activeGroup.windows.map(w => `${w.label}:${w.pct}:${fmtDockReset(w.resetTime)}`).join('|')
+      : 'none';
+    const sig = `${dark}:${glassStyle}:${collapsed ? 1 : 0}:${pct}:${usedTok}:${maxTok}:${compacted ? 1 : 0}:${autoOn ? 1 : 0}:${thresh}:${oneShotCompactPending ? 1 : 0}:${activePoolIdx}:${quotaGroups.length}:${winSig}:${resetCompact}`;
+    if (!force && sig === lastDockSig) return;
+    lastDockSig = sig;
+
+    const cardBg = isSolid
+      ? (dark ? '#151c2e' : '#ffffff')
+      : dark
+        ? (isLiquid ? 'linear-gradient(155deg, rgba(28,37,62,0.72), rgba(15,21,38,0.62))' : 'rgba(20,27,44,0.86)')
+        : (isLiquid ? 'linear-gradient(155deg, rgba(255,255,255,0.82), rgba(242,247,255,0.66))' : 'rgba(255,255,255,0.9)');
+    const borderCol = isSolid
+      ? (dark ? 'rgba(148,163,184,0.22)' : 'rgba(15,23,42,0.12)')
+      : dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.86)';
+    const cardShadow = isSolid
+      ? (dark ? '0 2px 10px rgba(0,0,0,0.26)' : '0 2px 8px rgba(15,23,42,0.06)')
+      : dark
+        ? '0 8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.15)'
+        : '0 6px 18px rgba(15,23,42,0.08), inset 0 1px 0 rgba(255,255,255,0.95)';
+    const textMain = dark ? '#f1f5f9' : '#0f172a';
+    const textSub = dark ? '#cbd5e1' : '#334155';
+    const textMuted = dark ? '#94a3b8' : '#64748b';
+    const trackBg = dark ? 'rgba(255,255,255,0.1)' : 'rgba(15,23,42,0.095)';
+    const divCol = dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.08)';
+    const pctColor = compacted
+      ? (dark ? '#6ee7b7' : '#047857')
+      : pct >= 90 ? '#ef4444' : pct >= 70 ? '#f59e0b' : (dark ? '#7dd3fc' : '#0284c7');
+    const ctxFillCol = pct > thresh
+      ? 'linear-gradient(90deg,#f59e0b,#ef4444)'
+      : compacted
+        ? 'linear-gradient(90deg,#10b981,#38bdf8)'
+        : 'linear-gradient(90deg,#2563eb,#38bdf8)';
+
+    const shadow = sidebarDockHost.shadowRoot;
+    const baseStyle = `
+      <style>
+        * { box-sizing: border-box; }
+        .dock {
+          width: 100%; min-width: 0; overflow: hidden;
+          border-radius: 13px;
+          padding: ${collapsed ? '5px 7px' : '9px 10px 8px'};
+          font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 11px;
+          color: ${textMain};
+          background: ${cardBg};
+          border: 1px solid ${borderCol};
+          box-shadow: ${cardShadow};
+          backdrop-filter: ${isSolid ? 'none' : isLiquid ? 'blur(18px) saturate(175%)' : 'blur(10px) saturate(120%)'};
+          user-select: none;
+        }
+        .hd {
+          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        }
+        .hd-left {
+          display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+          font-weight: 700; font-size: 11px; color: ${textMain};
+        }
+        .hd-right {
+          display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+        }
+        .pct-val { font-weight: 800; font-variant-numeric: tabular-nums; color: ${pctColor}; }
+        .tok-muted { font-size: 10px; font-weight: 500; color: ${textMuted}; font-variant-numeric: tabular-nums; }
+        .fold-btn {
+          border: 0; background: transparent; color: ${textMuted};
+          width: 20px; height: 20px; border-radius: 6px; padding: 0;
+          display: grid; place-items: center; cursor: pointer; font-size: 11px;
+          transition: background .12s ease, color .12s ease;
+        }
+        .fold-btn:hover { background: ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.06)'}; color: ${textMain}; }
+        .meter-wrap { position: relative; padding: 6px 0 3px; }
+        .track {
+          position: relative; height: 7px; border-radius: 999px;
+          background: ${trackBg}; overflow: hidden;
+        }
+        .fill {
+          position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px;
+          transition: width .18s ease;
+        }
+        .marker {
+          position: absolute; top: 3px; bottom: 0; width: 2px; border-radius: 2px;
+          background: #ffffff; box-shadow: 0 0 5px rgba(99,102,241,0.9);
+          pointer-events: none; transform: translateX(-50%);
+        }
+        .marker::after {
+          content: ''; position: absolute; left: 50%; top: 50%;
+          width: 11px; height: 11px; border-radius: 50%;
+          transform: translate(-50%, -50%);
+          background: #ffffff; border: 2px solid #6366f1;
+          box-shadow: 0 1px 4px rgba(15,23,42,0.45);
+        }
+        .rng {
+          position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+          opacity: 0; cursor: ew-resize;
+        }
+        .acts { display: flex; align-items: center; gap: 5px; margin-top: 6px; }
+        .btn-cmp {
+          flex: 1; min-width: 0; height: 25px; padding: 0 8px;
+          border-radius: 8px; font-size: 11px; font-weight: 600;
+          cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          border: 1px solid ${oneShotCompactPending ? 'rgba(251,191,36,0.55)' : (dark ? 'rgba(129,140,248,0.46)' : 'rgba(79,70,229,0.32)')};
+          background: ${oneShotCompactPending
+            ? (dark ? 'rgba(245,158,11,0.24)' : 'rgba(245,158,11,0.16)')
+            : (dark ? 'linear-gradient(135deg, rgba(37,99,235,0.4), rgba(124,58,237,0.4))' : 'linear-gradient(135deg, rgba(37,99,235,0.14), rgba(124,58,237,0.14))')};
+          color: ${oneShotCompactPending ? (dark ? '#fde68a' : '#b45309') : (dark ? '#e0e7ff' : '#3730a3')};
+          transition: filter .12s ease, transform .1s ease;
+        }
+        .btn-cmp:hover { filter: brightness(1.12); }
+        .btn-cmp:active { transform: scale(0.98); }
+        .btn-auto {
+          flex-shrink: 0; height: 25px; padding: 0 8px;
+          border-radius: 8px; font-size: 10.5px; font-weight: 600; cursor: pointer;
+          font-variant-numeric: tabular-nums;
+          border: 1px solid ${autoOn ? 'rgba(52,211,153,0.52)' : (dark ? 'rgba(255,255,255,0.13)' : 'rgba(15,23,42,0.12)')};
+          background: ${autoOn
+            ? (dark ? 'rgba(16,185,129,0.22)' : 'rgba(16,185,129,0.14)')
+            : (dark ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.04)')};
+          color: ${autoOn ? (dark ? '#6ee7b7' : '#047857') : textMuted};
+          transition: filter .12s ease;
+        }
+        .btn-auto:hover { filter: brightness(1.1); }
+        .div { height: 1px; background: ${divCol}; margin: 8px 0 7px; }
+        .q-tabs {
+          display: inline-flex; padding: 1.5px; border-radius: 7px;
+          background: ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.06)'};
+        }
+        .q-tab {
+          border: 0; background: transparent; color: ${textMuted};
+          padding: 1.5px 6px; border-radius: 5.5px; font-size: 9.5px; font-weight: 600;
+          cursor: pointer; line-height: 1.3;
+        }
+        .q-tab.on {
+          background: ${dark ? 'rgba(99,102,241,0.42)' : '#ffffff'};
+          color: ${dark ? '#f8fafc' : '#1e293b'};
+          box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+        }
+        .q-row { margin-top: 5px; }
+        .q-top {
+          display: flex; align-items: baseline; justify-content: space-between; gap: 4px;
+          font-size: 10.5px; margin-bottom: 2.5px;
+        }
+        .q-lbl { color: ${textSub}; white-space: nowrap; }
+        .q-pct { font-weight: 700; color: ${textMain}; font-variant-numeric: tabular-nums; margin-left: 3px; }
+        .q-rst {
+          font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums;
+          color: ${dark ? '#7dd3fc' : '#0369a1'};
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .q-rst.full { color: ${dark ? '#6ee7b7' : '#059669'}; }
+        .q-bar { height: 4px; border-radius: 999px; background: ${trackBg}; overflow: hidden; }
+        .q-bar > i { display: block; height: 100%; border-radius: 999px; transition: width .2s ease; }
+        .mini-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+        .mini-cmp {
+          display: inline-flex; align-items: center; gap: 4px;
+          border: 1px solid ${dark ? 'rgba(129,140,248,0.4)' : 'rgba(79,70,229,0.28)'};
+          background: ${dark ? 'rgba(79,70,229,0.26)' : 'rgba(79,70,229,0.1)'};
+          color: ${dark ? '#e0e7ff' : '#3730a3'};
+          border-radius: 7px; padding: 3px 7px; font-size: 10.5px; font-weight: 700;
+          cursor: pointer; font-variant-numeric: tabular-nums; white-space: nowrap;
+        }
+        .mini-cmp:hover { filter: brightness(1.12); }
+        .mini-rst {
+          flex: 1; min-width: 0; border: 0; background: transparent;
+          color: ${dark ? '#7dd3fc' : '#0369a1'}; font-size: 10.5px; font-weight: 600;
+          font-variant-numeric: tabular-nums; text-align: center; cursor: pointer;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 2px 2px;
+        }
+      </style>
+    `;
+
+    if (collapsed) {
+      shadow.innerHTML = `${baseStyle}
+        <div class="dock">
+          <div class="mini-row">
+            <button type="button" class="mini-cmp" id="dkMiniCmp" title="当前上下文 ${pct}% (${fmtTok(usedTok)} / ${fmtTok(maxTok)})，点击立即压缩">
+              ⚡ ${oneShotCompactPending ? '已预约' : `${pct}%`}
+            </button>
+            <button type="button" class="mini-rst" id="dkMiniExp" title="点击展开配额重置与上下文压缩卡片">
+              ${resetCompact ? `↻ ${escHtml(resetCompact)}` : '配额重置'}
+            </button>
+            <button type="button" class="fold-btn" id="dkFold" title="展开面板">▴</button>
+          </div>
+        </div>
+      `;
+      shadow.getElementById('dkMiniCmp').onclick = () => void triggerCompactContext({ auto: false });
+      const expand = () => pushDockSetting({ sidebarDockCollapsed: false });
+      shadow.getElementById('dkMiniExp').onclick = expand;
+      shadow.getElementById('dkFold').onclick = expand;
+      return;
+    }
+
+    const qRowsHtml = activeGroup
+      ? activeGroup.windows.map(w => {
+          const rstTxt = fmtDockReset(w.resetTime);
+          const isFull = !rstTxt && w.pct >= 100;
+          const barCol = w.pct <= 20 ? '#ef4444' : w.pct <= 50 ? '#f59e0b' : 'linear-gradient(90deg,#2563eb,#38bdf8,#10b981)';
+          const fullTip = `${activeGroup.name} · ${w.label}: 剩余 ${w.pct}%${w.resetTime ? ' · ' + fmtResetTime(w.resetTime, false) : (w.pct >= 100 ? ' · 满额' : '')}`;
+          return `<div class="q-row" title="${escHtml(fullTip)}">
+            <div class="q-top">
+              <span class="q-lbl">${escHtml(w.label)}<b class="q-pct">${w.pct}%</b></span>
+              <span class="q-rst${isFull ? ' full' : ''}">${escHtml(rstTxt || (isFull ? '满额' : '—'))}</span>
+            </div>
+            <div class="q-bar"><i style="width:${w.pct}%;background:${barCol};"></i></div>
+          </div>`;
+        }).join('')
+      : `<div style="margin-top:4px;font-size:10px;color:${textMuted};">正在读取配额与重置时间...</div>`;
+
+    const poolTabsHtml = quotaGroups.length > 1
+      ? `<div class="q-tabs">${quotaGroups.slice(0, 2).map((g, i) => `<button type="button" class="q-tab${i === activePoolIdx ? ' on' : ''}" data-pidx="${i}">${escHtml(shortPoolName(g.name))}</button>`).join('')}</div>`
+      : '';
+
+    shadow.innerHTML = `${baseStyle}
+      <div class="dock">
+        <div class="hd">
+          <div class="hd-left" title="当前会话上下文：${fmtTok(usedTok)} / ${fmtTok(maxTok)}">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.85;flex-shrink:0;"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="M14 10l7-7"/><path d="M3 21l7-7"/></svg>
+            <span>上下文</span>
+            <span class="pct-val" id="dkPctVal">${pct}%${compacted ? ' 已压' : ''}</span>
+          </div>
+          <div class="hd-right">
+            <span class="tok-muted">${fmtTok(usedTok)}</span>
+            <button type="button" class="fold-btn" id="dkFold" title="收起左下角面板">▾</button>
+          </div>
+        </div>
+        <div class="meter-wrap" title="拖动圆点调整自动压缩阈值（40%–95%）">
+          <div class="track"><div class="fill" id="dkCtxFill" style="width:${pct}%;background:${ctxFillCol};"></div></div>
+          <div class="marker" id="dkMarker" style="left:${thresh}%;"></div>
+          <input type="range" class="rng" id="dkRng" min="0" max="100" step="1" value="${thresh}" />
+        </div>
+        <div class="acts">
+          <button type="button" class="btn-cmp" id="dkCompactBtn">${oneShotCompactPending ? '⏳ 已预约压缩' : '⚡ 立即压缩'}</button>
+          <button type="button" class="btn-auto" id="dkAutoBtn" title="${autoOn ? `上下文 > ${thresh}% 时对话结束自动压缩（点击关闭）` : `点击开启自动压缩（阈值 ${thresh}%）`}">${autoOn ? `自动 ${thresh}%` : '自动：关'}</button>
+        </div>
+        <div class="div"></div>
+        <div class="hd">
+          <div class="hd-left" style="font-size:10.5px;color:${textSub};">
+            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.85;flex-shrink:0;"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+            <span>配额重置</span>
+          </div>
+          ${poolTabsHtml}
+        </div>
+        ${qRowsHtml}
+      </div>
+    `;
+
+    shadow.getElementById('dkFold').onclick = () => pushDockSetting({ sidebarDockCollapsed: true });
+    shadow.getElementById('dkCompactBtn').onclick = () => void triggerCompactContext({ auto: false });
+    shadow.getElementById('dkAutoBtn').onclick = () => pushDockSetting({ autoCompactEnabled: !autoOn });
+
+    for (const tabBtn of shadow.querySelectorAll('.q-tab[data-pidx]')) {
+      tabBtn.onclick = () => {
+        dockPoolPref = Number(tabBtn.dataset.pidx) || 0;
+        syncSidebarDock(true);
+      };
+    }
+
+    const rng = shadow.getElementById('dkRng');
+    const marker = shadow.getElementById('dkMarker');
+    const fill = shadow.getElementById('dkCtxFill');
+    const autoBtn = shadow.getElementById('dkAutoBtn');
+    if (rng) {
+      rng.onpointerdown = () => { dockDragging = true; };
+      rng.onpointerup = () => { dockDragging = false; };
+      rng.onpointercancel = () => { dockDragging = false; };
+      rng.oninput = () => {
+        const v = Math.max(40, Math.min(95, Math.round(Number(rng.value))));
+        rng.value = String(v);
+        localRev++;
+        if (marker) marker.style.left = `${v}%`;
+        if (fill) {
+          const livePct = Math.min(100, Math.round(telemetry?.context?.contextPct || 0));
+          fill.style.background = livePct > v ? 'linear-gradient(90deg,#f59e0b,#ef4444)' : 'linear-gradient(90deg,#2563eb,#38bdf8)';
+        }
+        if (autoBtn && settings.autoCompactEnabled) autoBtn.textContent = `自动 ${v}%`;
+        settings = { ...settings, autoCompactThreshold: v };
+      };
+      rng.onchange = () => {
+        dockDragging = false;
+        const v = Math.max(40, Math.min(95, Math.round(Number(rng.value))));
+        rng.value = String(v);
+        pushDockSetting({ autoCompactThreshold: v, ...(settings.autoCompactEnabled ? {} : { autoCompactEnabled: true }) });
+        showToast(`已设置上下文 > ${v}% 时对话结束自动压缩`);
+      };
+    }
+  };
+
   const syncTimer = setInterval(() => {
     if (disposed) return;
     syncContextCapsule();
     syncMonitorNav();
+    syncSidebarDock();
     syncTitleBarOverlay(false);
     if (settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri && (!wpLayer || !wpLayer.isConnected)) {
       applyWallpaperAndTheme();
@@ -3969,6 +4564,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   if (settings.autoChinese !== false) runLocalization(document.body);
   applyWallpaperAndTheme();
   syncMonitorNav();
+  syncSidebarDock();
 
   const api = {
     owner,
@@ -3988,7 +4584,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         // Ignore stale in-flight tick snapshot from before newer local Quick Studio clicks/drags
         return false;
       }
-      if (studioDragging && !fromSidecar) return false;
+      if ((studioDragging || dockDragging) && !fromSidecar) return false;
       const prevZh = settings.autoChinese;
       settings = { ...settings, ...next };
       if ('wallpaperId' in next) {
@@ -4003,6 +4599,8 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       applyWallpaperAndTheme();
       syncContextCapsule();
       syncMonitorNav();
+      syncSidebarDock();
+      syncNoTunNoticeBanner();
       if (studioPopoverHost) { renderStudioContent(); repositionStudio(); }
       if (monitorOpen) renderMonitorOverlay();
       return true;
@@ -4031,6 +4629,8 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       telemetry = next;
       syncContextCapsule();
       updateMonitorNavVisual();
+      syncSidebarDock();
+      syncNoTunNoticeBanner();
       if (studioPopoverHost) updateStudioTelemetryInPlace();
       if (monitorOpen) renderMonitorOverlay();
       return true;
@@ -4052,8 +4652,12 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       closeMonitorOverlay();
       closeRevealMenu();
       monitorNavBtn?.remove();
+      sidebarDockHost?.remove();
+      sidebarDockHost = null;
       capsuleHost?.remove();
       toastHost?.remove();
+      noTunNoticeHost?.remove();
+      noTunNoticeHost = null;
       wpLayer?.remove();
       wpStyle?.remove();
       document.documentElement.removeAttribute('data-agy-beautify-popover-open');

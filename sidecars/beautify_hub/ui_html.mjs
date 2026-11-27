@@ -287,7 +287,7 @@ export function createSidebarHtml() {
     <div class="tabs">
       <button type="button" class="tab active" data-tab="wallpaper">外观壁纸</button>
       <button type="button" class="tab" data-tab="dashboard">用量仪表</button>
-      <button type="button" class="tab" data-tab="ui">功能更新</button>
+      <button type="button" class="tab" data-tab="ui">代理功能</button>
       <button type="button" class="tab" data-tab="reveal">右键定位</button>
     </div>
 
@@ -433,8 +433,66 @@ export function createSidebarHtml() {
       </div>
     </section>
 
-    <!-- Tab 3: Gemini Model Picker & Auto Chinese -->
+    <!-- Tab 3: No-TUN Proxy Bridge, Gemini Model Picker, Auto Chinese & Updates -->
     <section id="tab-ui" class="panel">
+      <div class="card" id="noTunCard">
+        <h3>
+          <span>🌐 免 TUN 代理助手</span>
+          <span id="noTunBadge" class="badge">检测中...</span>
+        </h3>
+        <div class="sub-txt" id="noTunDesc">开启后仅需保留梯子的普通「系统代理」，无需开启 TUN 虚拟网卡即可正常使用 Antigravity（不改 app.asar，零 DLL 注入）。</div>
+        <div id="noTunDesktopTip" style="margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.34);font-size:11px;color:var(--agy-text-sub);line-height:1.55;">
+          <div style="font-weight:700;color:var(--agy-text);margin-bottom:3px;">📌 桌面快捷方式使用提示</div>
+          <div>1. 首次启用本插件会自动在桌面生成 <b>Antigravity (免 TUN)</b> 快捷方式（零修改原程序，不影响其他软件）。</div>
+          <div>2. <b>日常用法</b>：梯子仅开普通「系统代理」并关闭 TUN 模式，双击桌面 <b>Antigravity (免 TUN)</b> 图标（或点下方重启按钮）即可畅连。</div>
+          <div>3. 点击「↩ 一键还原」会自动删除该桌面快捷方式并恢复原快捷方式与环境变量。</div>
+        </div>
+        <div id="noTunMetaBox" style="margin-top:8px;padding:8px 10px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);font-size:11px;color:var(--agy-text-sub);line-height:1.6;"></div>
+
+        <div class="toggle-row" style="margin-top:6px;">
+          <div>
+            <div class="toggle-title">启用免 TUN 代理模式</div>
+            <div class="toggle-sub">启动 Antigravity 时自动为底层 language_server 注入代理环境变量与 NO_PROXY</div>
+          </div>
+          <input id="chkNoTunEnabled" type="checkbox" />
+        </div>
+
+        <div class="sub-txt" style="margin:6px 0 5px;">代理地址来源</div>
+        <div id="segNoTunSource" class="seg" style="grid-template-columns:1fr 1fr;">
+          <button type="button" data-src="auto">⚡ 自动跟随系统代理</button>
+          <button type="button" data-src="manual">✏ 手动指定端口</button>
+        </div>
+
+        <div id="noTunManualRow" class="row-actions" style="margin-top:8px;">
+          <input id="inpNoTunUrl" type="text" placeholder="如 http://127.0.0.1:7897（留空自动探测）" />
+          <button id="btnProxyApply" type="button" class="btn primary">保存应用</button>
+        </div>
+        <div id="proxyPortChips" class="filter-pills" style="margin:7px 0 4px;"></div>
+
+        <div class="toggle-row" style="margin-top:4px;">
+          <div>
+            <div class="toggle-title" id="noTunShortcutTitle">模式一：专属免 TUN 启动器 & 快捷方式接管（推荐）</div>
+            <div class="toggle-sub" id="noTunShortcutSub">仅对 Antigravity 生效，零污染电脑其他软件；自动备份原快捷方式，关闭即还原</div>
+          </div>
+          <input id="chkNoTunShortcuts" type="checkbox" />
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title" id="noTunUserEnvTitle">模式二：同步到 Windows 用户级环境变量</div>
+            <div class="toggle-sub" id="noTunUserEnvSub">写入 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，让任务栏固定图标与命令行 agy 也直接免 TUN</div>
+          </div>
+          <input id="chkNoTunUserEnv" type="checkbox" />
+        </div>
+
+        <div class="row-actions" style="margin-top:9px;flex-wrap:wrap;">
+          <button id="btnProxyTest" type="button" class="btn">🔍 测试代理连通性</button>
+          <button id="btnProxyDesktop" type="button" class="btn">🖥 生成桌面图标</button>
+          <button id="btnProxyRestart" type="button" class="btn primary">⚡ 重启进入免 TUN 模式</button>
+          <button id="btnProxyRestore" type="button" class="btn">↩ 一键还原</button>
+        </div>
+        <div id="noTunMsg" class="sub-txt" style="margin-top:6px;"></div>
+      </div>
+
       <div class="card">
         <h3>Gemini 星尘模型选择器</h3>
         <div class="toggle-row">
@@ -466,13 +524,20 @@ export function createSidebarHtml() {
       </div>
 
       <div class="card">
-        <h3>左侧监控台 & 底栏快捷胶囊（✦）</h3>
+        <h3>左侧监控台、左下角状态卡 & 底栏快捷胶囊（✦）</h3>
         <div class="toggle-row">
           <div>
             <div class="toggle-title">在左侧导航栏显示「监控台」入口</div>
             <div class="toggle-sub">点开后在右侧全屏展示总 Token、美元、缓存节省与模型统计</div>
           </div>
           <input type="checkbox" data-setting="showSidebarMonitor" />
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">在左下角显示配额重置 & 上下文压缩卡片</div>
+            <div class="toggle-sub">固定于左侧栏「设置」上方，随时查看 5h/周额度重置倒计时并一键压缩或拖动阈值</div>
+          </div>
+          <input type="checkbox" data-setting="showSidebarDock" />
         </div>
         <div class="toggle-row">
           <div>

@@ -71,6 +71,67 @@ function formatFallbackModelId(rawId) {
     .join(' ');
 }
 
+export function parseCompactStepTokens(metadataBuf, payloadBuf) {
+  let summaryTokens = 0;
+  let summaryBytes = 0;
+  let extraBytes = 0;
+
+  if (metadataBuf) {
+    const mm = parsePbMap(Buffer.isBuffer(metadataBuf) ? metadataBuf : Buffer.from(metadataBuf));
+    const u9 = mm.get(9)?.[0];
+    if (Buffer.isBuffer(u9)) {
+      const um = parsePbMap(u9);
+      const replyTok = um.get(10)?.[0] || 0;
+      const totalOut = um.get(3)?.[0] || 0;
+      const thinkTok = um.get(9)?.[0] || 0;
+      summaryTokens = replyTok || Math.max(0, totalOut - thinkTok) || 0;
+    }
+  }
+
+  if (payloadBuf) {
+    const pm = parsePbMap(Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf));
+    const f30 = pm.get(30)?.[0];
+    if (Buffer.isBuffer(f30)) {
+      const m30 = parsePbMap(f30);
+      const sumBuf = m30.get(5)?.[0];
+      if (Buffer.isBuffer(sumBuf)) summaryBytes = sumBuf.length;
+      for (const fn of [14, 30]) {
+        for (const v of m30.get(fn) || []) {
+          if (Buffer.isBuffer(v)) extraBytes += v.length;
+        }
+      }
+    }
+  }
+
+  if (!summaryTokens && summaryBytes > 0) {
+    summaryTokens = Math.round(summaryBytes / 3.2);
+  }
+  const extraTokens = extraBytes > 0 ? Math.min(8_000, Math.round(extraBytes / 3.5)) : 0;
+  return { summaryTokens, summaryBytes, extraTokens };
+}
+
+export function estimatePostCompactContext({
+  firstGenCtx = 0,
+  learnedBaseTokens = 0,
+  maxContext = 200_000,
+  prevUsedContext = 0,
+  compactMetaBuf = null,
+  compactPayloadBuf = null,
+}) {
+  const { summaryTokens, extraTokens } = parseCompactStepTokens(compactMetaBuf, compactPayloadBuf);
+  const baseCap = Math.max(16_000, Math.round((maxContext || 200_000) * 0.25));
+  const baseSystemTokens = learnedBaseTokens > 0
+    ? Math.min(learnedBaseTokens, baseCap)
+    : firstGenCtx > 0
+      ? Math.min(firstGenCtx, baseCap)
+      : 16_000;
+  const est = Math.max(summaryTokens + extraTokens, baseSystemTokens + summaryTokens + extraTokens);
+  if (prevUsedContext > 0) {
+    return Math.min(prevUsedContext, est);
+  }
+  return est;
+}
+
 export function parseGenMetadataRow(idx, data) {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
   const top = parsePbMap(buf);
@@ -459,11 +520,22 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       let totalSteps = 0;
       let userTurns = 0;
       let plannerStepSec = 0;
+      const completedCompacts = [];
 
       try {
-        for (const s of db.prepare('SELECT idx, step_type, metadata FROM steps').all()) {
+        const stmt = db.prepare(
+          'SELECT idx, step_type, status, metadata, CASE WHEN step_type = 23 AND status = 3 THEN step_payload ELSE NULL END AS compact_payload FROM steps',
+        );
+        for (const s of stmt.all()) {
           totalSteps++;
           if (s.step_type === 14) userTurns++;
+          if (s.step_type === 23 && s.status === 3) {
+            completedCompacts.push({
+              idx: Number(s.idx) || 0,
+              metadata: s.metadata || null,
+              payload: s.compact_payload || null,
+            });
+          }
           const { startMs, endMs, durationSec, map } = readStepTimestamps(s.metadata);
           const atMs = endMs || startMs || 0;
           if (atMs > 0) {
@@ -502,11 +574,59 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       }
 
       const lastWithContext = [...parsed].reverse().find(r => r.contextTokens > 0) || parsed[parsed.length - 1] || null;
+      const firstWithContext = parsed.find(r => r.contextTokens > 0) || null;
       const lastWithSpeed = [...parsed].reverse().find(r => r.speed !== null) || null;
       const maxContext = lastWithContext?.maxContextTokens || 200_000;
-      const usedContext = lastWithContext ? (lastWithContext.contextTokens + lastWithContext.replyTokens) : 0;
-      const totalInput = lastWithContext ? lastWithContext.contextTokens : 0;
-      const cacheHitPct = totalInput > 0 ? Math.round((lastWithContext.cachedIn / totalInput) * 100) : null;
+      const rawUsedContext = lastWithContext ? (lastWithContext.contextTokens + lastWithContext.replyTokens) : 0;
+      const lastGenMaxStep = lastWithContext?.stepIndices?.length ? Math.max(...lastWithContext.stepIndices) : -1;
+
+      // Detect if a /compact checkpoint (step_type=23, status=3) just completed AFTER the last LLM generation!
+      // Antigravity does not write a new gen_metadata row until the user sends the next turn, so without this
+      // the UI stays stuck showing the pre-compaction context percentage until the next message.
+      const latestCompact = completedCompacts.length
+        ? completedCompacts.reduce((a, b) => (b.idx > a.idx ? b : a))
+        : null;
+      let compacted = false;
+      let usedContext = rawUsedContext;
+      let uncachedIn = lastWithContext?.uncachedIn || 0;
+      let cachedIn = lastWithContext?.cachedIn || 0;
+      let replyTokens = lastWithContext?.replyTokens || 0;
+      let thinkTokens = lastWithContext?.thinkTokens || 0;
+      let cacheHitPct = lastWithContext?.contextTokens > 0
+        ? Math.round((lastWithContext.cachedIn / lastWithContext.contextTokens) * 100)
+        : null;
+
+      if (latestCompact && latestCompact.idx > lastGenMaxStep) {
+        // Learn exact system-prompt baseline from any earlier completed compact + next gen_metadata pair if present
+        let learnedBaseTokens = 0;
+        for (let ci = completedCompacts.length - 1; ci >= 0; ci--) {
+          const prevCp = completedCompacts[ci];
+          if (prevCp.idx >= latestCompact.idx) continue;
+          const afterGen = parsed.find(g => g.contextTokens > 0 && g.stepIndices.length && Math.min(...g.stepIndices) > prevCp.idx);
+          if (afterGen) {
+            const prevTok = parseCompactStepTokens(prevCp.metadata, prevCp.payload);
+            const base = afterGen.contextTokens - prevTok.summaryTokens - prevTok.extraTokens;
+            if (base >= 4_000 && base <= maxContext * 0.35) {
+              learnedBaseTokens = base;
+              break;
+            }
+          }
+        }
+        compacted = true;
+        usedContext = estimatePostCompactContext({
+          firstGenCtx: firstWithContext?.contextTokens || 0,
+          learnedBaseTokens,
+          maxContext,
+          prevUsedContext: rawUsedContext,
+          compactMetaBuf: latestCompact.metadata,
+          compactPayloadBuf: latestCompact.payload,
+        });
+        uncachedIn = usedContext;
+        cachedIn = 0;
+        replyTokens = 0;
+        thinkTokens = 0;
+        cacheHitPct = null;
+      }
 
       const data = {
         conversationId: basename(dbPath, '.db'),
@@ -519,10 +639,11 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         usedContext,
         maxContext,
         contextPct: maxContext > 0 ? Math.min(100, Math.round((usedContext / maxContext) * 1000) / 10) : 0,
-        uncachedIn: lastWithContext?.uncachedIn || 0,
-        cachedIn: lastWithContext?.cachedIn || 0,
-        replyTokens: lastWithContext?.replyTokens || 0,
-        thinkTokens: lastWithContext?.thinkTokens || 0,
+        compacted,
+        uncachedIn,
+        cachedIn,
+        replyTokens,
+        thinkTokens,
         cacheHitPct,
         speedTokPerSec: lastWithSpeed?.speed ?? null,
         requests: parsed,

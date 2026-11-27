@@ -13,6 +13,8 @@ export const DEFAULT_SETTINGS = {
   showQuotaInFooter: true,
   compactCapsule: 'auto', // 'auto' | 'compact' | 'full'
   showSidebarMonitor: true,
+  showSidebarDock: true,
+  sidebarDockCollapsed: false,
   autoCompactEnabled: false,
   autoCompactThreshold: 80, // 40..95 (%)
   // Module 4: Right-click reveal file in folder
@@ -39,6 +41,15 @@ export const DEFAULT_SETTINGS = {
   wallpaperSaturation: 1.12,
   // Module 8: Built-in GitHub Release Auto-Updater
   autoCheckUpdate: true,
+  // Module 9: No-TUN Proxy Bridge (Antigravity-scoped proxy injection without TUN mode)
+  noTunEnabled: false,
+  noTunSource: 'auto', // 'auto' | 'manual'
+  noTunProxyUrl: '',
+  noTunNoProxy: 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local',
+  noTunSyncShortcuts: true,
+  noTunSyncUserEnv: false,
+  noTunShortcutBootstrapped: false,
+  noTunNoticeDismissed: false,
   // History
   recentReveals: [],
 };
@@ -481,6 +492,8 @@ function sanitizeSettings(raw) {
     showQuotaInFooter: bool('showQuotaInFooter', DEFAULT_SETTINGS.showQuotaInFooter),
     compactCapsule: oneOf(obj.compactCapsule, ['auto', 'compact', 'full'], DEFAULT_SETTINGS.compactCapsule),
     showSidebarMonitor: bool('showSidebarMonitor', DEFAULT_SETTINGS.showSidebarMonitor),
+    showSidebarDock: bool('showSidebarDock', DEFAULT_SETTINGS.showSidebarDock),
+    sidebarDockCollapsed: bool('sidebarDockCollapsed', DEFAULT_SETTINGS.sidebarDockCollapsed),
     autoCompactEnabled: bool('autoCompactEnabled', DEFAULT_SETTINGS.autoCompactEnabled),
     autoCompactThreshold: Math.round(clamp(obj.autoCompactThreshold, 40, 95, DEFAULT_SETTINGS.autoCompactThreshold)),
     revealEnabled: bool('revealEnabled', DEFAULT_SETTINGS.revealEnabled),
@@ -504,6 +517,16 @@ function sanitizeSettings(raw) {
     wallpaperBrightness: clamp(obj.wallpaperBrightness, 0.5, 1.35, DEFAULT_SETTINGS.wallpaperBrightness),
     wallpaperSaturation: clamp(obj.wallpaperSaturation, 0.6, 1.6, DEFAULT_SETTINGS.wallpaperSaturation),
     autoCheckUpdate: bool('autoCheckUpdate', DEFAULT_SETTINGS.autoCheckUpdate),
+    noTunEnabled: bool('noTunEnabled', DEFAULT_SETTINGS.noTunEnabled),
+    noTunSource: oneOf(obj.noTunSource, ['auto', 'manual'], DEFAULT_SETTINGS.noTunSource),
+    noTunProxyUrl: typeof obj.noTunProxyUrl === 'string' ? obj.noTunProxyUrl.trim().slice(0, 180) : DEFAULT_SETTINGS.noTunProxyUrl,
+    noTunNoProxy: typeof obj.noTunNoProxy === 'string' && obj.noTunNoProxy.trim()
+      ? obj.noTunNoProxy.trim().slice(0, 400)
+      : DEFAULT_SETTINGS.noTunNoProxy,
+    noTunSyncShortcuts: bool('noTunSyncShortcuts', DEFAULT_SETTINGS.noTunSyncShortcuts),
+    noTunSyncUserEnv: bool('noTunSyncUserEnv', DEFAULT_SETTINGS.noTunSyncUserEnv),
+    noTunShortcutBootstrapped: bool('noTunShortcutBootstrapped', DEFAULT_SETTINGS.noTunShortcutBootstrapped),
+    noTunNoticeDismissed: bool('noTunNoticeDismissed', DEFAULT_SETTINGS.noTunNoticeDismissed),
     recentReveals: history,
   };
 }
