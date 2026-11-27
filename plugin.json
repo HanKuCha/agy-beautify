@@ -1,7 +1,7 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "All-in-one Antigravity beautification & productivity suite: real-time Liquid Glass/Frosted/Solid & Light/Dark Quick Studio with native titlebar overlay sync, built-in No-TUN Proxy Bridge (auto-inject system HTTP proxy without TUN mode), live quota & reset time countdown, draggable auto-compact context threshold (/compact), full-pane Token & USD Monitor in the left sidebar, curated & custom wallpapers, Gemini Starlight effort slider, auto Chinese localization, right-click reveal file, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

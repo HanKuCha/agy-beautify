@@ -33,6 +33,19 @@ import { createSidebarScript } from './ui_script.mjs';
 
 test('i18n dictionary translates exact and patterned Antigravity UI strings', () => {
   assert.equal(translateUiText('New Conversation'), '新建对话');
+  assert.equal(translateUiText('Workspace'), '工作区');
+  assert.equal(translateUiText('View'), '查看');
+  assert.equal(translateUiText('Window'), '窗口');
+  assert.equal(translateUiText('Interface Layout'), '界面布局');
+  assert.equal(translateUiText('Software Engineering'), '软件工程');
+  assert.equal(
+    translateUiText('When toggled on, Antigravity collects usage data to help Google enhance performance and features.'),
+    '开启后，Antigravity 将收集使用数据以帮助 Google 改进性能与功能。',
+  );
+  assert.equal(
+    translateUiText('You have used some of your 5-hour limit, it will fully refresh in 4 hours, 2 minutes.'),
+    '你已使用部分 5 小时额度，将在 4 小时 2 分钟后完全重置。',
+  );
   assert.equal(translateUiText('Worked for 18s'), '已工作 18s');
   assert.equal(translateUiText('3 files changed'), '已变更 3 个文件');
   assert.equal(translateUiText('4/5 steps'), '4/5 步骤');

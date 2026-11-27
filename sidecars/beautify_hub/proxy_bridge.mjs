@@ -922,9 +922,9 @@ export function syncMacDesktopApp({ enable, antigravityExe = '', shPath = '', de
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.6.0</string>
+  <string>1.6.1</string>
   <key>CFBundleVersion</key>
-  <string>1.6.0</string>
+  <string>1.6.1</string>
   ${iconCopied ? '<key>CFBundleIconFile</key>\n  <string>AppIcon</string>' : ''}
   <key>LSUIElement</key>
   <true/>

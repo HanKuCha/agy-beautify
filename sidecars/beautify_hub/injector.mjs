@@ -829,12 +829,12 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const compiledPatterns = zhPatterns.map(([p, r]) => [new RegExp(p), r]);
   const origTextMap = new WeakMap();
   const origAttrMap = new WeakMap();
-  const i18nSkipSelector = '[data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock';
+  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock';
 
   const translateStr = raw => {
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 90) return null;
+    if (!trimmed || trimmed.length > 360) return null;
     if (Object.prototype.hasOwnProperty.call(zhExact, trimmed)) {
       return raw.replace(trimmed, zhExact[trimmed]);
     }
@@ -858,9 +858,9 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         node.nodeValue = translated;
       }
     }
-    for (const el of root.querySelectorAll?.('[aria-label], [placeholder]') || []) {
+    for (const el of root.querySelectorAll?.('[aria-label], [placeholder], [title]') || []) {
       if (el.closest(i18nSkipSelector)) continue;
-      for (const attr of ['aria-label', 'placeholder']) {
+      for (const attr of ['aria-label', 'placeholder', 'title']) {
         const val = el.getAttribute(attr);
         if (!val) continue;
         const t = translateStr(val);
@@ -883,7 +883,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         origTextMap.delete(node);
       }
     }
-    for (const el of document.querySelectorAll('[aria-label], [placeholder]')) {
+    for (const el of document.querySelectorAll('[aria-label], [placeholder], [title]')) {
       const rec = origAttrMap.get(el);
       if (!rec) continue;
       for (const [k, v] of Object.entries(rec)) el.setAttribute(k, v);

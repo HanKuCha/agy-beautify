@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
+    <img src="https://img.shields.io/badge/Version-1.6.1-10b981?style=flat-square" alt="Version 1.6.1" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
   </p>
@@ -27,7 +27,7 @@
 | **快捷浮窗、左下角状态卡 & 自动压缩** | 左侧栏「设置」上方固定**左下角状态卡片**（支持一键折叠），常驻展示当前上下文占比、可拖拽自动压缩阈值进度条、`⚡ 立即压缩` 按钮与 `5 小时 / 周额度` 实时重置倒计时（支持 `Gemini / Claude` 池切换），压缩完成后立即更新占比；底栏 `✦ xx% · ↻ XhXXm` 胶囊点开可实时切换样式与查看用量 |
 | **Gemini 星尘模型滑条** | 自动屏蔽原生冗长下拉菜单，在输入框上方悬浮流动星尘滑条切思考强度，支持一键切模型家族与 `⚡` 加速（`Shift+点击` 开原生菜单） |
 | **左侧全屏「Token 与美元监控台」** | 分「总览 / 工具与耗时 / 全部会话」三视图，展示总 Token、美元、缓存节省、14 天趋势、Token/耗时环形图、20 周热力图、实时配额与重置时间、工具/命令/技能排行与可搜索会话卡片 |
-| **自动中文汉化 & 右键文件定位** | 开箱即用简体中文界面（跳过对话正文与代码块）；对话内任意文件右键支持打开所在文件夹、默认程序打开、复制路径与在终端打开目录 |
+| **全界面自动中文汉化 & 右键文件定位** | `v1.6.1` 深度补全顶部菜单栏、设置全分页（常规/应用/外观/快捷键/通知/模型/浏览器/账号/反馈等）、自定义与自动化任务全界面简体中文汉化（跳过对话正文与代码块，关闭即完整还原）；对话内任意文件右键支持打开所在文件夹、默认程序打开、复制路径与在终端打开目录 |
 | **一键在线检测与热更新** | 自动检测 GitHub 最新 Release；发现新版本后在浮窗、监控台与侧边栏轻提示，支持 SHA-256 校验、一键原子覆盖与免重启热重载（完整保留个人设置与自定义壁纸） |
 | **免 TUN 代理助手（v1.6.0 新增）** | **首次启用自动在桌面生成 `Antigravity (免 TUN).lnk` 快捷方式并弹出引导提示**：仅需保留梯子普通「系统代理」并关闭 TUN 模式，双击桌面图标即可通过无黑框专属启动器（零全局污染）自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` / `NODE_USE_ENV_PROXY`，另支持可选用户级环境变量同步、一键直通测速与一键还原 |
 
@@ -102,7 +102,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### 方式二：下载 Release 压缩包手动安装
 
-1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.6.0.zip`）。
+1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.6.1.zip`）。
 2. 解压到 Antigravity 插件目录，确保目录结构如下：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
    - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`

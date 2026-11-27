@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-1.6.0-10b981?style=flat-square" alt="Version 1.6.0" />
+    <img src="https://img.shields.io/badge/Version-1.6.1-10b981?style=flat-square" alt="Version 1.6.1" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
   </p>
@@ -27,7 +27,7 @@
   - **Overview**: 6 KPI cards (Tokens, USD + RMB, Cache Savings, Tool Calls, Active Time, Sessions), 14-day trend bar chart, SVG Token/Timing donut chart, 20-week interactive activity heatmap, per-model cost breakdown, and live **5h / Weekly Quota & Reset Time** cards.
   - **Tools & Timings**: Side-by-side Token & Latency donuts, Top 10 Tool Calls (with duration), Top 10 Shell Commands, and Skills / Workspace breakdown.
   - **All Sessions**: Live search, workspace filters, 4 sort modes, circular SVG context gauges, and click-to-jump navigation.
-- **Auto Chinese UI (`zh-CN`) & Right-Click Reveal File**: Cleanly localizes UI chrome while skipping responses/code blocks, and adds right-click `Open in Folder`, `Open`, `Copy Path`, and `Open in Terminal` on any file reference.
+- **Full-UI Auto Chinese (`zh-CN`) & Right-Click Reveal File**: `v1.6.1` expands localization across the top menu bar, all Settings tabs, Customizations, Automations, and tooltip attributes (cleanly skipping chat responses/code blocks and restoring on toggle off), alongside right-click `Open in Folder`, `Open`, `Copy Path`, and `Open in Terminal` on any file reference.
 - **Built-in One-Click GitHub Release Updater**: Automatically checks `hongyanmo/agy-beautify` Releases, verifies SHA-256, atomically swaps plugin files with rollback protection, and hot-reloads in place without touching user settings or custom wallpapers.
 - **No-TUN Proxy Bridge (`v1.6.0`)**: Automatically creates a dedicated **`Antigravity (免 TUN).lnk`** desktop shortcut on first startup in Windows (with a clear onboarding prompt and zero modification to `app.asar` or other apps). Keep only your proxy app's normal **System Proxy** on, disable TUN mode, and launch via the desktop shortcut or one-click restart — includes optional Windows user-level env sync, live HTTP CONNECT latency testing, and one-click restore.
 
@@ -56,7 +56,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### Option 2: Release ZIP
 
-1. Download the latest `agy-beautify-v1.6.0.zip` from **Releases**.
+1. Download the latest `agy-beautify-v1.6.1.zip` from **Releases**.
 2. Extract it into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel.
 4. From `v1.5.0` onward, click **Check Updates / One-Click Update** in Quick Studio, Monitor, or the Sidecar panel whenever a new GitHub Release is published.
