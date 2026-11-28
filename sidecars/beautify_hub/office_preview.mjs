@@ -509,6 +509,13 @@ function parseDocxStyles(zip) {
     if (ol?.attrs?.val !== undefined && Number.isFinite(Number(ol.attrs.val))) {
       out.outlineLvl = Number(ol.attrs.val);
     }
+    const np = firstKid(pPr, 'numPr');
+    if (np) {
+      const nid = firstKid(np, 'numId')?.attrs?.val;
+      const ilvl = firstKid(np, 'ilvl')?.attrs?.val;
+      if (nid !== undefined) out.numId = String(nid);
+      out.numIlvl = ilvl !== undefined && Number.isFinite(Number(ilvl)) ? Number(ilvl) : 0;
+    }
     return out;
   };
 
@@ -751,32 +758,29 @@ function parseDocx(zip, fileName) {
     const plainText = nodeText(pNode).trim();
     if (plainText) stats.paragraphs++;
 
-    // List numbering
-    const numPr = firstKid(pPrNode, 'numPr');
+    // List numbering (supports both direct pPr/numPr and style-inherited numPr such as ListBullet)
+    const numId = pp.numId;
+    const ilvl = Number(pp.numIlvl || 0);
     let listPrefix = '';
     let listIndent = 0;
-    if (numPr) {
-      const numId = firstKid(numPr, 'numId')?.attrs?.val;
-      const ilvl = Number(firstKid(numPr, 'ilvl')?.attrs?.val || 0);
-      if (numId && numId !== '0') {
-        const lvlDef = numbering.getLevel(numId, ilvl);
-        listIndent = 18 + ilvl * 18;
-        if (!lvlDef || lvlDef.numFmt === 'bullet') {
-          const bullets = ['•', '◦', '▪', '‣'];
-          listPrefix = `<span class="doc-list-marker">${bullets[ilvl % bullets.length]}</span>`;
-        } else {
-          const ck = `${numId}:${ilvl}`;
-          const nextVal = (listCounters.get(ck) ?? (lvlDef.start - 1)) + 1;
-          listCounters.set(ck, nextVal);
-          // Reset deeper levels
-          for (let d = ilvl + 1; d <= 6; d++) listCounters.delete(`${numId}:${d}`);
-          let numStr = String(nextVal);
-          if (lvlDef.numFmt === 'lowerLetter') numStr = String.fromCharCode(96 + ((nextVal - 1) % 26) + 1);
-          else if (lvlDef.numFmt === 'upperLetter') numStr = String.fromCharCode(64 + ((nextVal - 1) % 26) + 1);
-          else if (lvlDef.numFmt === 'lowerRoman') numStr = toRoman(nextVal);
-          else if (lvlDef.numFmt === 'upperRoman') numStr = toRoman(nextVal).toUpperCase();
-          listPrefix = `<span class="doc-list-marker">${escHtml(numStr)}.</span>`;
-        }
+    if (numId && numId !== '0') {
+      const lvlDef = numbering.getLevel(numId, ilvl);
+      listIndent = 18 + ilvl * 18;
+      if (!lvlDef || lvlDef.numFmt === 'bullet') {
+        const bullets = ['•', '◦', '▪', '‣'];
+        listPrefix = `<span class="doc-list-marker">${bullets[ilvl % bullets.length]}</span>`;
+      } else {
+        const ck = `${numId}:${ilvl}`;
+        const nextVal = (listCounters.get(ck) ?? (lvlDef.start - 1)) + 1;
+        listCounters.set(ck, nextVal);
+        // Reset deeper levels
+        for (let d = ilvl + 1; d <= 6; d++) listCounters.delete(`${numId}:${d}`);
+        let numStr = String(nextVal);
+        if (lvlDef.numFmt === 'lowerLetter') numStr = String.fromCharCode(96 + ((nextVal - 1) % 26) + 1);
+        else if (lvlDef.numFmt === 'upperLetter') numStr = String.fromCharCode(64 + ((nextVal - 1) % 26) + 1);
+        else if (lvlDef.numFmt === 'lowerRoman') numStr = toRoman(nextVal);
+        else if (lvlDef.numFmt === 'upperRoman') numStr = toRoman(nextVal).toUpperCase();
+        listPrefix = `<span class="doc-list-marker">${escHtml(numStr)}.</span>`;
       }
     }
 
