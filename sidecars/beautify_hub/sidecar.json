@@ -4,7 +4,7 @@
     "server.mjs"
   ],
   "display_name": "AGY Beautify",
-  "description": "免 TUN 代理助手、液态玻璃与深浅色主题、左下角配额重置与上下文压缩卡片、Token/美元监控台、星尘模型滑条、中文汉化与右键文件定位。",
+  "description": "免 TUN 代理助手（支持同步到开始菜单）、侧边栏 Office 文档实时预览（Word/Excel/PPT/CSV）、液态玻璃与深浅色主题、左下角配额重置与上下文压缩卡片、Token/美元监控台、星尘模型滑条、全界面中文汉化与右键文件定位。",
   "has_web_ui": true,
   "restart_policy": "always",
   "ui_config": {

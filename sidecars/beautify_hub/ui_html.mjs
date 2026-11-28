@@ -476,6 +476,13 @@ export function createSidebarHtml() {
           </div>
           <input id="chkNoTunShortcuts" type="checkbox" />
         </div>
+        <div class="toggle-row" id="noTunStartMenuRow">
+          <div>
+            <div class="toggle-title" id="noTunStartMenuTitle">同时往「开始菜单」发一份快捷方式</div>
+            <div class="toggle-sub" id="noTunStartMenuSub">在开始菜单程序目录同步生成「Antigravity (免 TUN).lnk」，支持 Win 键搜索直达与固定到开始屏幕</div>
+          </div>
+          <input id="chkNoTunStartMenu" type="checkbox" />
+        </div>
         <div class="toggle-row">
           <div>
             <div class="toggle-title" id="noTunUserEnvTitle">模式二：同步到 Windows 用户级环境变量</div>
@@ -576,8 +583,19 @@ export function createSidebarHtml() {
       </div>
     </section>
 
-    <!-- Tab 4: Right-Click Reveal File -->
+    <!-- Tab 4: Right-Click Reveal File & Side-Panel Office Preview -->
     <section id="tab-reveal" class="panel">
+      <div class="card">
+        <h3>📄 侧边栏 Office 文档预览（Word / Excel / PPT / CSV）</h3>
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">启用侧边栏 Office 文档快速预览</div>
+            <div class="toggle-sub">点击对话或文件树中的 .docx / .xlsx / .pptx / .csv 时，直接在右侧预览面板渲染正文、三线表、多工作表与幻灯片，文件改动自动刷新</div>
+          </div>
+          <input type="checkbox" data-setting="officePreviewEnabled" />
+        </div>
+      </div>
+
       <div class="card">
         <h3>文件右键定位设置</h3>
         <div class="toggle-row">

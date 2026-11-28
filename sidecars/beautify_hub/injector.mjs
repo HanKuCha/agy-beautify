@@ -182,6 +182,26 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     else showToast('AGY Beautify 桥接尚未就绪', true);
   };
 
+  const pendingInvokes = new Map();
+  let invokeSeq = 1;
+  const invokeSidecarAsync = (payload, timeoutMs = 15000) => new Promise((resolve, reject) => {
+    const fn = globalThis[bindingName];
+    if (typeof fn !== 'function') return reject(new Error('AGY Beautify 桥接尚未就绪'));
+    const replyId = 'r_' + (invokeSeq++) + '_' + Date.now();
+    const timer = setTimeout(() => {
+      pendingInvokes.delete(replyId);
+      reject(new Error('请求超时'));
+    }, timeoutMs);
+    pendingInvokes.set(replyId, data => { clearTimeout(timer); resolve(data); });
+    try {
+      fn(JSON.stringify({ ...payload, replyId }));
+    } catch (err) {
+      clearTimeout(timer);
+      pendingInvokes.delete(replyId);
+      reject(err);
+    }
+  });
+
   // ---------------- Shared Liquid Toast ----------------
   let toastHost = null;
   let toastTimer = null;
@@ -242,7 +262,9 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     }
     const dark = isDarkTheme();
     const pxUrl = px.effectiveProxy?.url || '系统代理';
-    const sig = `${dark}:${pxUrl}:${px.tun?.active ? 1 : 0}`;
+    const isMac = px.platform === 'darwin';
+    const smChecked = Boolean(px.startMenuShortcutEnabled ?? settings.noTunStartMenuShortcut);
+    const sig = `${dark}:${pxUrl}:${px.tun?.active ? 1 : 0}:${smChecked ? 1 : 0}:${px.startMenuShortcut ? 1 : 0}`;
     if (noTunNoticeHost?.isConnected && sig === noTunNoticeSig) return;
     noTunNoticeSig = sig;
     if (!noTunNoticeHost || !noTunNoticeHost.isConnected) {
@@ -258,7 +280,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         * { box-sizing: border-box; }
         @keyframes agySlideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
         .card {
-          width: 326px; pointer-events: auto; border-radius: 16px; padding: 11px 13px;
+          width: 334px; pointer-events: auto; border-radius: 16px; padding: 11px 13px;
           font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
           color: ${dark ? '#f1f5f9' : '#0f172a'};
           background: ${dark ? 'linear-gradient(145deg, rgba(22,30,52,0.92), rgba(14,20,36,0.88))' : 'linear-gradient(145deg, rgba(255,255,255,0.94), rgba(242,247,255,0.9))'};
@@ -276,6 +298,13 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         .x:hover { color: ${dark ? '#f8fafc' : '#0f172a'}; }
         .desc { font-size: 11px; line-height: 1.5; color: ${dark ? '#cbd5e1' : '#334155'}; margin-top: 5px; }
         .desc b { color: ${dark ? '#7dd3fc' : '#1d4ed8'}; }
+        .sm-opt {
+          display: flex; align-items: center; gap: 6px; margin-top: 7px; padding: 5px 8px; border-radius: 8px;
+          background: ${dark ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.04)'};
+          border: 1px solid ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(15,23,42,0.09)'};
+          font-size: 11px; color: ${dark ? '#e2e8f0' : '#334155'}; cursor: pointer; user-select: none;
+        }
+        .sm-opt input { margin: 0; accent-color: #3b82f6; cursor: pointer; }
         .acts { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
         .btn {
           border: 1px solid ${dark ? 'rgba(255,255,255,0.15)' : 'rgba(15,23,42,0.12)'};
@@ -298,6 +327,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         <div class="desc">
           以后无需开启梯子的 TUN 模式：保留普通<b>系统代理</b>（已检测到 ${escHtml(pxUrl)}），双击桌面 <b>Antigravity (免 TUN)</b> 图标启动即可畅连，零修改原程序。
         </div>
+        <label class="sm-opt">
+          <input type="checkbox" id="ntStartMenu" ${smChecked ? 'checked' : ''} />
+          <span>${isMac ? '同时在 ~/Applications 也放一份（方便 Spotlight 搜索）' : '同时往「开始菜单」也发一份快捷方式'}</span>
+        </label>
         <div class="acts">
           <button type="button" class="btn pri" id="ntRestart">⚡ 立即免 TUN 重启</button>
           <button type="button" class="btn" id="ntOk">我知道了</button>
@@ -314,6 +347,14 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     };
     shadow.getElementById('ntClose').onclick = dismiss;
     shadow.getElementById('ntOk').onclick = dismiss;
+    const smChk = shadow.getElementById('ntStartMenu');
+    if (smChk) {
+      smChk.onchange = () => {
+        const on = smChk.checked;
+        settings = { ...settings, noTunStartMenuShortcut: on };
+        invokeSidecar({ action: 'proxyToggleStartMenu', enabled: on });
+      };
+    }
     const rsBtn = shadow.getElementById('ntRestart');
     let armed = false;
     rsBtn.onclick = () => {
@@ -829,7 +870,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const compiledPatterns = zhPatterns.map(([p, r]) => [new RegExp(p), r]);
   const origTextMap = new WeakMap();
   const origAttrMap = new WeakMap();
-  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock';
+  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock, .agy-office-preview-host';
 
   const translateStr = raw => {
     if (typeof raw !== 'string') return null;
@@ -893,10 +934,12 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
 
   let i18nRaf = 0;
   const i18nObserver = new MutationObserver(() => {
-    if (disposed || settings.autoChinese === false || i18nRaf) return;
+    if (disposed || i18nRaf) return;
     i18nRaf = requestAnimationFrame(() => {
       i18nRaf = 0;
-      if (!disposed && settings.autoChinese !== false) runLocalization(document.body);
+      if (disposed) return;
+      if (settings.autoChinese !== false) runLocalization(document.body);
+      if (typeof syncOfficePreviews === 'function') syncOfficePreviews();
     });
   });
   i18nObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -2667,6 +2710,21 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
             invokeSidecar({ action: 'proxyEnsureDesktop' });
           };
           pxActs.appendChild(btnDesk);
+        }
+        if (supportsDesk) {
+          const smOn = Boolean(px.startMenuShortcutEnabled ?? settings.noTunStartMenuShortcut);
+          const smLbl = px.platform === 'darwin' ? '应用程序' : '开始菜单';
+          const btnSm = document.createElement('button');
+          btnSm.type = 'button';
+          btnSm.className = 'auto-switch' + (smOn ? ' on' : '');
+          btnSm.title = smOn ? `点击从${smLbl}移除免 TUN 快捷方式` : `同时往${smLbl}发一份免 TUN 快捷方式`;
+          btnSm.textContent = smOn ? `✓ ${smLbl}` : `+ ${smLbl}`;
+          btnSm.onclick = () => {
+            btnSm.textContent = '同步中...';
+            settings = { ...settings, noTunStartMenuShortcut: !smOn };
+            invokeSidecar({ action: 'proxyToggleStartMenu', enabled: !smOn });
+          };
+          pxActs.appendChild(btnSm);
         }
         if (pxEnabled && !pxRunning && supportsDesk) {
           const btnRs = document.createElement('button');
@@ -4550,11 +4608,744 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     }
   };
 
+  // ---------------- Module 10: In-Pane Office Document Preview (Word / Excel / PowerPoint / CSV) ----------------
+  const OFFICE_EXT_RE = /\.(docx|xlsx|pptx|csv|tsv|doc|xls|ppt|wps|et|dps|odt|ods|odp|rtf)$/i;
+  const officeMounts = new Map(); // bodyWrap -> mountRecord
+  let officeStatTick = 0;
+
+  const colIndexToLetters = idx => {
+    let n = idx + 1;
+    let s = '';
+    while (n > 0) {
+      const r = (n - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s;
+  };
+
+  const fmtFileSize = bytes => {
+    const b = Number(bytes) || 0;
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  };
+
+  const resolveViewerFileUri = (fv, noPreview) => {
+    try {
+      const crumbs = fv?.querySelectorAll?.('nav[aria-label="File path breadcrumbs"] [data-uri]');
+      if (crumbs && crumbs.length > 0) {
+        const lastUri = crumbs[crumbs.length - 1].getAttribute('data-uri');
+        if (lastUri) return lastUri;
+      }
+    } catch {}
+    try {
+      const tabParam = new URLSearchParams(location.search).get('tab') || '';
+      if (tabParam.startsWith('file__')) return tabParam.slice(6);
+    } catch {}
+    try {
+      const dlText = noPreview?.querySelector?.('button, a')?.textContent?.trim() || '';
+      const rawName = dlText.replace(/^Download\s+/i, '').trim();
+      let decodedName = rawName;
+      try { decodedName = decodeURIComponent(rawName); } catch {}
+      if (decodedName) {
+        for (const tabEl of document.querySelectorAll('[data-tab-id^="file__"]')) {
+          const tid = tabEl.getAttribute('data-tab-id') || '';
+          const tTitle = tabEl.getAttribute('title') || '';
+          let decTid = tid;
+          try { decTid = decodeURIComponent(tid); } catch {}
+          if (tTitle === decodedName || decTid.endsWith('/' + decodedName) || decTid.endsWith('\\' + decodedName)) {
+            return tid.slice(6);
+          }
+        }
+      }
+    } catch {}
+    return '';
+  };
+
+  const unmountOfficeRecord = (bodyWrap, rec) => {
+    try { rec?.resizeObs?.disconnect?.(); } catch {}
+    try { rec?.host?.remove(); } catch {}
+    if (rec?.noPreview) {
+      try { rec.noPreview.style.visibility = ''; } catch {}
+    }
+    if (rec?.forcedPos && bodyWrap) {
+      try { bodyWrap.style.position = ''; } catch {}
+    }
+    officeMounts.delete(bodyWrap);
+  };
+
+  const disposeOfficePreviews = () => {
+    for (const [wrap, rec] of [...officeMounts.entries()]) unmountOfficeRecord(wrap, rec);
+    officeMounts.clear();
+  };
+
+  const renderOfficeShadow = rec => {
+    if (!rec?.host?.shadowRoot) return;
+    const shadow = rec.host.shadowRoot;
+    const dark = isDarkTheme();
+    const d = rec.data;
+    const surfaceBg = dark ? 'rgba(13,18,32,0.96)' : 'rgba(248,250,252,0.98)';
+    const barBg = dark ? 'rgba(20,27,45,0.92)' : 'rgba(255,255,255,0.94)';
+    const borderCol = dark ? 'rgba(255,255,255,0.10)' : 'rgba(15,23,42,0.10)';
+    const textCol = dark ? '#e2e8f0' : '#0f172a';
+    const subCol = dark ? '#94a3b8' : '#64748b';
+    const btnBg = dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.05)';
+    const btnHover = dark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.10)';
+    const accent = d?.accent || '#3b82f6';
+    const badge = d?.badge || 'FILE';
+    const fileName = d?.fileName || decodeURIComponent((rec.uri.split(/[\\/]/).pop() || '文档'));
+
+    const prevScrollEl = shadow.querySelector('.ov-body');
+    const savedScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
+    let statsTxt = '';
+    if (d?.ok && d.kind === 'docx') {
+      const s = d.stats || {};
+      const parts = [];
+      if (s.words) parts.push(`${s.words} 字`);
+      if (s.tables) parts.push(`${s.tables} 表格`);
+      if (s.images) parts.push(`${s.images} 图`);
+      parts.push(fmtFileSize(d.size));
+      statsTxt = parts.join(' · ');
+    } else if (d?.ok && d.kind === 'xlsx') {
+      const s = d.stats || {};
+      statsTxt = `${s.sheetCount || 1} 个工作表 · ${s.totalRows || 0} 行 · ${fmtFileSize(d.size)}`;
+    } else if (d?.ok && d.kind === 'pptx') {
+      const s = d.stats || {};
+      statsTxt = `${s.slideCount || 0} 页幻灯片${s.images ? ` · ${s.images} 图` : ''} · ${fmtFileSize(d.size)}`;
+    } else if (d?.size) {
+      statsTxt = fmtFileSize(d.size);
+    }
+
+    const commonCss = `
+      * { box-sizing: border-box; }
+      :host { display: flex; flex-direction: column; width: 100%; height: 100%; overflow: hidden; }
+      .ov-root {
+        display: flex; flex-direction: column; width: 100%; height: 100%; overflow: hidden;
+        background: ${surfaceBg}; color: ${textCol};
+        font-family: system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+        position: relative;
+      }
+      .ov-bar {
+        flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        min-height: 40px; padding: 6px 12px;
+        background: ${barBg}; border-bottom: 1px solid ${borderCol};
+        backdrop-filter: blur(14px);
+      }
+      .ov-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+      .ov-badge {
+        flex-shrink: 0; font-size: 10px; font-weight: 800; letter-spacing: 0.4px;
+        padding: 2px 7px; border-radius: 6px; color: #fff; background: ${accent};
+      }
+      .ov-name { font-size: 12px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ov-stat { font-size: 11px; color: ${subCol}; white-space: nowrap; flex-shrink: 0; }
+      .ov-live-pill {
+        font-size: 10px; font-weight: 700; color: #10b981; background: rgba(16,185,129,0.14);
+        border: 1px solid rgba(16,185,129,0.35); border-radius: 999px; padding: 1px 7px;
+        flex-shrink: 0;
+      }
+      .ov-acts { display: flex; align-items: center; gap: 5px; flex-shrink: 0; flex-wrap: wrap; }
+      .ov-btn {
+        border: 1px solid ${borderCol}; background: ${btnBg}; color: ${textCol};
+        border-radius: 7px; padding: 4px 8px; font-size: 11px; font-weight: 600;
+        cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+        transition: background 120ms ease;
+      }
+      .ov-btn:hover { background: ${btnHover}; }
+      .ov-btn.pri {
+        border-color: transparent; color: #fff;
+        background: linear-gradient(135deg, ${accent}, #4f46e5);
+      }
+      .ov-btn.on { border-color: ${accent}; color: ${dark ? '#93c5fd' : accent}; background: ${dark ? 'rgba(59,130,246,0.18)' : 'rgba(59,130,246,0.10)'}; }
+      .ov-inp {
+        width: 150px; padding: 4px 8px; border-radius: 7px; font-size: 11px; outline: none;
+        border: 1px solid ${borderCol}; background: ${dark ? 'rgba(0,0,0,0.28)' : '#ffffff'}; color: ${textCol};
+      }
+      .ov-inp:focus { border-color: ${accent}; }
+      .ov-main { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
+      .ov-body { flex: 1; min-width: 0; min-height: 0; overflow: auto; position: relative; }
+      .ov-center {
+        height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 12px; padding: 28px; text-align: center;
+      }
+      .ov-card {
+        max-width: 440px; padding: 22px 24px; border-radius: 16px;
+        background: ${barBg}; border: 1px solid ${borderCol};
+        box-shadow: 0 14px 36px rgba(0,0,0,${dark ? '0.36' : '0.08'});
+      }
+      .ov-card h4 { margin: 0 0 8px; font-size: 14px; font-weight: 700; }
+      .ov-card p { margin: 0 0 14px; font-size: 12px; line-height: 1.6; color: ${subCol}; }
+
+      /* Word Paper & Outline */
+      .ov-outline {
+        width: 210px; flex-shrink: 0; overflow-y: auto; padding: 10px 8px;
+        background: ${barBg}; border-right: 1px solid ${borderCol};
+      }
+      .ov-ol-hd { font-size: 11px; font-weight: 700; color: ${subCol}; padding: 2px 8px 8px; }
+      .ov-ol-item {
+        display: block; width: 100%; text-align: left; border: 0; background: transparent;
+        color: ${textCol}; font-size: 11.5px; line-height: 1.4; padding: 5px 8px; border-radius: 6px;
+        cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .ov-ol-item:hover { background: ${btnHover}; }
+      .doc-stage {
+        padding: 20px 18px 42px; display: flex; justify-content: center; min-height: 100%;
+      }
+      .doc-paper {
+        width: 100%; max-width: ${Math.round((d?.pageWidthPt || 595) * 1.28)}px;
+        border-radius: 10px; padding: 36px 42px;
+        font-family: "Microsoft YaHei","PingFang SC","SimSun",Georgia,serif;
+        font-size: 11pt; line-height: 1.72; word-break: break-word;
+        transform-origin: top center;
+        ${rec.paperLight
+          ? 'background:#ffffff; color:#1e293b; box-shadow:0 12px 36px rgba(0,0,0,0.22); border:1px solid rgba(15,23,42,0.08);'
+          : 'background:#111827; color:#e2e8f0; box-shadow:0 12px 36px rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.10);'}
+      }
+      .doc-paper.dark-paper .doc-tbl td, .doc-paper.dark-paper .doc-tbl th { border-color: rgba(203,213,225,0.55) !important; }
+      .doc-paper.dark-paper [data-ink="dark"] { color: #f1f5f9 !important; }
+      .doc-paper.dark-paper [data-ink="darkblue"] { color: #7dd3fc !important; }
+      .doc-paper.dark-paper .doc-link { color: #60a5fa !important; }
+      .doc-h { margin: 14pt 0 6pt; font-weight: 800; line-height: 1.35; }
+      .doc-h1 { font-size: 19pt; }
+      .doc-h2 { font-size: 15pt; }
+      .doc-h3 { font-size: 12.5pt; }
+      .doc-h4, .doc-h5, .doc-h6 { font-size: 11pt; }
+      .doc-p { margin: 0 0 6pt; }
+      .doc-empty { margin: 0; line-height: 0.7; }
+      .doc-list-marker { position: absolute; left: 0; font-weight: 700; opacity: 0.85; }
+      .doc-hr { border: 0; margin: 10pt 0; }
+      .doc-link { color: #2563eb; text-decoration: underline; }
+      .doc-img { display: block; max-width: 100%; height: auto; margin: 10px auto; border-radius: 6px; cursor: zoom-in; }
+      .doc-page-break {
+        display: flex; align-items: center; gap: 10px; margin: 18px 0; color: #94a3b8; font-size: 10px;
+      }
+      .doc-page-break::before, .doc-page-break::after { content: ''; flex: 1; height: 1px; background: rgba(148,163,184,0.35); }
+      .doc-tbl-wrap { width: 100%; overflow-x: auto; margin: 10pt 0 12pt; }
+      .doc-tbl { width: 100%; border-collapse: collapse; font-size: 10pt; line-height: 1.5; }
+      .doc-tbl th, .doc-tbl td { padding: 6px 9px; text-align: left; }
+      .doc-tbl p { margin: 0 0 2pt; }
+      .doc-tbl p:last-child { margin-bottom: 0; }
+
+      /* Excel / CSV Grid */
+      .xl-wrap { width: 100%; height: 100%; overflow: auto; }
+      .xl-tbl { border-collapse: separate; border-spacing: 0; font-size: 12px; min-width: 100%; }
+      .xl-tbl th, .xl-tbl td {
+        border-right: 1px solid ${borderCol}; border-bottom: 1px solid ${borderCol};
+        padding: 5px 9px; white-space: pre-wrap; word-break: break-word; max-width: 360px; vertical-align: middle;
+      }
+      .xl-col-hd {
+        position: sticky; top: 0; z-index: 4; text-align: center; font-weight: 700; font-size: 11px;
+        color: ${subCol}; background: ${dark ? '#172033' : '#f1f5f9'}; user-select: none;
+      }
+      .xl-row-hd {
+        position: sticky; left: 0; z-index: 3; text-align: center; font-weight: 600; font-size: 11px; width: 42px; min-width: 42px;
+        color: ${subCol}; background: ${dark ? '#172033' : '#f1f5f9'}; user-select: none;
+      }
+      .xl-corner { position: sticky; top: 0; left: 0; z-index: 5; background: ${dark ? '#1e293b' : '#e2e8f0'}; }
+      .xl-cell { cursor: copy; background: ${dark ? 'rgba(15,23,42,0.5)' : '#ffffff'}; }
+      .xl-cell:hover { outline: 1.5px solid ${accent}; outline-offset: -1.5px; }
+      .xl-cell.hit { background: ${dark ? 'rgba(250,204,21,0.22)' : '#fef9c3'} !important; }
+      .xl-tabs {
+        flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 5px 10px;
+        overflow-x: auto; background: ${barBg}; border-top: 1px solid ${borderCol};
+      }
+      .xl-tab {
+        border: 1px solid transparent; background: transparent; color: ${subCol};
+        border-radius: 7px; padding: 4px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+      }
+      .xl-tab:hover { background: ${btnHover}; color: ${textCol}; }
+      .xl-tab.active {
+        background: ${dark ? 'rgba(22,163,74,0.22)' : 'rgba(22,163,74,0.12)'};
+        border-color: rgba(22,163,74,0.45); color: ${dark ? '#86efac' : '#15803d'};
+      }
+      .xl-trunc {
+        padding: 7px 12px; font-size: 11px; color: ${dark ? '#fde047' : '#a16207'};
+        background: ${dark ? 'rgba(234,179,8,0.12)' : '#fefce8'}; border-bottom: 1px solid ${borderCol};
+      }
+
+      /* PowerPoint Slide Stage */
+      .ppt-stage { padding: 18px 20px 32px; display: flex; flex-direction: column; align-items: center; gap: 18px; }
+      .ppt-slide-shell { width: 100%; max-width: 980px; }
+      .ppt-slide-num { font-size: 11px; font-weight: 700; color: ${subCol}; margin-bottom: 6px; display: flex; justify-content: space-between; }
+      .ppt-frame-outer {
+        width: 100%; position: relative; overflow: hidden; border-radius: 10px;
+        box-shadow: 0 14px 38px rgba(0,0,0,0.34); border: 1px solid ${borderCol}; background: #ffffff;
+      }
+      .ppt-canvas {
+        position: absolute; left: 0; top: 0; transform-origin: top left; overflow: hidden;
+        color: #111827; font-family: "Microsoft YaHei","PingFang SC","Segoe UI",sans-serif;
+      }
+      .sl-el { position: absolute; overflow: hidden; }
+      .sl-shape { padding: 6px 10px; line-height: 1.38; font-size: 18px; }
+      .sl-title-p { font-size: 32px; font-weight: 800; }
+      .sl-p { margin-bottom: 5px; }
+      .sl-bu { display: inline-block; margin-right: 6px; opacity: 0.8; }
+      .sl-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+      .sl-tbl { width: 100%; height: 100%; border-collapse: collapse; font-size: 13px; background: #ffffff; color: #111827; }
+      .sl-tbl td { border: 1px solid #cbd5e1; padding: 5px 8px; vertical-align: middle; }
+      .ppt-notes {
+        margin-top: 8px; padding: 8px 12px; border-radius: 8px; font-size: 11.5px; line-height: 1.5;
+        background: ${barBg}; border: 1px solid ${borderCol}; color: ${subCol};
+      }
+      .ppt-thumbs {
+        flex-shrink: 0; display: flex; align-items: center; gap: 6px; padding: 6px 12px;
+        overflow-x: auto; background: ${barBg}; border-top: 1px solid ${borderCol};
+      }
+      .ppt-th {
+        border: 1px solid ${borderCol}; background: ${btnBg}; color: ${textCol};
+        border-radius: 7px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;
+      }
+      .ppt-th.active { border-color: ${accent}; background: ${accent}; color: #fff; }
+
+      /* Image Lightbox */
+      .ov-lb {
+        position: absolute; inset: 0; z-index: 40; display: none; align-items: center; justify-content: center;
+        background: rgba(2,6,23,0.82); backdrop-filter: blur(8px); padding: 24px; cursor: zoom-out;
+      }
+      .ov-lb.open { display: flex; }
+      .ov-lb img { max-width: 96%; max-height: 94%; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); }
+    `;
+
+    // Build format-specific toolbar controls
+    let extraControls = '';
+    if (d?.ok && d.kind === 'docx') {
+      if (d.outline?.length) {
+        extraControls += `<button type="button" class="ov-btn${rec.showOutline ? ' on' : ''}" id="ovOlBtn">📑 目录</button>`;
+      }
+      extraControls += `<button type="button" class="ov-btn" id="ovPaperBtn">${rec.paperLight ? '🌙 深色阅读' : '📄 白纸模式'}</button>`;
+      extraControls += `<button type="button" class="ov-btn" id="ovZmOut" title="缩小">−</button><span class="ov-stat" id="ovZmLbl">${Math.round(rec.zoom * 100)}%</span><button type="button" class="ov-btn" id="ovZmIn" title="放大">+</button>`;
+    } else if (d?.ok && d.kind === 'xlsx') {
+      extraControls += `<input type="text" class="ov-inp" id="ovSearch" placeholder="🔍 搜索单元格..." value="${escHtml(rec.searchQuery || '')}" />`;
+    } else if (d?.ok && d.kind === 'pptx' && d.slides?.length) {
+      const n = d.slides.length;
+      extraControls += `<button type="button" class="ov-btn${rec.slideMode === 'deck' ? ' on' : ''}" id="ovPptMode">${rec.slideMode === 'deck' ? '📜 连续滚动' : '🎞 逐页放映'}</button>`;
+      if (rec.slideMode === 'deck') {
+        extraControls += `<button type="button" class="ov-btn" id="ovPrev">◀</button><span class="ov-stat">${rec.slideIdx + 1} / ${n}</span><button type="button" class="ov-btn" id="ovNext">▶</button>`;
+      }
+    }
+
+    // Build body HTML
+    let mainHtml = '';
+    let footerHtml = '';
+
+    if (rec.loading && !d) {
+      mainHtml = `<div class="ov-body"><div class="ov-center"><div class="ov-card"><h4>正在解析 ${escHtml(fileName)}...</h4><p>零依赖本地即时渲染中，请稍候片刻。</p></div></div></div>`;
+    } else if (!d || !d.ok || d.kind === 'error') {
+      mainHtml = `<div class="ov-body"><div class="ov-center"><div class="ov-card">
+        <h4>暂无法预览此文件</h4>
+        <p>${escHtml(d?.error || '文件解析异常，可使用系统默认程序直接打开。')}</p>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button type="button" class="ov-btn pri" id="ovOpenCard">↗ 用本机应用打开</button>
+          <button type="button" class="ov-btn" id="ovRevCard">📂 打开所在文件夹</button>
+        </div>
+      </div></div></div>`;
+    } else if (d.kind === 'legacy') {
+      mainHtml = `<div class="ov-body"><div class="ov-center"><div class="ov-card">
+        <div style="margin-bottom:10px;"><span class="ov-badge">${escHtml(d.badge)}</span></div>
+        <h4>${escHtml(fileName)}</h4>
+        <p>${escHtml(d.message)}</p>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button type="button" class="ov-btn pri" id="ovOpenCard">↗ 用系统默认程序打开</button>
+          <button type="button" class="ov-btn" id="ovRevCard">📂 打开所在文件夹</button>
+        </div>
+      </div></div></div>`;
+    } else if (d.kind === 'docx') {
+      const olHtml = rec.showOutline && d.outline?.length
+        ? `<div class="ov-outline"><div class="ov-ol-hd">文档大纲 (${d.outline.length})</div>${d.outline.map(o => `<button type="button" class="ov-ol-item" data-hid="${escHtml(o.id)}" style="padding-left:${8 + (o.level - 1) * 12}px" title="${escHtml(o.text)}">${escHtml(o.text)}</button>`).join('')}</div>`
+        : '';
+      const zStyle = rec.zoom !== 1 ? `style="zoom:${rec.zoom.toFixed(2)}"` : '';
+      mainHtml = `${olHtml}<div class="ov-body"><div class="doc-stage"><article class="doc-paper${rec.paperLight ? '' : ' dark-paper'}" ${zStyle}>${d.html}</article></div></div>`;
+    } else if (d.kind === 'xlsx') {
+      const sheets = d.sheets || [];
+      const sIdx = Math.max(0, Math.min(sheets.length - 1, rec.sheetIdx || 0));
+      const sh = sheets[sIdx];
+      if (!sh || !sh.rows?.length) {
+        mainHtml = `<div class="ov-body"><div class="ov-center"><div class="ov-card"><h4>工作表为空</h4><p>当前工作表「${escHtml(sh?.name || 'Sheet1')}」暂无单元格数据。</p></div></div></div>`;
+      } else {
+        const q = (rec.searchQuery || '').trim().toLowerCase();
+        const cols = sh.renderCols || 0;
+        let headCols = '<th class="xl-corner"></th>';
+        for (let c = 0; c < cols; c++) {
+          const w = sh.colWidths?.[c] ? ` style="min-width:${sh.colWidths[c]}px"` : '';
+          headCols += `<th class="xl-col-hd"${w}>${colIndexToLetters(c)}</th>`;
+        }
+        let bodyRows = '';
+        let matchCount = 0;
+        for (let r = 0; r < sh.rows.length; r++) {
+          const row = sh.rows[r];
+          if (q && r > 0) {
+            const matched = row.some(cell => cell && String(cell.v || '').toLowerCase().includes(q));
+            if (!matched) continue;
+            matchCount++;
+          }
+          let tds = `<td class="xl-row-hd">${r + 1}</td>`;
+          for (let c = 0; c < row.length; c++) {
+            const cell = row[c];
+            if (cell === null) continue;
+            const val = String(cell.v ?? '');
+            const isHit = Boolean(q && val.toLowerCase().includes(q));
+            const css = [];
+            if (cell.b) css.push('font-weight:700');
+            if (cell.bg) {
+              const bgM = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(cell.bg);
+              const bgLum = bgM ? (0.299 * parseInt(bgM[1], 16) + 0.587 * parseInt(bgM[2], 16) + 0.114 * parseInt(bgM[3], 16)) : 255;
+              const autoFg = bgLum < 140 ? '#f8fafc' : '#0f172a';
+              let fg = autoFg;
+              if (cell.c) {
+                const cM = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(cell.c);
+                const cLum = cM ? (0.299 * parseInt(cM[1], 16) + 0.587 * parseInt(cM[2], 16) + 0.114 * parseInt(cM[3], 16)) : 128;
+                if (Math.abs(cLum - bgLum) >= 70) fg = cell.c;
+              }
+              css.push(`background:${cell.bg};color:${fg}`);
+            } else if (cell.c && !dark) {
+              css.push(`color:${cell.c}`);
+            }
+            if (cell.a) css.push(`text-align:${cell.a}`);
+            const attrs = [`class="xl-cell${isHit ? ' hit' : ''}"`];
+            if (cell.cs > 1) attrs.push(`colspan="${cell.cs}"`);
+            if (cell.rs > 1) attrs.push(`rowspan="${cell.rs}"`);
+            if (css.length) attrs.push(`style="${css.join(';')}"`);
+            tds += `<td ${attrs.join(' ')}>${escHtml(val)}</td>`;
+          }
+          bodyRows += `<tr>${tds}</tr>`;
+        }
+        const truncBar = sh.truncated
+          ? `<div class="xl-trunc">当前工作表共 ${sh.totalRows} 行 × ${sh.totalCols} 列，侧边栏已截取前 ${sh.rows.length} 行 × ${cols} 列以保证流畅，点击右上角「↗ 默认程序」查看完整数据。</div>`
+          : (q ? `<div class="xl-trunc">筛选「${escHtml(rec.searchQuery)}」：命中 ${matchCount} 行（点击任意单元格可快速复制内容）</div>` : '');
+        mainHtml = `<div class="ov-body">${truncBar}<div class="xl-wrap"><table class="xl-tbl"><thead><tr>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div></div>`;
+      }
+      if (sheets.length > 0) {
+        footerHtml = `<div class="xl-tabs">${sheets.map((s, i) => `<button type="button" class="xl-tab${i === sIdx ? ' active' : ''}" data-sidx="${i}">${escHtml(s.name)} <span style="opacity:0.65;font-size:10px;">(${s.totalRows})</span></button>`).join('')}</div>`;
+      }
+    } else if (d.kind === 'pptx') {
+      const slides = d.slides || [];
+      if (!slides.length) {
+        mainHtml = `<div class="ov-body"><div class="ov-center"><div class="ov-card"><h4>演示文稿为空</h4><p>未检测到可显示的幻灯片页面。</p></div></div></div>`;
+      } else {
+        const renderSlideHtml = sl => {
+          const bgCss = sl.bgImage
+            ? `background:url('${sl.bgImage}') center/cover no-repeat`
+            : `background:${sl.bgColor || '#ffffff'}`;
+          const elsHtml = (sl.elements || []).map(el => {
+            const b = el.box || { left: 5, top: 10, width: 90, height: 80 };
+            const pos = `left:${b.left.toFixed(2)}%;top:${b.top.toFixed(2)}%;width:${b.width.toFixed(2)}%;height:${b.height.toFixed(2)}%;`;
+            if (el.type === 'image') {
+              return `<div class="sl-el" style="${pos}"><img class="sl-img" src="${el.src}" alt="" /></div>`;
+            }
+            if (el.type === 'table') {
+              return `<div class="sl-el" style="${pos}overflow:auto;">${el.html}</div>`;
+            }
+            const fillCss = el.fill ? `background:${el.fill};border-radius:6px;` : '';
+            return `<div class="sl-el sl-shape" style="${pos}${fillCss}">${el.html || ''}</div>`;
+          }).join('');
+          const notesHtml = sl.notes ? `<div class="ppt-notes"><b>演讲者备注：</b>${escHtml(sl.notes)}</div>` : '';
+          return `<div class="ppt-slide-shell">
+            <div class="ppt-slide-num"><span>第 ${sl.index} 页 / 共 ${d.totalSlides || slides.length} 页</span></div>
+            <div class="ppt-frame-outer" data-refw="${d.refWidthPx || 960}" data-refh="${d.refHeightPx || 540}">
+              <div class="ppt-canvas" style="width:${d.refWidthPx || 960}px;height:${d.refHeightPx || 540}px;${bgCss}">${elsHtml}</div>
+            </div>
+            ${notesHtml}
+          </div>`;
+        };
+        const toShow = rec.slideMode === 'deck'
+          ? [slides[Math.max(0, Math.min(slides.length - 1, rec.slideIdx || 0))]]
+          : slides;
+        mainHtml = `<div class="ov-body"><div class="ppt-stage">${toShow.map(renderSlideHtml).join('')}</div></div>`;
+        if (rec.slideMode === 'deck' && slides.length > 1) {
+          footerHtml = `<div class="ppt-thumbs">${slides.map((s, i) => `<button type="button" class="ppt-th${i === rec.slideIdx ? ' active' : ''}" data-pidx="${i}">P${s.index}</button>`).join('')}</div>`;
+        }
+      }
+    }
+
+    shadow.innerHTML = `
+      <style>${commonCss}</style>
+      <div class="ov-root">
+        <div class="ov-bar">
+          <div class="ov-left">
+            <span class="ov-badge">${escHtml(badge)}</span>
+            <span class="ov-name" title="${escHtml(d?.localPath || fileName)}">${escHtml(fileName)}</span>
+            ${statsTxt ? `<span class="ov-stat">${escHtml(statsTxt)}</span>` : ''}
+            ${rec.justUpdated ? '<span class="ov-live-pill">✓ 已实时同步</span>' : ''}
+          </div>
+          <div class="ov-acts">
+            ${extraControls}
+            <button type="button" class="ov-btn" id="ovReload" title="重新加载最新文档">🔄 刷新</button>
+            <button type="button" class="ov-btn pri" id="ovOpen" title="用本机 Word / Excel / PowerPoint / WPS 打开">↗ 默认程序</button>
+            <button type="button" class="ov-btn" id="ovReveal" title="在文件夹中定位">📂</button>
+          </div>
+        </div>
+        <div class="ov-main">${mainHtml}</div>
+        ${footerHtml}
+        <div class="ov-lb" id="ovLb"><img id="ovLbImg" src="" alt="" /></div>
+      </div>
+    `;
+
+    // Restore scroll position when refreshing in-place
+    const bodyEl = shadow.querySelector('.ov-body');
+    if (bodyEl && savedScrollTop > 0) bodyEl.scrollTop = savedScrollTop;
+
+    // Wire common buttons
+    const doOpen = () => invokeSidecar({ action: 'open', raw: rec.uri });
+    const doReveal = () => invokeSidecar({ action: 'reveal', raw: rec.uri });
+    shadow.getElementById('ovOpen')?.addEventListener('click', doOpen);
+    shadow.getElementById('ovOpenCard')?.addEventListener('click', doOpen);
+    shadow.getElementById('ovReveal')?.addEventListener('click', doReveal);
+    shadow.getElementById('ovRevCard')?.addEventListener('click', doReveal);
+    shadow.getElementById('ovReload')?.addEventListener('click', () => void loadOfficeRecord(rec, true));
+
+    // Word interactions
+    shadow.getElementById('ovPaperBtn')?.addEventListener('click', () => {
+      rec.paperLight = !rec.paperLight;
+      renderOfficeShadow(rec);
+    });
+    shadow.getElementById('ovOlBtn')?.addEventListener('click', () => {
+      rec.showOutline = !rec.showOutline;
+      renderOfficeShadow(rec);
+    });
+    shadow.getElementById('ovZmOut')?.addEventListener('click', () => {
+      rec.zoom = Math.max(0.7, Number((rec.zoom - 0.1).toFixed(2)));
+      renderOfficeShadow(rec);
+    });
+    shadow.getElementById('ovZmIn')?.addEventListener('click', () => {
+      rec.zoom = Math.min(1.6, Number((rec.zoom + 0.1).toFixed(2)));
+      renderOfficeShadow(rec);
+    });
+    for (const btn of shadow.querySelectorAll('.ov-ol-item[data-hid]')) {
+      btn.addEventListener('click', () => {
+        const target = shadow.getElementById(btn.dataset.hid);
+        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+    const lb = shadow.getElementById('ovLb');
+    const lbImg = shadow.getElementById('ovLbImg');
+    if (lb && lbImg) {
+      lb.addEventListener('click', () => lb.classList.remove('open'));
+      for (const im of shadow.querySelectorAll('.doc-img')) {
+        im.addEventListener('click', () => {
+          lbImg.src = im.src;
+          lb.classList.add('open');
+        });
+      }
+    }
+
+    // Excel / CSV interactions
+    const searchInp = shadow.getElementById('ovSearch');
+    if (searchInp) {
+      let stmr = null;
+      searchInp.addEventListener('input', () => {
+        clearTimeout(stmr);
+        stmr = setTimeout(() => {
+          rec.searchQuery = searchInp.value;
+          const pos = searchInp.selectionStart;
+          renderOfficeShadow(rec);
+          const nextInp = shadow.getElementById('ovSearch');
+          if (nextInp) { nextInp.focus(); try { nextInp.setSelectionRange(pos, pos); } catch {} }
+        }, 160);
+      });
+    }
+    for (const tab of shadow.querySelectorAll('.xl-tab[data-sidx]')) {
+      tab.addEventListener('click', () => {
+        rec.sheetIdx = Number(tab.dataset.sidx) || 0;
+        renderOfficeShadow(rec);
+      });
+    }
+    for (const td of shadow.querySelectorAll('.xl-cell')) {
+      td.addEventListener('click', () => {
+        const txt = td.textContent || '';
+        if (!txt) return;
+        navigator.clipboard?.writeText(txt).then(() => showToast(`已复制：${txt.slice(0, 40)}`)).catch(() => {});
+      });
+    }
+
+    // PowerPoint interactions + responsive slide canvas scaling
+    shadow.getElementById('ovPptMode')?.addEventListener('click', () => {
+      rec.slideMode = rec.slideMode === 'deck' ? 'scroll' : 'deck';
+      renderOfficeShadow(rec);
+    });
+    shadow.getElementById('ovPrev')?.addEventListener('click', () => {
+      rec.slideIdx = Math.max(0, (rec.slideIdx || 0) - 1);
+      renderOfficeShadow(rec);
+    });
+    shadow.getElementById('ovNext')?.addEventListener('click', () => {
+      const max = (d?.slides?.length || 1) - 1;
+      rec.slideIdx = Math.min(max, (rec.slideIdx || 0) + 1);
+      renderOfficeShadow(rec);
+    });
+    for (const th of shadow.querySelectorAll('.ppt-th[data-pidx]')) {
+      th.addEventListener('click', () => {
+        rec.slideIdx = Number(th.dataset.pidx) || 0;
+        renderOfficeShadow(rec);
+      });
+    }
+    if (d?.kind === 'pptx') {
+      const rescaleSlides = () => {
+        for (const outer of shadow.querySelectorAll('.ppt-frame-outer')) {
+          const refW = Number(outer.dataset.refw) || 960;
+          const refH = Number(outer.dataset.refh) || 540;
+          const w = outer.clientWidth || 640;
+          const scale = w / refW;
+          outer.style.height = Math.max(120, Math.round(refH * scale)) + 'px';
+          const cvs = outer.querySelector('.ppt-canvas');
+          if (cvs) cvs.style.transform = `scale(${scale.toFixed(4)})`;
+        }
+      };
+      rescaleSlides();
+      try { rec.resizeObs?.disconnect?.(); } catch {}
+      const stageEl = shadow.querySelector('.ov-body');
+      if (stageEl && typeof ResizeObserver === 'function') {
+        rec.resizeObs = new ResizeObserver(rescaleSlides);
+        rec.resizeObs.observe(stageEl);
+      }
+    }
+  };
+
+  const loadOfficeRecord = async (rec, isRefresh = false) => {
+    if (!rec || rec.loading) return;
+    rec.loading = true;
+    const reqUri = rec.uri;
+    if (!isRefresh) renderOfficeShadow(rec);
+    try {
+      const data = await invokeSidecarAsync({ action: 'previewOffice', raw: reqUri }, 18000);
+      if (disposed || rec.uri !== reqUri || !rec.host?.isConnected) return;
+      rec.data = data;
+      rec.mtimeMs = data?.mtimeMs || 0;
+      rec.size = data?.size || 0;
+      rec.loading = false;
+      if (isRefresh) {
+        rec.justUpdated = true;
+        clearTimeout(rec.livePillTimer);
+        rec.livePillTimer = setTimeout(() => {
+          rec.justUpdated = false;
+          if (!disposed && rec.host?.isConnected) renderOfficeShadow(rec);
+        }, 2600);
+      }
+      renderOfficeShadow(rec);
+    } catch (err) {
+      if (disposed || rec.uri !== reqUri || !rec.host?.isConnected) return;
+      rec.data = { ok: false, error: err?.message || '预览加载失败' };
+      rec.loading = false;
+      renderOfficeShadow(rec);
+    }
+  };
+
+  const syncOfficePreviews = () => {
+    if (disposed || settings.officePreviewEnabled === false) {
+      disposeOfficePreviews();
+      return;
+    }
+    const activeWraps = new Set();
+    const darkSig = isDarkTheme() ? 'dark' : 'light';
+
+    for (const noPreview of document.querySelectorAll('[data-testid="binary-file-no-preview"]')) {
+      const fv = noPreview.closest('[role="region"][aria-label="File Viewer"]');
+      if (!fv) continue;
+      const uri = resolveViewerFileUri(fv, noPreview);
+      if (!uri) continue;
+      let decoded = uri;
+      try { decoded = decodeURIComponent(uri); } catch {}
+      if (!OFFICE_EXT_RE.test(decoded.split(/[?#]/)[0])) continue;
+
+      const bodyWrap = noPreview.closest('.relative.h-full.w-full') || noPreview.parentElement?.parentElement || noPreview.parentElement;
+      if (!bodyWrap) continue;
+      activeWraps.add(bodyWrap);
+
+      let rec = officeMounts.get(bodyWrap);
+      if (rec && rec.host?.isConnected) {
+        if (rec.noPreview !== noPreview) {
+          if (rec.noPreview) try { rec.noPreview.style.visibility = ''; } catch {}
+          rec.noPreview = noPreview;
+          noPreview.style.visibility = 'hidden';
+        }
+        if (rec.uri !== uri) {
+          rec.uri = uri;
+          rec.data = null;
+          rec.sheetIdx = 0;
+          rec.slideIdx = 0;
+          rec.searchQuery = '';
+          rec.darkSig = darkSig;
+          void loadOfficeRecord(rec, false);
+        } else if (rec.darkSig !== darkSig) {
+          rec.darkSig = darkSig;
+          renderOfficeShadow(rec);
+        }
+        continue;
+      }
+
+      if (rec) unmountOfficeRecord(bodyWrap, rec);
+
+      let forcedPos = false;
+      try {
+        if (getComputedStyle(bodyWrap).position === 'static') {
+          bodyWrap.style.position = 'relative';
+          forcedPos = true;
+        }
+      } catch {}
+
+      const host = document.createElement('div');
+      host.className = 'agy-office-preview-host';
+      host.style.cssText = 'position:absolute;inset:0;z-index:25;overflow:hidden;display:flex;flex-direction:column;';
+      host.attachShadow({ mode: 'open' });
+      bodyWrap.appendChild(host);
+      noPreview.style.visibility = 'hidden';
+
+      rec = {
+        host,
+        noPreview,
+        forcedPos,
+        uri,
+        darkSig,
+        data: null,
+        mtimeMs: 0,
+        size: 0,
+        sheetIdx: 0,
+        slideIdx: 0,
+        slideMode: 'deck',
+        paperLight: true,
+        zoom: 1,
+        showOutline: false,
+        searchQuery: '',
+        loading: false,
+        justUpdated: false,
+        livePillTimer: null,
+        resizeObs: null,
+      };
+      officeMounts.set(bodyWrap, rec);
+      void loadOfficeRecord(rec, false);
+    }
+
+    for (const [wrap, rec] of [...officeMounts.entries()]) {
+      if (!activeWraps.has(wrap) || !wrap.isConnected || !rec.host?.isConnected) {
+        unmountOfficeRecord(wrap, rec);
+      }
+    }
+  };
+
+  const pollOfficePreviewChanges = () => {
+    if (disposed || settings.officePreviewEnabled === false || officeMounts.size === 0) return;
+    officeStatTick++;
+    if (officeStatTick % 2 !== 0) return;
+    for (const rec of officeMounts.values()) {
+      if (!rec.host?.isConnected || rec.loading || !rec.mtimeMs) continue;
+      const checkUri = rec.uri;
+      invokeSidecarAsync({ action: 'previewOfficeStat', raw: checkUri }, 4000)
+        .then(st => {
+          if (disposed || rec.uri !== checkUri || !rec.host?.isConnected || rec.loading) return;
+          if (st?.ok && (st.mtimeMs !== rec.mtimeMs || st.size !== rec.size)) {
+            void loadOfficeRecord(rec, true);
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
   const syncTimer = setInterval(() => {
     if (disposed) return;
     syncContextCapsule();
     syncMonitorNav();
     syncSidebarDock();
+    syncOfficePreviews();
+    pollOfficePreviewChanges();
     syncTitleBarOverlay(false);
     if (settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri && (!wpLayer || !wpLayer.isConnected)) {
       applyWallpaperAndTheme();
@@ -4565,6 +5356,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   applyWallpaperAndTheme();
   syncMonitorNav();
   syncSidebarDock();
+  syncOfficePreviews();
 
   const api = {
     owner,
@@ -4600,6 +5392,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       syncContextCapsule();
       syncMonitorNav();
       syncSidebarDock();
+      syncOfficePreviews();
       syncNoTunNoticeBanner();
       if (studioPopoverHost) { renderStudioContent(); repositionStudio(); }
       if (monitorOpen) renderMonitorOverlay();
@@ -4636,6 +5429,13 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       return true;
     },
     triggerCompact: opts => triggerCompactContext(opts),
+    resolveInvoke(replyId, data) {
+      const fn = pendingInvokes.get(replyId);
+      if (!fn) return false;
+      pendingInvokes.delete(replyId);
+      fn(data);
+      return true;
+    },
     notify(msg, isError) { showToast(msg, !!isError); },
     dispose() {
       if (disposed) return;
@@ -4651,6 +5451,8 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       closeStudioPopover();
       closeMonitorOverlay();
       closeRevealMenu();
+      disposeOfficePreviews();
+      pendingInvokes.clear();
       monitorNavBtn?.remove();
       sidebarDockHost?.remove();
       sidebarDockHost = null;
@@ -4726,18 +5528,18 @@ export function startBeautifyInjector({
     if (sockets.get(id) === entry) sockets.delete(id);
   };
 
-  const command = (entry, method, params) => new Promise(resolve => {
+  const command = (entry, method, params, timeoutMs = 6000) => new Promise(resolve => {
     if (entry.ws.readyState !== 1) return resolve(undefined);
     const id = entry.nextId++;
-    const timer = setTimeout(() => { entry.pending.delete(id); resolve(undefined); }, 4000);
+    const timer = setTimeout(() => { entry.pending.delete(id); resolve(undefined); }, timeoutMs);
     entry.pending.set(id, msg => { clearTimeout(timer); resolve(msg?.result); });
     try { entry.ws.send(JSON.stringify({ id, method, params })); }
     catch { clearTimeout(timer); entry.pending.delete(id); resolve(undefined); }
   });
 
-  const evaluate = async (entry, context, expression) => {
+  const evaluate = async (entry, context, expression, timeoutMs = 6000) => {
     if (!context || context !== entry.context) return undefined;
-    return (await command(entry, 'Runtime.evaluate', { uniqueContextId: context, expression, returnByValue: true }))?.result?.value;
+    return (await command(entry, 'Runtime.evaluate', { uniqueContextId: context, expression, returnByValue: true }, timeoutMs))?.result?.value;
   };
 
   const connect = async target => {
@@ -4775,6 +5577,14 @@ export function startBeautifyInjector({
           Promise.resolve()
             .then(() => onInvoke?.(JSON.parse(msg.params.payload)))
             .then(fb => {
+              if (fb?.replyId && entry.context) {
+                void evaluate(
+                  entry,
+                  entry.context,
+                  `globalThis.__agyBeautifyRuntime?.resolveInvoke(${JSON.stringify(fb.replyId)},${JSON.stringify(fb.data ?? null)})`,
+                  12000,
+                );
+              }
               if (fb?.message && !fb?.silent && entry.context) {
                 void evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.notify(${JSON.stringify(fb.message)},${Boolean(fb.isError)})`);
               }

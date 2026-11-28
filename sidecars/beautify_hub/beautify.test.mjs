@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { deflateRawSync } from 'node:zlib';
 import { translateUiText } from './i18n_dict.mjs';
+import { isOfficePreviewable, previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import { buildExplorerSelectArgs, resolveRevealTarget, uriOrPathToLocal } from './path_utils.mjs';
 import {
   buildPosixLauncherSh,
@@ -501,5 +503,251 @@ test('telemetry immediately reflects post-/compact context drop before the next 
     db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Helper: minimal valid Deflate ZIP builder for OOXML unit tests
+function buildTestZip(files) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, raw] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw), 'utf8');
+    const compBuf = deflateRawSync(dataBuf);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(compBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+    locals.push(local, compBuf);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(compBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+    offset += local.length + compBuf.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(centrals.length, 8);
+  eocd.writeUInt16LE(centrals.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+test('office_preview parses docx (with three-line tables & headings), xlsx (sheets/merges/dates), pptx (slides/notes), csv and legacy files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-office-test-'));
+  try {
+    assert.equal(isOfficePreviewable('file:///c:/demo/report.docx'), true);
+    assert.equal(isOfficePreviewable('file:///c:/demo/deck.pptx'), true);
+    assert.equal(isOfficePreviewable('file:///c:/demo/sheet.xlsx'), true);
+    assert.equal(isOfficePreviewable('file:///c:/demo/index.js'), false);
+
+    // 1. Word (.docx) with heading + academic three-line table + gridSpan
+    const docxPath = join(dir, '三线表测试.docx');
+    const docxZip = buildTestZip({
+      'word/styles.xml': `<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style></w:styles>`,
+      'word/document.xml': `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>底盘选型对比</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>关键结论</w:t></w:r><w:r><w:t>：采用三线表排版</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tblPr><w:tblBorders>
+            <w:top w:val="single" w:sz="12" w:color="000000"/>
+            <w:bottom w:val="single" w:sz="12" w:color="000000"/>
+            <w:left w:val="none"/><w:right w:val="none"/><w:insideV w:val="none"/><w:insideH w:val="none"/>
+          </w:tblBorders></w:tblPr>
+          <w:tr><w:trPr><w:tblHeader/></w:trPr>
+            <w:tc><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="6" w:color="000000"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>型号</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcBorders><w:bottom w:val="single" w:sz="6" w:color="000000"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>载重</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc><w:p><w:r><w:t>WAVE ROVER</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>4.5 kg</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>
+      </w:body></w:document>`,
+    });
+    writeFileSync(docxPath, docxZip);
+    const docRes = previewOfficeFile(docxPath);
+    assert.equal(docRes.ok, true);
+    assert.equal(docRes.kind, 'docx');
+    assert.equal(docRes.stats.tables, 1);
+    assert.equal(docRes.outline.length, 1);
+    assert.equal(docRes.outline[0].text, '底盘选型对比');
+    assert.match(docRes.html, /<h1[^>]*>底盘选型对比<\/h1>/);
+    assert.match(docRes.html, /border-top:1\.50pt solid #000000/);
+    assert.match(docRes.html, /border-left:none/);
+    assert.match(docRes.html, /WAVE ROVER/);
+
+    // 2. Excel (.xlsx) with shared strings, mergeCells, date & percentage formats
+    const xlsxPath = join(dir, '预算表.xlsx');
+    const xlsxZip = buildTestZip({
+      'xl/workbook.xml': `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="总览" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      'xl/_rels/workbook.xml.rels': `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+      'xl/sharedStrings.xml': `<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>项目名称</t></si><si><t>AGY Beautify</t></si></sst>`,
+      'xl/styles.xml': `<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts><font/></fonts><fills><fill/></fills><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="10"/></cellXfs></styleSheet>`,
+      'xl/worksheets/sheet1.xml': `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>
+          <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>日期</t></is></c><c r="C1" t="inlineStr"><is><t>命中率</t></is></c></row>
+          <row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" s="1"><v>45658</v></c><c r="C2" s="2"><v>0.938</v></c></row>
+        </sheetData>
+        <mergeCells><mergeCell ref="A3:C3"/></mergeCells>
+      </worksheet>`,
+    });
+    writeFileSync(xlsxPath, xlsxZip);
+    const xlRes = previewOfficeFile(xlsxPath);
+    assert.equal(xlRes.ok, true);
+    assert.equal(xlRes.kind, 'xlsx');
+    assert.equal(xlRes.sheets.length, 1);
+    assert.equal(xlRes.sheets[0].name, '总览');
+    assert.equal(xlRes.sheets[0].rows[0][0].v, '项目名称');
+    assert.equal(xlRes.sheets[0].rows[1][0].v, 'AGY Beautify');
+    assert.equal(xlRes.sheets[0].rows[1][1].v, '2025-01-01');
+    assert.equal(xlRes.sheets[0].rows[1][2].v, '93.8%');
+
+    // 3. PowerPoint (.pptx) with 16:9 slide, shape text & speaker notes
+    const pptxPath = join(dir, '方案汇报.pptx');
+    const pptxZip = buildTestZip({
+      'ppt/presentation.xml': `<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`,
+      'ppt/_rels/presentation.xml.rels': `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+      'ppt/slides/slide1.xml': `<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="609600" y="685800"/><a:ext cx="10972800" cy="1371600"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr b="1" sz="3600"/><a:t>第一页核心亮点</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+      'ppt/slides/_rels/slide1.xml.rels': `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>`,
+      'ppt/notesSlides/notesSlide1.xml': `<?xml version="1.0"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>这里重点介绍免 TUN 功能</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
+    });
+    writeFileSync(pptxPath, pptxZip);
+    const pptRes = previewOfficeFile(pptxPath);
+    assert.equal(pptRes.ok, true);
+    assert.equal(pptRes.kind, 'pptx');
+    assert.equal(pptRes.slides.length, 1);
+    assert.match(pptRes.slides[0].elements[0].html, /第一页核心亮点/);
+    assert.match(pptRes.slides[0].notes, /这里重点介绍免 TUN 功能/);
+
+    // 4. CSV + Legacy .doc + statOfficeFile
+    const csvPath = join(dir, '数据.csv');
+    writeFileSync(csvPath, '\ufeff名称,数值,说明\n"A,1",42,"正常"\n', 'utf8');
+    const csvRes = previewOfficeFile(csvPath);
+    assert.equal(csvRes.ok, true);
+    assert.equal(csvRes.kind, 'xlsx');
+    assert.equal(csvRes.sheets[0].rows[1][0].v, 'A,1');
+
+    const legacyPath = join(dir, 'old.doc');
+    writeFileSync(legacyPath, 'legacy binary placeholder');
+    const legRes = previewOfficeFile(legacyPath);
+    assert.equal(legRes.ok, true);
+    assert.equal(legRes.kind, 'legacy');
+
+    const st = statOfficeFile(docxPath);
+    assert.equal(st.ok, true);
+    assert.ok(st.size > 0 && st.mtimeMs > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('proxy_bridge Start Menu / ~/Applications shortcut option creates and removes cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-startmenu-test-'));
+  try {
+    const deskDir = join(dir, 'Desktop');
+    const smDir = join(dir, 'StartMenu');
+    const appsDir = join(dir, 'Applications');
+    mkdirSync(deskDir, { recursive: true });
+    mkdirSync(smDir, { recursive: true });
+    mkdirSync(appsDir, { recursive: true });
+
+    // Cross-platform macOS .app bundle test (works on Windows & macOS!)
+    const fakeSh = join(dir, 'launch.sh');
+    writeFileSync(fakeSh, '#!/bin/bash\n', 'utf8');
+    const macOn = syncMacDesktopApp({
+      enable: true,
+      shPath: fakeSh,
+      desktopDir: deskDir,
+      includeStartMenu: true,
+      appsDir,
+    });
+    assert.equal(macOn.ok, true);
+    assert.equal(existsSync(join(deskDir, 'Antigravity (免 TUN).app')), true);
+    assert.equal(existsSync(join(appsDir, 'Antigravity (免 TUN).app')), true);
+    assert.ok(macOn.startMenuShortcut.endsWith('Antigravity (免 TUN).app'));
+
+    const macSmOff = syncMacDesktopApp({
+      enable: true,
+      shPath: fakeSh,
+      desktopDir: deskDir,
+      includeStartMenu: false,
+      appsDir,
+    });
+    assert.equal(macSmOff.ok, true);
+    assert.equal(existsSync(join(deskDir, 'Antigravity (免 TUN).app')), true);
+    assert.equal(existsSync(join(appsDir, 'Antigravity (免 TUN).app')), false);
+
+    // Windows isolated Desktop + StartMenu shortcut test
+    if (process.platform === 'win32') {
+      const fakeExe = join(dir, 'Antigravity.exe');
+      const fakeVbs = join(dir, 'launch_antigravity_notun.vbs');
+      writeFileSync(fakeExe, '');
+      writeFileSync(fakeVbs, '');
+      const onRes = await ensureDesktopShortcutOnly({
+        configDir: dir,
+        antigravityExe: fakeExe,
+        vbsPath: fakeVbs,
+        shortcutTargets: [],
+        desktopDir: deskDir,
+        includeStartMenu: true,
+        startMenuDir: smDir,
+      });
+      assert.equal(onRes.ok, true);
+      assert.equal(existsSync(join(deskDir, 'Antigravity (免 TUN).lnk')), true);
+      assert.equal(existsSync(join(smDir, 'Antigravity (免 TUN).lnk')), true);
+
+      const offSm = await ensureDesktopShortcutOnly({
+        configDir: dir,
+        antigravityExe: fakeExe,
+        vbsPath: fakeVbs,
+        shortcutTargets: [],
+        desktopDir: deskDir,
+        includeStartMenu: false,
+        startMenuDir: smDir,
+      });
+      assert.equal(offSm.ok, true);
+      assert.equal(existsSync(join(deskDir, 'Antigravity (免 TUN).lnk')), true);
+      assert.equal(existsSync(join(smDir, 'Antigravity (免 TUN).lnk')), false);
+
+      // Re-enable then disable all via syncWindowsShortcuts(enable: false) -> both removed
+      await ensureDesktopShortcutOnly({
+        configDir: dir,
+        antigravityExe: fakeExe,
+        vbsPath: fakeVbs,
+        shortcutTargets: [],
+        desktopDir: deskDir,
+        includeStartMenu: true,
+        startMenuDir: smDir,
+      });
+      const restored = await syncWindowsShortcuts({
+        enable: false,
+        configDir: dir,
+        desktopDir: deskDir,
+        startMenuDir: smDir,
+      });
+      assert.equal(restored.ok, true);
+      assert.equal(existsSync(join(deskDir, 'Antigravity (免 TUN).lnk')), false);
+      assert.equal(existsSync(join(smDir, 'Antigravity (免 TUN).lnk')), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

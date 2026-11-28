@@ -265,6 +265,7 @@ function renderProxyStatus(px, s = {}) {
   const meta = document.getElementById('noTunMetaBox');
   const chkEn = document.getElementById('chkNoTunEnabled');
   const chkSc = document.getElementById('chkNoTunShortcuts');
+  const chkSm = document.getElementById('chkNoTunStartMenu');
   const chkEnv = document.getElementById('chkNoTunUserEnv');
   const inp = document.getElementById('inpNoTunUrl');
   const chips = document.getElementById('proxyPortChips');
@@ -284,6 +285,7 @@ function renderProxyStatus(px, s = {}) {
 
   if (chkEn) chkEn.checked = Boolean(px.enabled);
   if (chkSc) chkSc.checked = px.syncShortcuts !== false;
+  if (chkSm) chkSm.checked = Boolean(px.startMenuShortcutEnabled ?? s?.noTunStartMenuShortcut);
   if (chkEnv) chkEnv.checked = Boolean(px.syncUserEnv);
   if (inp && document.activeElement !== inp) {
     inp.value = px.configuredProxyUrl || (px.source === 'manual' ? (px.effectiveProxy?.url || '') : '');
@@ -298,11 +300,17 @@ function renderProxyStatus(px, s = {}) {
 
   const scTitle = document.getElementById('noTunShortcutTitle');
   const scSub = document.getElementById('noTunShortcutSub');
+  const smRow = document.getElementById('noTunStartMenuRow');
+  const smTitle = document.getElementById('noTunStartMenuTitle');
+  const smSub = document.getElementById('noTunStartMenuSub');
   const envTitle = document.getElementById('noTunUserEnvTitle');
   const envSub = document.getElementById('noTunUserEnvSub');
+  if (smRow) smRow.style.display = supportsDesk ? 'flex' : 'none';
   if (isMac) {
     if (scTitle) scTitle.textContent = '模式一：桌面「Antigravity (免 TUN).app」无终端启动器（推荐）';
     if (scSub) scSub.textContent = '自动读取 macOS 系统代理 (scutil)，仅对 Antigravity 生效、零终端弹窗，关闭即删除';
+    if (smTitle) smTitle.textContent = '同时添加到「应用程序 (~/Applications)」';
+    if (smSub) smSub.textContent = '在 ~/Applications 同步生成「Antigravity (免 TUN).app」，支持 Spotlight 聚焦搜索与启动台直达';
     if (envTitle) envTitle.textContent = '模式二：同步到 macOS 会话环境变量 (launchctl)';
     if (envSub) envSub.textContent = '通过 launchctl setenv 写入代理，让程序坞 (Dock) 与聚焦搜索启动的原图标也直接免 TUN';
   }
@@ -322,6 +330,11 @@ function renderProxyStatus(px, s = {}) {
     }
     if (px.desktopShortcut) lines.push('桌面入口：✓ 已生成「' + deskName + '」（以后直接双击启动即可免 TUN）');
     else if (supportsDesk) lines.push('桌面入口：尚未生成（点击下方「🖥 生成桌面图标」或启用免 TUN 即可自动创建）');
+    if (supportsDesk) {
+      const smLbl = isMac ? '应用程序' : '开始菜单';
+      if (px.startMenuShortcut) lines.push(smLbl + '：✓ 已同步生成「' + deskName + '」');
+      else lines.push(smLbl + '：未创建（勾选下方选项即可同步发一份）');
+    }
     if (px.userEnv?.synced) lines.push((isMac ? 'macOS 会话环境变量' : '用户环境变量') + '：已同步 (' + px.userEnv.httpsProxy + ')');
     meta.textContent = lines.join('\\n');
     meta.style.whiteSpace = 'pre-line';
@@ -679,17 +692,20 @@ document.getElementById('chkNoTunEnabled')?.addEventListener('change', ev => {
 document.getElementById('btnProxyDesktop')?.addEventListener('click', async () => {
   const msg = document.getElementById('noTunMsg');
   const btn = document.getElementById('btnProxyDesktop');
+  const wantSm = Boolean(document.getElementById('chkNoTunStartMenu')?.checked);
   if (btn) btn.disabled = true;
-  if (msg) msg.textContent = '正在桌面生成「Antigravity (免 TUN)」快捷方式...';
+  if (msg) msg.textContent = wantSm ? '正在桌面与开始菜单生成「Antigravity (免 TUN)」快捷方式...' : '正在桌面生成「Antigravity (免 TUN)」快捷方式...';
   try {
-    const res = await post('/api/proxy/desktop-shortcut', {});
+    const res = await post('/api/proxy/desktop-shortcut', { noTunStartMenuShortcut: wantSm });
     if (res?.status) {
       if (latestData) latestData.proxy = res.status;
       renderProxyStatus(res.status, res.settings);
     }
     if (msg) {
+      const isMac = res?.status?.platform === 'darwin';
+      const smTxt = res?.startMenuShortcut ? (isMac ? '（并已同步添加到 ~/Applications）' : '（并已同步发送到开始菜单）') : '';
       msg.textContent = res?.ok
-        ? '✓ 已在桌面生成「Antigravity (免 TUN).lnk」！以后只需保留梯子普通系统代理（关闭 TUN），双击该图标启动即可'
+        ? '✓ 已在桌面生成「' + (res?.status?.desktopShortcutName || 'Antigravity (免 TUN).lnk') + '」' + smTxt + '！以后只需保留梯子普通系统代理（关闭 TUN），双击该图标启动即可'
         : ('生成失败：' + (res?.error || '未知错误'));
     }
   } finally {
@@ -699,6 +715,17 @@ document.getElementById('btnProxyDesktop')?.addEventListener('click', async () =
 
 document.getElementById('chkNoTunShortcuts')?.addEventListener('change', ev => {
   void applyProxyPatch({ noTunSyncShortcuts: ev.target.checked }, ev.target.checked ? '✓ 已启用专属免 TUN 启动器与快捷方式接管' : '✓ 已还原原快捷方式');
+});
+
+document.getElementById('chkNoTunStartMenu')?.addEventListener('change', ev => {
+  const on = ev.target.checked;
+  const isMac = latestData?.proxy?.platform === 'darwin';
+  void applyProxyPatch(
+    { noTunStartMenuShortcut: on },
+    on
+      ? (isMac ? '✓ 已同步在 ~/Applications 创建「Antigravity (免 TUN).app」' : '✓ 已同步在「开始菜单」创建「Antigravity (免 TUN).lnk」')
+      : (isMac ? '✓ 已从 ~/Applications 移除免 TUN 副本' : '✓ 已从「开始菜单」移除「Antigravity (免 TUN).lnk」'),
+  );
 });
 
 document.getElementById('chkNoTunUserEnv')?.addEventListener('change', ev => {

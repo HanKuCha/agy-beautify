@@ -649,22 +649,33 @@ async function runPowerShellJson(script, envVars = {}) {
   return JSON.parse(text);
 }
 
-export async function syncWindowsShortcuts({ enable, configDir, antigravityExe, vbsPath, shortcutTargets = null, desktopDir = '' }) {
+export async function syncWindowsShortcuts({
+  enable,
+  configDir,
+  antigravityExe,
+  vbsPath,
+  shortcutTargets = null,
+  desktopDir = '',
+  includeStartMenu = false,
+  startMenuDir = '',
+}) {
   if (process.platform !== 'win32') {
-    return { ok: true, managed: [], desktopShortcut: '' };
+    return { ok: true, managed: [], desktopShortcut: '', startMenuShortcut: '' };
   }
   const launcherDir = getProxyLauncherDir(configDir);
   mkdirSync(launcherDir, { recursive: true });
   const backupPath = join(launcherDir, 'shortcut_backup.json');
   const desktopShortcut = desktopDir ? join(desktopDir, 'Antigravity (免 TUN).lnk') : '';
+  const startMenuShortcut = startMenuDir ? join(startMenuDir, 'Antigravity (免 TUN).lnk') : '';
 
   if (!enable) {
-    // Restore backed-up official shortcuts & remove dedicated shortcut
+    // Restore backed-up official shortcuts & remove dedicated desktop + Start Menu shortcuts
     const script = `
 $ErrorActionPreference = "Stop"
 $ws = New-Object -ComObject WScript.Shell
 $backupPath = $env:AGY_BACKUP
 $desk = if ($env:AGY_DESK_LNK) { $env:AGY_DESK_LNK } else { Join-Path ([Environment]::GetFolderPath('Desktop')) 'Antigravity (免 TUN).lnk' }
+$sm = if ($env:AGY_SM_LNK) { $env:AGY_SM_LNK } else { Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Antigravity (免 TUN).lnk' }
 $restored = @()
 if (Test-Path $backupPath) {
   $items = Get-Content -Raw -Encoding UTF8 $backupPath | ConvertFrom-Json
@@ -686,11 +697,15 @@ if (Test-Path $backupPath) {
 if ($desk -and (Test-Path $desk)) {
   Remove-Item -Force -ErrorAction SilentlyContinue $desk
 }
+if ($sm -and (Test-Path $sm)) {
+  Remove-Item -Force -ErrorAction SilentlyContinue $sm
+}
 @{ ok = $true; restored = $restored } | ConvertTo-Json -Compress
 `;
     return await runPowerShellJson(script, {
       AGY_BACKUP: backupPath,
       AGY_DESK_LNK: desktopShortcut,
+      AGY_SM_LNK: startMenuShortcut,
     });
   }
 
@@ -708,6 +723,9 @@ $exe = $env:AGY_EXE
 $vbs = $env:AGY_VBS
 $deskDir = if ($env:AGY_DESK_DIR) { $env:AGY_DESK_DIR } else { [Environment]::GetFolderPath('Desktop') }
 $desk = Join-Path $deskDir 'Antigravity (免 TUN).lnk'
+$smDir = if ($env:AGY_SM_DIR) { $env:AGY_SM_DIR } else { Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs' }
+$sm = Join-Path $smDir 'Antigravity (免 TUN).lnk'
+$wantSm = ($env:AGY_INCLUDE_SM -eq '1')
 $wscript = Join-Path $env:SystemRoot "System32\\wscript.exe"
 $vbsArg = '"' + $vbs + '"'
 
@@ -784,25 +802,55 @@ if ($deskDir -and (Test-Path $deskDir)) {
   $dsc.Save()
 }
 
-@{ ok = $true; managed = $managed; desktopShortcut = $desk; preservedArgs = $preservedArgs } | ConvertTo-Json -Compress
+$smOut = ""
+if ($wantSm) {
+  if ($smDir -and -not (Test-Path $smDir)) { New-Item -ItemType Directory -Path $smDir -Force | Out-Null }
+  if ($smDir -and (Test-Path $smDir)) {
+    $ssc = $ws.CreateShortcut($sm)
+    $ssc.TargetPath = $wscript
+    $ssc.Arguments = $vbsArg + " --agy-force-notun"
+    $ssc.WorkingDirectory = Split-Path -Parent $exe
+    $ssc.IconLocation = "$exe,0"
+    $ssc.Description = "Antigravity 免 TUN 代理启动 (AGY Beautify)"
+    $ssc.Save()
+    $smOut = $sm
+  }
+} else {
+  if ($sm -and (Test-Path $sm)) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $sm
+  }
+}
+
+@{ ok = $true; managed = $managed; desktopShortcut = $desk; startMenuShortcut = $smOut; preservedArgs = $preservedArgs } | ConvertTo-Json -Compress
 `;
   return await runPowerShellJson(script, {
     AGY_BACKUP: backupPath,
     AGY_EXE: exe,
     AGY_VBS: vbsPath,
     AGY_DESK_DIR: desktopDir || '',
+    AGY_SM_DIR: startMenuDir || '',
+    AGY_INCLUDE_SM: includeStartMenu ? '1' : '0',
     AGY_TARGETS_JSON: targetsJson,
   });
 }
 
 /**
- * Creates ONLY the dedicated Desktop shortcut "Antigravity (免 TUN).lnk" without
- * modifying any existing official Antigravity shortcuts. Reads existing official
- * shortcut arguments in read-only mode so CDP debug flags are preserved.
+ * Creates ONLY the dedicated Desktop shortcut "Antigravity (免 TUN).lnk" (and optionally
+ * a matching Start Menu copy when includeStartMenu is true) without modifying any existing
+ * official Antigravity shortcuts. Reads existing official shortcut arguments in read-only
+ * mode so CDP debug flags are preserved.
  */
-export async function ensureDesktopShortcutOnly({ configDir, antigravityExe, vbsPath, shortcutTargets = null, desktopDir = '' }) {
+export async function ensureDesktopShortcutOnly({
+  configDir,
+  antigravityExe,
+  vbsPath,
+  shortcutTargets = null,
+  desktopDir = '',
+  includeStartMenu = false,
+  startMenuDir = '',
+}) {
   if (process.platform !== 'win32') {
-    return { ok: true, created: false, existed: false, desktopShortcut: '', preservedArgs: '' };
+    return { ok: true, created: false, existed: false, desktopShortcut: '', startMenuShortcut: '', preservedArgs: '' };
   }
   const exe = antigravityExe || resolveAntigravityExecutable();
   if (!exe) {
@@ -816,6 +864,9 @@ $exe = $env:AGY_EXE
 $vbs = $env:AGY_VBS
 $deskDir = if ($env:AGY_DESK_DIR) { $env:AGY_DESK_DIR } else { [Environment]::GetFolderPath('Desktop') }
 $desk = Join-Path $deskDir 'Antigravity (免 TUN).lnk'
+$smDir = if ($env:AGY_SM_DIR) { $env:AGY_SM_DIR } else { Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs' }
+$sm = Join-Path $smDir 'Antigravity (免 TUN).lnk'
+$wantSm = ($env:AGY_INCLUDE_SM -eq '1')
 $wscript = Join-Path $env:SystemRoot "System32\\wscript.exe"
 $vbsArg = '"' + $vbs + '" --agy-force-notun'
 
@@ -853,37 +904,39 @@ if ($deskDir -and (Test-Path $deskDir)) {
   $dsc.Save()
   $created = -not $existed
 }
-@{ ok = $true; created = $created; existed = $existed; desktopShortcut = $desk; preservedArgs = $preservedArgs } | ConvertTo-Json -Compress
+
+$smOut = ""
+if ($wantSm) {
+  if ($smDir -and -not (Test-Path $smDir)) { New-Item -ItemType Directory -Path $smDir -Force | Out-Null }
+  if ($smDir -and (Test-Path $smDir)) {
+    $ssc = $ws.CreateShortcut($sm)
+    $ssc.TargetPath = $wscript
+    $ssc.Arguments = $vbsArg
+    $ssc.WorkingDirectory = Split-Path -Parent $exe
+    $ssc.IconLocation = "$exe,0"
+    $ssc.Description = "Antigravity 免 TUN 代理启动 (AGY Beautify)"
+    $ssc.Save()
+    $smOut = $sm
+  }
+} else {
+  if ($sm -and (Test-Path $sm)) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $sm
+  }
+}
+
+@{ ok = $true; created = $created; existed = $existed; desktopShortcut = $desk; startMenuShortcut = $smOut; preservedArgs = $preservedArgs } | ConvertTo-Json -Compress
 `;
   return await runPowerShellJson(script, {
     AGY_EXE: exe,
     AGY_VBS: vbsPath,
     AGY_DESK_DIR: desktopDir || '',
+    AGY_SM_DIR: startMenuDir || '',
+    AGY_INCLUDE_SM: includeStartMenu ? '1' : '0',
     AGY_TARGETS_JSON: targetsJson,
   });
 }
 
-/**
- * Creates or removes the native macOS Desktop launcher bundle "Antigravity (免 TUN).app".
- * Locally created .app bundles have no quarantine attribute, run with zero Terminal window
- * flash (LSUIElement=true), inherit Antigravity's native .icns icon, and pass --agy-force-notun.
- */
-export function syncMacDesktopApp({ enable, antigravityExe = '', shPath = '', desktopDir = '' }) {
-  const deskDir = desktopDir || join(homedir(), 'Desktop');
-  const appPath = join(deskDir, 'Antigravity (免 TUN).app');
-
-  if (!enable) {
-    let removed = false;
-    if (existsSync(appPath)) {
-      rmSync(appPath, { recursive: true, force: true });
-      removed = true;
-    }
-    return { ok: true, removed, desktopShortcut: '' };
-  }
-
-  if (!shPath) {
-    return { ok: false, error: '未生成 macOS 免 TUN 启动脚本' };
-  }
+function writeMacAppBundle({ appPath, antigravityExe = '', shPath = '' }) {
   const existed = existsSync(appPath);
   const contentsDir = join(appPath, 'Contents');
   const macOsDir = join(contentsDir, 'MacOS');
@@ -891,7 +944,6 @@ export function syncMacDesktopApp({ enable, antigravityExe = '', shPath = '', de
   mkdirSync(macOsDir, { recursive: true });
   mkdirSync(resDir, { recursive: true });
 
-  // Copy native Antigravity .icns icon when available so the desktop app looks identical
   let iconCopied = false;
   const appBundleRoot = antigravityExe ? dirname(dirname(dirname(antigravityExe))) : '/Applications/Antigravity.app';
   const srcResDir = join(appBundleRoot, 'Contents', 'Resources');
@@ -922,9 +974,9 @@ export function syncMacDesktopApp({ enable, antigravityExe = '', shPath = '', de
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.6.1</string>
+  <string>1.7.0</string>
   <key>CFBundleVersion</key>
-  <string>1.6.1</string>
+  <string>1.7.0</string>
   ${iconCopied ? '<key>CFBundleIconFile</key>\n  <string>AppIcon</string>' : ''}
   <key>LSUIElement</key>
   <true/>
@@ -937,7 +989,61 @@ exec /bin/bash '${escapedSh}' --agy-force-notun "$@"
 `;
   writeFileSync(join(contentsDir, 'Info.plist'), plist, 'utf8');
   writeFileSync(join(macOsDir, 'launcher'), launcherSh, { encoding: 'utf8', mode: 0o755 });
-  return { ok: true, created: !existed, existed, iconCopied, desktopShortcut: appPath };
+  return { created: !existed, existed, iconCopied, appPath };
+}
+
+/**
+ * Creates or removes the native macOS Desktop launcher bundle "Antigravity (免 TUN).app"
+ * (and optionally a matching copy in ~/Applications when includeStartMenu is true).
+ * Locally created .app bundles have no quarantine attribute, run with zero Terminal window
+ * flash (LSUIElement=true), inherit Antigravity's native .icns icon, and pass --agy-force-notun.
+ */
+export function syncMacDesktopApp({
+  enable,
+  antigravityExe = '',
+  shPath = '',
+  desktopDir = '',
+  includeStartMenu = false,
+  appsDir = '',
+}) {
+  const deskDir = desktopDir || join(homedir(), 'Desktop');
+  const appPath = join(deskDir, 'Antigravity (免 TUN).app');
+  const userAppsDir = appsDir || join(homedir(), 'Applications');
+  const userAppPath = join(userAppsDir, 'Antigravity (免 TUN).app');
+
+  if (!enable) {
+    let removed = false;
+    if (existsSync(appPath)) {
+      rmSync(appPath, { recursive: true, force: true });
+      removed = true;
+    }
+    if (existsSync(userAppPath)) {
+      rmSync(userAppPath, { recursive: true, force: true });
+      removed = true;
+    }
+    return { ok: true, removed, desktopShortcut: '', startMenuShortcut: '' };
+  }
+
+  if (!shPath) {
+    return { ok: false, error: '未生成 macOS 免 TUN 启动脚本' };
+  }
+  const deskRes = writeMacAppBundle({ appPath, antigravityExe, shPath });
+  let startMenuShortcut = '';
+  if (includeStartMenu) {
+    mkdirSync(userAppsDir, { recursive: true });
+    writeMacAppBundle({ appPath: userAppPath, antigravityExe, shPath });
+    startMenuShortcut = userAppPath;
+  } else if (existsSync(userAppPath)) {
+    rmSync(userAppPath, { recursive: true, force: true });
+  }
+  return {
+    ok: true,
+    created: deskRes.created,
+    existed: deskRes.existed,
+    iconCopied: deskRes.iconCopied,
+    desktopShortcut: appPath,
+    startMenuShortcut,
+  };
 }
 
 export async function syncMacUserEnv({ enable, configDir, proxyUrl, noProxy = DEFAULT_NO_PROXY }) {
@@ -1149,6 +1255,12 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
         : '';
     const desktopShortcutExists = Boolean(desktopShortcut && existsSync(desktopShortcut));
     const desktopShortcutName = process.platform === 'darwin' ? 'Antigravity (免 TUN).app' : 'Antigravity (免 TUN).lnk';
+    const startMenuShortcut = process.platform === 'win32'
+      ? join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Antigravity (免 TUN).lnk')
+      : process.platform === 'darwin'
+        ? join(homedir(), 'Applications', 'Antigravity (免 TUN).app')
+        : '';
+    const startMenuShortcutExists = Boolean(startMenuShortcut && existsSync(startMenuShortcut));
     const antigravityExe = resolveAntigravityExecutable();
 
     const needsRestart = Boolean(settings.noTunEnabled) && !running.injected;
@@ -1160,6 +1272,7 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
       configuredProxyUrl: settings.noTunProxyUrl || '',
       noProxy: settings.noTunNoProxy || DEFAULT_NO_PROXY,
       syncShortcuts: settings.noTunSyncShortcuts !== false,
+      startMenuShortcutEnabled: Boolean(settings.noTunStartMenuShortcut),
       syncUserEnv: Boolean(settings.noTunSyncUserEnv),
       osProxy,
       listening,
@@ -1171,6 +1284,7 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
       envBackupExists,
       desktopShortcut: desktopShortcutExists ? desktopShortcut : '',
       desktopShortcutName,
+      startMenuShortcut: startMenuShortcutExists ? startMenuShortcut : '',
       launcherDir,
       antigravityExe,
       needsRestart,
@@ -1192,6 +1306,7 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
     let shortcutRes = { ok: true, managed: [] };
     let envRes = { ok: true };
 
+    const includeStartMenu = Boolean(settings.noTunStartMenuShortcut);
     if (settings.noTunEnabled) {
       if (settings.noTunSyncShortcuts !== false) {
         if (process.platform === 'win32') {
@@ -1200,6 +1315,7 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
             configDir,
             antigravityExe,
             vbsPath: launcher.entryPath,
+            includeStartMenu,
           });
           // Preserve original shortcut arguments (e.g. --remote-debugging-port=0) inside launcher_config.json
           if (shortcutRes.preservedArgs) {
@@ -1213,6 +1329,7 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
             enable: true,
             antigravityExe,
             shPath: launcher.entryPath,
+            includeStartMenu,
           });
         }
       } else {
@@ -1349,18 +1466,21 @@ Start-Process -FilePath "wscript.exe" -ArgumentList ('"' + $env:AGY_VBS + '" --a
   async function ensureDesktopShortcut(settings) {
     const antigravityExe = resolveAntigravityExecutable();
     const launcher = writeLauncherFiles({ configDir, settings, antigravityExe });
+    const includeStartMenu = Boolean(settings?.noTunStartMenuShortcut);
     let res;
     if (process.platform === 'darwin') {
       res = syncMacDesktopApp({
         enable: true,
         antigravityExe,
         shPath: launcher.entryPath,
+        includeStartMenu,
       });
     } else if (process.platform === 'win32') {
       res = await ensureDesktopShortcutOnly({
         configDir,
         antigravityExe,
         vbsPath: launcher.entryPath,
+        includeStartMenu,
       });
       if (res?.preservedArgs) {
         const parsedArgs = res.preservedArgs.match(/"[^"]+"|\S+/g)?.map(a => a.replace(/^"|"$/g, '')) || [];
@@ -1369,7 +1489,7 @@ Start-Process -FilePath "wscript.exe" -ArgumentList ('"' + $env:AGY_VBS + '" --a
         }
       }
     } else {
-      res = { ok: true, created: false, existed: false, desktopShortcut: launcher.entryPath };
+      res = { ok: true, created: false, existed: false, desktopShortcut: launcher.entryPath, startMenuShortcut: '' };
     }
     cachedAt = 0;
     const status = await getStatus({ force: true });
@@ -1378,6 +1498,7 @@ Start-Process -FilePath "wscript.exe" -ArgumentList ('"' + $env:AGY_VBS + '" --a
       created: Boolean(res?.created),
       existed: Boolean(res?.existed),
       desktopShortcut: res?.desktopShortcut || status.desktopShortcut || '',
+      startMenuShortcut: res?.startMenuShortcut || status.startMenuShortcut || '',
       error: res?.error || '',
       status,
     };

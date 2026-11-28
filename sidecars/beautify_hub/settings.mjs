@@ -47,9 +47,12 @@ export const DEFAULT_SETTINGS = {
   noTunProxyUrl: '',
   noTunNoProxy: 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local',
   noTunSyncShortcuts: true,
+  noTunStartMenuShortcut: false,
   noTunSyncUserEnv: false,
   noTunShortcutBootstrapped: false,
   noTunNoticeDismissed: false,
+  // Module 10: In-Pane Office Document Preview (Word / Excel / PowerPoint / CSV)
+  officePreviewEnabled: true,
   // History
   recentReveals: [],
 };
@@ -524,9 +527,11 @@ function sanitizeSettings(raw) {
       ? obj.noTunNoProxy.trim().slice(0, 400)
       : DEFAULT_SETTINGS.noTunNoProxy,
     noTunSyncShortcuts: bool('noTunSyncShortcuts', DEFAULT_SETTINGS.noTunSyncShortcuts),
+    noTunStartMenuShortcut: bool('noTunStartMenuShortcut', DEFAULT_SETTINGS.noTunStartMenuShortcut),
     noTunSyncUserEnv: bool('noTunSyncUserEnv', DEFAULT_SETTINGS.noTunSyncUserEnv),
     noTunShortcutBootstrapped: bool('noTunShortcutBootstrapped', DEFAULT_SETTINGS.noTunShortcutBootstrapped),
     noTunNoticeDismissed: bool('noTunNoticeDismissed', DEFAULT_SETTINGS.noTunNoticeDismissed),
+    officePreviewEnabled: bool('officePreviewEnabled', DEFAULT_SETTINGS.officePreviewEnabled),
     recentReveals: history,
   };
 }

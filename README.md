@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-1.6.1-10b981?style=flat-square" alt="Version 1.6.1" />
+    <img src="https://img.shields.io/badge/Version-1.7.0-10b981?style=flat-square" alt="Version 1.7.0" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
   </p>
@@ -29,7 +29,8 @@
 | **左侧全屏「Token 与美元监控台」** | 分「总览 / 工具与耗时 / 全部会话」三视图，展示总 Token、美元、缓存节省、14 天趋势、Token/耗时环形图、20 周热力图、实时配额与重置时间、工具/命令/技能排行与可搜索会话卡片 |
 | **全界面自动中文汉化 & 右键文件定位** | `v1.6.1` 深度补全顶部菜单栏、设置全分页（常规/应用/外观/快捷键/通知/模型/浏览器/账号/反馈等）、自定义与自动化任务全界面简体中文汉化（跳过对话正文与代码块，关闭即完整还原）；对话内任意文件右键支持打开所在文件夹、默认程序打开、复制路径与在终端打开目录 |
 | **一键在线检测与热更新** | 自动检测 GitHub 最新 Release；发现新版本后在浮窗、监控台与侧边栏轻提示，支持 SHA-256 校验、一键原子覆盖与免重启热重载（完整保留个人设置与自定义壁纸） |
-| **免 TUN 代理助手（v1.6.0 新增）** | **首次启用自动在桌面生成 `Antigravity (免 TUN).lnk` 快捷方式并弹出引导提示**：仅需保留梯子普通「系统代理」并关闭 TUN 模式，双击桌面图标即可通过无黑框专属启动器（零全局污染）自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` / `NODE_USE_ENV_PROXY`，另支持可选用户级环境变量同步、一键直通测速与一键还原 |
+| **免 TUN 代理助手（Win & macOS）** | 首次启用自动在桌面生成 `Antigravity (免 TUN).lnk`（Win）/ `.app`（macOS），**`v1.7.0` 新增「同步到开始菜单 / ~/Applications」可选项**（支持 Win 键 / Spotlight 搜启动）；仅开梯子普通「系统代理」并关 TUN 即可畅连，支持直通测速与一键还原 |
+| **侧边栏 Office 文档实时预览（v1.7.0 新增）** | **零第三方依赖纯原生解析**：点击对话或文件树中的 **Word (`.docx`) / Excel (`.xlsx`) / PowerPoint (`.pptx`) / `.csv` / `.tsv`** 直接在右侧预览面板渲染，支持中文论文三线表、多工作表切换与搜索、PPT 逐页/连续双模式、白纸/深色阅读切换与**文件改动自动实时刷新**，一键调本机 Office / WPS 打开 |
 
 ---
 
@@ -102,7 +103,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### 方式二：下载 Release 压缩包手动安装
 
-1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.6.1.zip`）。
+1. 前往本仓库的 **Releases** 页面下载最新压缩包（如 `agy-beautify-v1.7.0.zip`）。
 2. 解压到 Antigravity 插件目录，确保目录结构如下：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
    - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`
@@ -155,6 +156,7 @@ agy-beautify/
 │   ├── telemetry.mjs                # 本地 SQLite 会话解析（Token/美元/耗时/工具/命令/技能/热力图）
 │   ├── settings.mjs                 # 设置持久化、预设方案与壁纸管理
 │   ├── i18n_dict.mjs                # 简体中文界面词典
+│   ├── office_preview.mjs           # 零依赖 Office 文档实时解析引擎（Word/Excel/PPT/CSV）
 │   ├── path_utils.mjs               # 跨平台本地路径解析与文件管理器定位
 │   ├── updater.mjs                  # GitHub Release 检测、SHA-256 校验与原子热更新引擎
 │   ├── proxy_bridge.mjs             # 免 TUN 代理助手（自动生成桌面快捷方式、系统代理探测、专属无黑框启动器、一键备份还原与测速）

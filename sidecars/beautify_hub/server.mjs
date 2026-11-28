@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBeautifyInjector } from './injector.mjs';
+import { previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import { openTargetWithDefaultApp, openTerminalInFolder, revealInFileManager } from './path_utils.mjs';
 import { createProxyBridge } from './proxy_bridge.mjs';
 import {
@@ -137,7 +138,15 @@ function getWallpaperCatalogForPage() {
 }
 
 function handleInvoke(payload = {}) {
-  const { action, raw } = payload;
+  const { action, raw, replyId } = payload;
+
+  // Side-panel Office Document Preview Actions (Word / Excel / PowerPoint / CSV)
+  if (action === 'previewOffice') {
+    return { replyId, silent: true, data: previewOfficeFile(raw) };
+  }
+  if (action === 'previewOfficeStat') {
+    return { replyId, silent: true, data: statOfficeFile(raw) };
+  }
 
   // Built-in No-TUN Proxy Bridge Actions (from Quick Studio / Page)
   if (action === 'proxyToggle') {
@@ -164,13 +173,34 @@ function handleInvoke(payload = {}) {
     });
   }
   if (action === 'proxyEnsureDesktop') {
-    const next = settingsStore.update({ noTunShortcutBootstrapped: true });
+    const patch = { noTunShortcutBootstrapped: true };
+    if (typeof payload.includeStartMenu === 'boolean') patch.noTunStartMenuShortcut = payload.includeStartMenu;
+    const next = settingsStore.update(patch);
     return proxyBridge.ensureDesktopShortcut(next).then(res => {
       sidecarRev++;
       void injectorRef?.tick();
-      if (!res.ok) return { message: `生成桌面快捷方式失败：${res.error}`, isError: true };
+      if (!res.ok) return { message: `生成快捷方式失败：${res.error}`, isError: true };
+      const smTxt = res.startMenuShortcut ? '（并已同步添加到开始菜单）' : '';
       return {
-        message: '✓ 已在桌面生成「Antigravity (免 TUN)」快捷方式，关闭 TUN 后双击该图标即可启动',
+        message: `✓ 已在桌面生成「Antigravity (免 TUN)」快捷方式${smTxt}，关闭 TUN 后双击该图标即可启动`,
+        isError: false,
+      };
+    });
+  }
+  if (action === 'proxyToggleStartMenu') {
+    const cur = settingsStore.read();
+    const enableSm = typeof payload.enabled === 'boolean' ? payload.enabled : !cur.noTunStartMenuShortcut;
+    const next = settingsStore.update({ noTunStartMenuShortcut: enableSm, noTunShortcutBootstrapped: true });
+    const runner = next.noTunEnabled ? proxyBridge.applySettings(next) : proxyBridge.ensureDesktopShortcut(next);
+    return runner.then(res => {
+      sidecarRev++;
+      void injectorRef?.tick();
+      if (!res.ok) return { message: `同步开始菜单快捷方式失败：${res.error}`, isError: true };
+      const isMac = process.platform === 'darwin';
+      return {
+        message: enableSm
+          ? (isMac ? '✓ 已同步在 ~/Applications 生成「Antigravity (免 TUN).app」' : '✓ 已同步在开始菜单生成「Antigravity (免 TUN).lnk」')
+          : (isMac ? '✓ 已从 ~/Applications 移除免 TUN 副本' : '✓ 已从开始菜单移除「Antigravity (免 TUN).lnk」'),
         isError: false,
       };
     });
@@ -376,9 +406,13 @@ if (isMain) {
       if (typeof data?.noTunProxyUrl === 'string') patch.noTunProxyUrl = data.noTunProxyUrl;
       if (typeof data?.noTunNoProxy === 'string') patch.noTunNoProxy = data.noTunNoProxy;
       if (typeof data?.noTunSyncShortcuts === 'boolean') patch.noTunSyncShortcuts = data.noTunSyncShortcuts;
+      if (typeof data?.noTunStartMenuShortcut === 'boolean') patch.noTunStartMenuShortcut = data.noTunStartMenuShortcut;
       if (typeof data?.noTunSyncUserEnv === 'boolean') patch.noTunSyncUserEnv = data.noTunSyncUserEnv;
       const next = settingsStore.update(patch);
-      const res = await proxyBridge.applySettings(next);
+      const onlyStartMenuToggle = Object.keys(patch).length === 1 && 'noTunStartMenuShortcut' in patch && !next.noTunEnabled;
+      const res = onlyStartMenuToggle
+        ? await proxyBridge.ensureDesktopShortcut(next)
+        : await proxyBridge.applySettings(next);
       sidecarRev++;
       void injector.tick();
       return { ...res, settings: next };
@@ -387,6 +421,7 @@ if (isMain) {
     app.api('/api/proxy/restore', async () => {
       const next = settingsStore.update({
         noTunEnabled: false,
+        noTunStartMenuShortcut: false,
         noTunSyncUserEnv: false,
         noTunShortcutBootstrapped: true,
         noTunNoticeDismissed: true,
@@ -397,8 +432,10 @@ if (isMain) {
       return { ...res, settings: next };
     }, 'POST');
 
-    app.api('/api/proxy/desktop-shortcut', async () => {
-      const next = settingsStore.update({ noTunShortcutBootstrapped: true });
+    app.api('/api/proxy/desktop-shortcut', async data => {
+      const patch = { noTunShortcutBootstrapped: true };
+      if (typeof data?.noTunStartMenuShortcut === 'boolean') patch.noTunStartMenuShortcut = data.noTunStartMenuShortcut;
+      const next = settingsStore.update(patch);
       const res = await proxyBridge.ensureDesktopShortcut(next);
       sidecarRev++;
       void injector.tick();
