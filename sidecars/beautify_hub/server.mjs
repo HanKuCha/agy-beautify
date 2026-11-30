@@ -101,7 +101,10 @@ let cachedUsage = null;
 let cachedUsageAt = 0;
 let cachedConflicts = null;
 let cachedConflictsAt = 0;
+let lastPluginsDiskSig = '';
 let lastLiveDomSignals = null;
+let lastLiveDomProbedAt = 0;
+let liveDomProbeInFlight = null;
 let injectorRef = null;
 let triggerShutdown = null;
 let ackClientRev = 0;
@@ -133,16 +136,131 @@ function readUsageCached(force = false) {
   return cachedUsage;
 }
 
+function getPluginsDiskSignature() {
+  const pluginsDir = join(homedir(), '.gemini', 'config', 'plugins');
+  const configPath = join(homedir(), '.gemini', 'config', 'config.json');
+  let pMtime = 0;
+  let pCount = 0;
+  let cMtime = 0;
+  try {
+    const st = statSync(pluginsDir);
+    pMtime = Math.floor(st.mtimeMs || 0);
+    pCount = readdirSync(pluginsDir).length;
+  } catch {}
+  try {
+    const st = statSync(configPath);
+    cMtime = Math.floor(st.mtimeMs || 0);
+  } catch {}
+  return `${pMtime}:${pCount}:${cMtime}`;
+}
+
+async function refreshLiveDomSignals(force = false) {
+  const now = Date.now();
+  if (!injectorRef || typeof injectorRef.probeLiveDom !== 'function') return lastLiveDomSignals;
+  if (!force && lastLiveDomSignals && now - lastLiveDomProbedAt < 10_000) return lastLiveDomSignals;
+  if (liveDomProbeInFlight) return liveDomProbeInFlight;
+  liveDomProbeInFlight = (async () => {
+    try {
+      const domSignals = await injectorRef.probeLiveDom();
+      if (domSignals && typeof domSignals === 'object') {
+        lastLiveDomSignals = domSignals;
+        lastLiveDomProbedAt = Date.now();
+      }
+    } catch {} finally {
+      liveDomProbeInFlight = null;
+    }
+    return lastLiveDomSignals;
+  })();
+  return liveDomProbeInFlight;
+}
+
+const RESIDUE_TARGET_TO_MODULE = {
+  reveal: 'revealFile',
+  capsule: 'contextCapsule',
+  effort: 'modelPicker',
+  i18n: 'chinese',
+  theme: 'appearance',
+};
+
+async function cleanupOrphanResidueOnServer(rawTarget = 'all') {
+  const curReport = readConflictsCached(true);
+  const activeStaticModules = new Set(
+    (curReport?.conflicts || [])
+      .filter(c => c.sourceType === 'plugin' && c.sourceEnabled)
+      .map(c => c.moduleId),
+  );
+  const requested = Array.isArray(rawTarget)
+    ? rawTarget
+    : String(rawTarget || 'all').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const candidateTargets = requested.includes('all') || requested.length === 0
+    ? Object.keys(RESIDUE_TARGET_TO_MODULE)
+    : requested.filter(t => Object.prototype.hasOwnProperty.call(RESIDUE_TARGET_TO_MODULE, t));
+  const safeTargets = candidateTargets.filter(t => !activeStaticModules.has(RESIDUE_TARGET_TO_MODULE[t]));
+
+  if (!safeTargets.length) {
+    return {
+      ok: false,
+      error: '对应插件当前仍处于启用状态，请先在 Antigravity「自定义 / 插件」中停用或移除后再清理页面残留',
+      cleanedGlobals: [],
+      cleanedNodes: [],
+      conflicts: curReport,
+      settings: settingsStore.read(),
+    };
+  }
+  if (!injectorRef || typeof injectorRef.cleanupOrphanedResidue !== 'function') {
+    return {
+      ok: false,
+      error: '页面调试通道尚未就绪，请按 Ctrl+R / ⌘R 重载窗口释放旧插件残留',
+      cleanedGlobals: [],
+      cleanedNodes: [],
+      conflicts: curReport,
+      settings: settingsStore.read(),
+    };
+  }
+  const cleanRes = await injectorRef.cleanupOrphanedResidue(safeTargets);
+  if (cleanRes?.probe && typeof cleanRes.probe === 'object') {
+    lastLiveDomSignals = cleanRes.probe;
+    lastLiveDomProbedAt = Date.now();
+  } else {
+    await refreshLiveDomSignals(true);
+  }
+  invalidateConflictsCache();
+  const nextReport = readConflictsCached(true);
+  sidecarRev++;
+  void injectorRef?.tick();
+  return {
+    ok: true,
+    cleanedGlobals: cleanRes?.cleanedGlobals || [],
+    cleanedNodes: cleanRes?.cleanedNodes || [],
+    conflicts: nextReport,
+    settings: settingsStore.read(),
+  };
+}
+
 function readConflictsCached(force = false) {
   const now = Date.now();
-  if (!force && cachedConflicts && now - cachedConflictsAt < 12_000) return cachedConflicts;
+  const diskSig = getPluginsDiskSignature();
+  const diskChanged = Boolean(lastPluginsDiskSig && diskSig !== lastPluginsDiskSig);
+  if (diskChanged) {
+    cachedConflicts = null;
+    void refreshLiveDomSignals(true);
+  }
+  lastPluginsDiskSig = diskSig;
+  if (!force && !diskChanged && cachedConflicts && now - cachedConflictsAt < 12_000) return cachedConflicts;
   const curSettings = settingsStore.read();
   cachedConflicts = scanPluginConflicts({
     settings: curSettings,
     liveDomSignals: lastLiveDomSignals,
   });
   const detectedVer = cachedConflicts?.officialStatus?.installedVersion || '';
-  if (detectedVer && !curSettings.lastSeenOfficialVersion) {
+  const detectedSrc = cachedConflicts?.officialStatus?.source || '';
+  const savedVer = String(curSettings.lastSeenOfficialVersion || '').trim();
+  const curMaj = Number.parseInt(detectedVer.split('.')[0], 10) || 0;
+  const savedMaj = Number.parseInt(savedVer.split('.')[0], 10) || 0;
+  const shouldMigrateLegacyElectronVer = Boolean(
+    detectedVer && detectedSrc !== 'electron-version-file' && savedVer && savedMaj >= 30 && curMaj > 0 && curMaj < 10
+  );
+  if (detectedVer && (!savedVer || shouldMigrateLegacyElectronVer)) {
     settingsStore.update({ lastSeenOfficialVersion: detectedVer });
   }
   cachedConflictsAt = now;
@@ -329,6 +447,19 @@ function handleInvoke(payload = {}) {
     sidecarRev++;
     void injectorRef?.tick();
     return { replyId, silent: true, data: readConflictsCached(true) };
+  }
+  if (action === 'cleanupOrphanResidue') {
+    return cleanupOrphanResidueOnServer(payload.target || 'all').then(res => {
+      const cleanedTotal = (res.cleanedGlobals?.length || 0) + (res.cleanedNodes?.length || 0);
+      return {
+        replyId,
+        data: res,
+        message: res.ok
+          ? (cleanedTotal > 0 ? `✓ 已清理 ${cleanedTotal} 处旧插件页面残留，冲突已解除！` : '✓ 当前窗口已无对应残留，可刷新确认')
+          : (res.error || '清理残留失败'),
+        isError: !res.ok,
+      };
+    });
   }
   if (action === 'uninstallPlugin') {
     return performSafeUninstall({ removeUserData: Boolean(payload.removeUserData) }).then(res => ({
@@ -596,6 +727,11 @@ if (isMain) {
     app.api('/api/state', async data => {
       const convId = data?.conversationId || app.config?.conversationId || '';
       const wallpapers = listWallpapers().map(({ id, name, tone, builtin }) => ({ id, name, tone, builtin }));
+      const diskSig = getPluginsDiskSignature();
+      const diskChanged = Boolean(lastPluginsDiskSig && diskSig !== lastPluginsDiskSig);
+      if (data?.forceConflicts || diskChanged || !lastLiveDomSignals || Date.now() - lastLiveDomProbedAt >= 12_000) {
+        await refreshLiveDomSignals(Boolean(data?.forceConflicts || diskChanged));
+      }
       return {
         ...lastStatus,
         cdpState: injector.status(),
@@ -610,20 +746,21 @@ if (isMain) {
         usage: data?.includeUsage ? readUsageCached(false) : cachedUsage,
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: Boolean(data?.forceProxy) }),
-        conflicts: readConflictsCached(Boolean(data?.forceConflicts)),
+        conflicts: readConflictsCached(Boolean(data?.forceConflicts || diskChanged)),
       };
     }, 'POST');
 
     app.api('/api/conflicts', async data => {
-      if (data?.force !== false && typeof injector.probeLiveDom === 'function') {
-        try {
-          const domSignals = await injector.probeLiveDom();
-          if (domSignals && typeof domSignals === 'object') lastLiveDomSignals = domSignals;
-        } catch {}
+      if (data?.force !== false) {
+        await refreshLiveDomSignals(true);
       }
       const rep = readConflictsCached(true);
       void injector.tick();
       return { ok: true, conflicts: rep, settings: settingsStore.read() };
+    }, 'POST');
+
+    app.api('/api/conflicts/cleanup-residue', async data => {
+      return await cleanupOrphanResidueOnServer(data?.target || 'all');
     }, 'POST');
 
     app.api('/api/conflicts/avoid-all', async () => {

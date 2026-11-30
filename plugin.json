@@ -1,8 +1,8 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "2.0.0",
-  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.0.0): 12 independent DIY modules with 3-step Welcome Wizard, dual-layer Plugin Conflict Detection (static + DLL/DYLD/LD_PRELOAD + live DOM probe), Official Antigravity Version Status with Safe Mode & one-click uninstall, full-pane Token & USD Monitor with Per-Request Call Logs (time, cost, tok/s, TTFT), Live Chain-of-Thought heartbeat card, zero-VBS cross-platform No-TUN & CLI proxy (Windows/macOS/Linux) with native Cloud Conversations passthrough, side-panel Office preview (Word/Excel/PPT/CSV), Liquid Glass/Light/Dark Quick Studio, subagent-safe auto-compact (/compact), Gemini Starlight effort slider, Chinese UI localization, right-click reveal file, and one-click GitHub Release self-update.",
+  "version": "2.0.1",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.0.1): 12 independent DIY modules with 3-step Welcome Wizard, dual-layer Plugin Conflict Detection (static + DLL/DYLD/LD_PRELOAD + live DOM probe), Official Antigravity Version Status with Safe Mode & one-click uninstall, full-pane Token & USD Monitor with Per-Request Call Logs (time, cost, tok/s, TTFT), Live Chain-of-Thought heartbeat card, zero-VBS cross-platform No-TUN & CLI proxy (Windows/macOS/Linux) with native Cloud Conversations passthrough, side-panel Office preview (Word/Excel/PPT/CSV), Liquid Glass/Light/Dark Quick Studio, subagent-safe auto-compact (/compact), Gemini Starlight effort slider, Chinese UI localization, right-click reveal file, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/agy-beautify 打开 AGY Beautify 模块 DIY 与美化控制台",

@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.0.0-10b981?style=flat-square" alt="Version 2.0.0" />
+    <img src="https://img.shields.io/badge/Version-2.0.1-10b981?style=flat-square" alt="Version 2.0.1" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,14 @@
 
 ---
 
-**AGY Beautify v2.0.0** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 12 项功能均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+**AGY Beautify v2.0.1** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 12 项功能均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+
+## v2.0.1 热修更新
+
+- **实时样式探针防误报（针对 #6）**：为 Antigravity 首页原生 `[data-testid="home-greeting"]` 毛玻璃组件及 React 挂载的内置 `<style>` 增加白名单，并收紧主题冲突判定规则（仅在命中全局容器或覆写 `--background:` 变量定义时触发，不再因局部组件读取 `var(--background)` 而误报 `inline-style(2830B)`）。
+- **已移除/停用插件页面残留识别 & 一键清理**：自动监听 `~/.gemini/config/plugins` 与 `config.json` 实时变更；当外部插件被移除或停用但当前窗口尚未重载、导致其运行时仍在内存中残留时，明确标示为「窗口内存残留」并提供 **「🧹 一键清理残留」**（无需禁用本插件模块或重启客户端）。
+- **官方版本号精准识别（`44.9.1` → `2.36.0`）**：优先以只读方式解析 `resources/app.asar` 内的真实客户端版本（而非根目录 Electron 运行时 `version` 文件），并平滑兼容旧版本缓存不误弹升级警告。
+- **热重载样式标签去重**：`ensureUtilStyle()` 复用已有 `#agy-beautify-util-style` 节点，避免重复堆积。
 
 ## v2.0.0 重磅亮点
 
@@ -117,7 +124,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### 方式二：下载 Release 压缩包手动安装
 
-1. 前往本仓库 **Releases** 页面下载最新安装包 **`agy-beautify-v2.0.0.zip`**。
+1. 前往本仓库 **Releases** 页面下载最新安装包 **`agy-beautify-v2.0.1.zip`**。
 2. 解压到 Antigravity 插件目录，确保清单路径正确：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
    - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`

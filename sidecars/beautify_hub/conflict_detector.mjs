@@ -1,10 +1,42 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { resolveAntigravityExecutable } from './proxy_bridge.mjs';
 import { MODULES_CATALOG } from './settings.mjs';
 
-export const TESTED_OFFICIAL_VERSION = '44.9.1';
+export const TESTED_OFFICIAL_VERSION = '2.36.0';
+const TESTED_ELECTRON_VERSION = '44.9.1';
+
+export function readPackageVersionFromAsar(asarPath) {
+  if (!asarPath || !existsSync(asarPath)) return '';
+  let fd = -1;
+  try {
+    fd = openSync(asarPath, 'r');
+    const hdr = Buffer.alloc(16);
+    if (readSync(fd, hdr, 0, 16, 0) < 16) return '';
+    const headerSize = hdr.readUInt32LE(4);
+    const jsonLen = hdr.readUInt32LE(12);
+    if (headerSize < 8 || jsonLen < 2 || jsonLen > 16 * 1024 * 1024 || jsonLen > headerSize) return '';
+    const metaBuf = Buffer.alloc(jsonLen);
+    if (readSync(fd, metaBuf, 0, jsonLen, 16) < jsonLen) return '';
+    const meta = JSON.parse(metaBuf.toString('utf8'));
+    const entry = meta?.files?.['package.json'];
+    if (!entry || entry.unpacked || !entry.size || entry.size > 256 * 1024) return '';
+    const offset = Number(entry.offset);
+    if (!Number.isFinite(offset) || offset < 0) return '';
+    const pkgBuf = Buffer.alloc(entry.size);
+    if (readSync(fd, pkgBuf, 0, entry.size, 8 + headerSize + offset) < entry.size) return '';
+    const pkg = JSON.parse(pkgBuf.toString('utf8'));
+    const ver = String(pkg?.version || '').trim();
+    return /^\d+(\.\d+){1,3}/.test(ver) ? ver : '';
+  } catch {
+    return '';
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
 
 function compareLooseVersion(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10) || 0);
@@ -76,20 +108,10 @@ export function detectOfficialAntigravityVersion({
   const candidateDirs = resolveCandidateInstallDirs(antigravityInstallDir, exe);
   let installedVersion = '';
   let source = '';
+  let fallbackElectronVer = '';
 
   for (const installDir of candidateDirs) {
     if (!installDir || !existsSync(installDir)) continue;
-    const verFile = join(installDir, 'version');
-    if (existsSync(verFile)) {
-      try {
-        const raw = readFileSync(verFile, 'utf8').trim().split(/\r?\n/)[0].trim();
-        if (/^\d+(\.\d+){1,3}/.test(raw)) {
-          installedVersion = raw;
-          source = 'version-file';
-          break;
-        }
-      } catch {}
-    }
     const pkgCandidates = [
       join(installDir, 'resources', 'app', 'package.json'),
       join(installDir, 'Contents', 'Resources', 'app', 'package.json'),
@@ -108,6 +130,22 @@ export function detectOfficialAntigravityVersion({
       }
     }
     if (installedVersion) break;
+
+    const asarCandidates = [
+      join(installDir, 'resources', 'app.asar'),
+      join(installDir, 'Contents', 'Resources', 'app.asar'),
+      join(dirname(installDir), 'Resources', 'app.asar'),
+    ];
+    for (const asarFile of asarCandidates) {
+      const asarVer = readPackageVersionFromAsar(asarFile);
+      if (asarVer) {
+        installedVersion = asarVer;
+        source = 'app.asar';
+        break;
+      }
+    }
+    if (installedVersion) break;
+
     // macOS .app bundle Info.plist (supports both Antigravity.app and Antigravity.app/Contents/MacOS)
     const normDir = installDir.replace(/\\/g, '/');
     if (normDir.includes('.app')) {
@@ -130,6 +168,22 @@ export function detectOfficialAntigravityVersion({
       }
       if (installedVersion) break;
     }
+
+    // Electron runtime `version` file (e.g. 44.9.1) — record as fallback only if no app version was found
+    if (!fallbackElectronVer) {
+      const verFile = join(installDir, 'version');
+      if (existsSync(verFile)) {
+        try {
+          const raw = readFileSync(verFile, 'utf8').trim().split(/\r?\n/)[0].trim();
+          if (/^\d+(\.\d+){1,3}/.test(raw)) fallbackElectronVer = raw;
+        } catch {}
+      }
+    }
+  }
+
+  if (!installedVersion && fallbackElectronVer) {
+    installedVersion = fallbackElectronVer;
+    source = 'electron-version-file';
   }
 
   const domHealthRaw = liveDomSignals?.domHealth;
@@ -137,9 +191,16 @@ export function detectOfficialAntigravityVersion({
   const domChecked = Boolean(domHealthRaw && typeof domHealthRaw === 'object');
   const domOk = !domChecked || missingAnchors.length === 0;
 
-  const prev = String(lastSeenVersion || '').trim();
+  const targetTestedVersion = source === 'electron-version-file' ? TESTED_ELECTRON_VERSION : TESTED_OFFICIAL_VERSION;
+  const rawPrev = String(lastSeenVersion || '').trim();
+  const curMajor = Number.parseInt(installedVersion.split('.')[0], 10) || 0;
+  const prevMajor = Number.parseInt(rawPrev.split('.')[0], 10) || 0;
+  const isLegacyElectronPrev = Boolean(
+    source !== 'electron-version-file' && installedVersion && rawPrev && prevMajor >= 30 && curMajor > 0 && curMajor < 10
+  );
+  const prev = isLegacyElectronPrev ? '' : rawPrev;
   const changedSinceLastRun = Boolean(installedVersion && prev && installedVersion !== prev);
-  const newerThanTested = Boolean(installedVersion && compareLooseVersion(installedVersion, TESTED_OFFICIAL_VERSION) > 0);
+  const newerThanTested = Boolean(installedVersion && compareLooseVersion(installedVersion, targetTestedVersion) > 0);
 
   let status = 'unknown';
   let label = '未检测到官方安装版本';
@@ -153,8 +214,8 @@ export function detectOfficialAntigravityVersion({
     status = 'updated';
     label = `⚡ 检测到官方新版 v${installedVersion}`;
     detail = changedSinceLastRun
-      ? `Antigravity 官方客户端刚从 v${prev} 升级至 v${installedVersion}（当前插件已验证至 v${TESTED_OFFICIAL_VERSION}）。如发现样式/汉化异常，可一键静音或卸载。`
-      : `当前 Antigravity 官方版本为 v${installedVersion}，高于本插件最后验证版本 v${TESTED_OFFICIAL_VERSION}。目前页面核心锚点检测正常，如遇异常可一键进入安全模式或卸载。`;
+      ? `Antigravity 官方客户端刚从 v${prev} 升级至 v${installedVersion}（当前插件已验证至 v${targetTestedVersion}）。如发现样式/汉化异常，可一键静音或卸载。`
+      : `当前 Antigravity 官方版本为 v${installedVersion}，高于本插件最后验证版本 v${targetTestedVersion}。目前页面核心锚点检测正常，如遇异常可一键进入安全模式或卸载。`;
   } else if (installedVersion) {
     status = 'verified';
     label = `✓ 官方版本已适配 (v${installedVersion})`;
@@ -163,7 +224,7 @@ export function detectOfficialAntigravityVersion({
 
   return {
     installedVersion,
-    testedVersion: TESTED_OFFICIAL_VERSION,
+    testedVersion: targetTestedVersion,
     previousVersion: prev,
     source,
     changedSinceLastRun,
@@ -557,6 +618,7 @@ function normalizeLiveDomSignals(liveDomSignals) {
       sourceVersion: '',
       sourceEnabled: true,
       moduleId: 'appearance',
+      cleanupTarget: 'theme',
       severity: 'high',
       reason: `实时页面探针检测到其他插件或自定义样式注入了全局主题/壁纸/毛玻璃 CSS，与本插件「外观美化」模块可能互相覆盖导致样式异常`,
       evidence: foreignStyles.slice(0, 3).map(s => `外部样式: ${String(s).slice(0, 48)}`),
@@ -576,6 +638,7 @@ function normalizeLiveDomSignals(liveDomSignals) {
       sourceVersion: '',
       sourceEnabled: true,
       moduleId: 'revealFile',
+      cleanupTarget: 'reveal',
       severity: 'high',
       reason: `实时页面检测到已挂载其他右键定位插件运行时，与本插件「文件右键定位」同时开启会触发重复右键菜单`,
       evidence: combinedDom.filter(x => /reveal/i.test(x)).slice(0, 3),
@@ -591,6 +654,7 @@ function normalizeLiveDomSignals(liveDomSignals) {
       sourceVersion: '',
       sourceEnabled: true,
       moduleId: 'contextCapsule',
+      cleanupTarget: 'capsule',
       severity: 'high',
       reason: `实时页面检测到其他插件已注入底栏胶囊组件，与本插件「底栏快捷胶囊」可能位置冲突`,
       evidence: combinedDom.filter(x => /capsule/i.test(x)).slice(0, 3),
@@ -606,6 +670,7 @@ function normalizeLiveDomSignals(liveDomSignals) {
       sourceVersion: '',
       sourceEnabled: true,
       moduleId: 'modelPicker',
+      cleanupTarget: 'effort',
       severity: 'high',
       reason: `实时页面检测到其他模型/推理滑条注入节点，与本插件「Gemini 星尘模型滑条」会产生交互冲突`,
       evidence: combinedDom.filter(x => /effort|model[-_]?picker/i.test(x)).slice(0, 3),
@@ -621,6 +686,7 @@ function normalizeLiveDomSignals(liveDomSignals) {
       sourceVersion: '',
       sourceEnabled: true,
       moduleId: 'chinese',
+      cleanupTarget: 'i18n',
       severity: 'high',
       reason: `实时页面检测到其他界面汉化运行时，与本插件「全界面自动汉化」同时启用可能反复覆写文本节点`,
       evidence: combinedDom.filter(x => /hans|i18n|zh[-_]?cn/i.test(x)).slice(0, 3),
@@ -740,11 +806,17 @@ export function scanPluginConflicts({
   const activePluginModules = new Set(
     rawConflicts.filter(c => c.sourceType === 'plugin' && c.sourceEnabled).map(c => c.moduleId),
   );
+  const disabledPluginModules = new Set(
+    rawConflicts.filter(c => c.sourceType === 'plugin' && !c.sourceEnabled).map(c => c.moduleId),
+  );
   for (const domHit of normalizeLiveDomSignals(liveDomSignals)) {
     if (activePluginModules.has(domHit.moduleId)) continue;
     const mod = MODULE_BY_ID.get(domHit.moduleId);
     if (!mod) continue;
     const moduleEnabled = settings[mod.settingKey] !== false;
+    const hasPluginRuntimeSig = domHit.cleanupTarget !== 'theme'
+      || (domHit.evidence || []).some(e => /(agy-|antigravity-|capsule)/i.test(String(e)));
+    const isOrphanResidue = disabledPluginModules.has(domHit.moduleId) || hasPluginRuntimeSig;
     rawConflicts.push({
       id: `${mod.id}::${domHit.sourceId}`,
       moduleId: mod.id,
@@ -755,15 +827,22 @@ export function scanPluginConflicts({
       moduleEnabled,
       sourceType: 'live-dom',
       sourceId: domHit.sourceId,
-      sourceName: domHit.sourceName,
+      sourceName: isOrphanResidue ? `${domHit.sourceName}（已移除/停用残留）` : domHit.sourceName,
       sourceVersion: '',
       sourceEnabled: true,
       severity: domHit.severity,
       active: moduleEnabled,
       avoided: !moduleEnabled,
-      reason: domHit.reason,
+      isOrphanResidue,
+      canCleanupResidue: Boolean(domHit.cleanupTarget),
+      cleanupTarget: domHit.cleanupTarget || '',
+      reason: isOrphanResidue
+        ? `原冲突插件已卸载或停用，但当前 Antigravity 窗口尚未重载，其页面运行时与 DOM 节点仍残留在内存中；点击「一键清理残留」可立即释放（或按 Ctrl+R / ⌘R 重载窗口），无需禁用「${mod.shortName}」。`
+        : domHit.reason,
       evidence: domHit.evidence,
-      recommendation: `建议关闭本插件「${mod.shortName}」模块以避免页面实时样式或脚本冲突`,
+      recommendation: isOrphanResidue
+        ? `点击「一键清理残留」立即释放旧插件残留，或重载 Antigravity 窗口`
+        : `建议关闭本插件「${mod.shortName}」模块以避免页面实时样式或脚本冲突`,
     });
   }
 

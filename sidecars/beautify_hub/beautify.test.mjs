@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { deflateRawSync } from 'node:zlib';
-import { detectOfficialAntigravityVersion, scanPluginConflicts } from './conflict_detector.mjs';
+import { detectOfficialAntigravityVersion, readPackageVersionFromAsar, scanPluginConflicts } from './conflict_detector.mjs';
 import { translateUiText } from './i18n_dict.mjs';
 import {
   evaluateAutoCompactGuard,
   inspectQueuedItemIsCompact,
+  isForeignThemeStyle,
   resolveDevToolsPortFile,
 } from './injector.mjs';
 import { isOfficePreviewable, previewOfficeFile, statOfficeFile } from './office_preview.mjs';
@@ -1239,11 +1240,12 @@ test('macOS & Linux full parity: POSIX launchers, Linux .desktop CDP repair, mac
     mkdirSync(macBinDir, { recursive: true });
     writeFileSync(
       join(macContents, 'Info.plist'),
-      '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>44.9.1</string></dict></plist>',
+      '<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>2.36.0</string></dict></plist>',
       'utf8',
     );
-    assert.equal(detectOfficialAntigravityVersion({ antigravityInstallDir: macApp }).installedVersion, '44.9.1');
-    assert.equal(detectOfficialAntigravityVersion({ antigravityInstallDir: macBinDir }).installedVersion, '44.9.1');
+    assert.equal(detectOfficialAntigravityVersion({ antigravityInstallDir: macApp }).installedVersion, '2.36.0');
+    assert.equal(detectOfficialAntigravityVersion({ antigravityInstallDir: macBinDir }).installedVersion, '2.36.0');
+    assert.equal(detectOfficialAntigravityVersion({ antigravityInstallDir: macApp }).status, 'verified');
 
     // 4. Linux wrapper script version detection (/usr/bin/antigravity -> /opt/antigravity)
     const fakeShare = join(root, 'share', 'antigravity');
@@ -1568,6 +1570,151 @@ test('telemetry exposes per-request recentRequests with timestamps, TTFT, speed,
     assert.equal(r1.totalOut, 955);
     assert.equal(dash.totals.all.avgTtft, 12.3);
     assert.equal(dash.totals.all.p95Ttft, 20.4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #6 regression: live DOM style probe ignores Antigravity native home-greeting/React styles while detecting real external theme injectors, and official version reads app.asar (2.36.0) over Electron version (44.9.1)', () => {
+  // 1. Exact native Antigravity [data-testid="home-greeting"] <style> (2830B) MUST NOT trigger false positive
+  const homeGreetingCss = `
+    .home-greeting-mark { opacity: 0.9; }
+    .home-greeting-title.home-greeting-frosted {
+      margin-top: 0;
+      background-color: color-mix(in srgb, var(--card) 52%, transparent);
+      border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+      -webkit-backdrop-filter: blur(20px) saturate(1.4);
+      backdrop-filter: blur(20px) saturate(1.4);
+      box-shadow:
+        inset 0 1px 0 color-mix(in srgb, var(--card) 65%, transparent),
+        var(--glass-shadow, 0 8px 24px -8px rgb(0 0 0 / 0.14));
+    }
+    .dark .home-greeting-title.home-greeting-frosted {
+      background-color: color-mix(in srgb, var(--background) 42%, transparent);
+    }
+  `;
+  // Safe with DOM flags (real browser state)
+  assert.equal(isForeignThemeStyle({
+    id: '',
+    text: homeGreetingCss,
+    inRoot: true,
+    inHomeGreeting: true,
+    isReactOwned: true,
+  }), false);
+  // Safe even without DOM flags (defense-in-depth CSS-only check)
+  assert.equal(isForeignThemeStyle({ id: '', text: homeGreetingCss }), false);
+
+  // 2. Unknown future native scoped component reading var(--background) + backdrop-filter MUST NOT false positive
+  const futureNativeCss = `
+    .some-new-panel-card {
+      background-color: color-mix(in srgb, var(--background) 48%, transparent);
+      backdrop-filter: blur(18px);
+      box-shadow: var(--glass-shadow);
+    }
+  `;
+  assert.equal(isForeignThemeStyle({ id: '', text: futureNativeCss, inRoot: true, isReactOwned: true }), false);
+  assert.equal(isForeignThemeStyle({ id: '', text: futureNativeCss }), false);
+
+  // 3. Antigravity's native <head> bootstrap style & own agy-beautify style MUST NOT trigger
+  assert.equal(isForeignThemeStyle({
+    id: '',
+    text: 'html, body, #root { height: 100%; margin: 0; overflow: hidden; background-color: transparent; }',
+  }), false);
+  assert.equal(isForeignThemeStyle({
+    id: 'agy-beautify-wallpaper-style',
+    text: ':root { --background: #0c101b !important; } .agy-shell { backdrop-filter: blur(20px); }',
+  }), false);
+
+  // 4. Real third-party theme/wallpaper injectors MUST still be caught accurately
+  assert.equal(isForeignThemeStyle({
+    id: 'agy-capsule-theme',
+    text: ':root { --background: #0d1117 !important; } .agy-shell { backdrop-filter: blur(16px); }',
+  }), true);
+  assert.equal(isForeignThemeStyle({
+    id: '',
+    text: 'body { background-image: url("data:image/png;base64,AAA"); } .agy-shell { backdrop-filter: blur(14px); }',
+  }), true);
+  assert.equal(isForeignThemeStyle({
+    id: '',
+    text: ':root { --background: #111827 !important; --foreground: #f8fafc !important; }',
+  }), true);
+
+  // 5. Official version detection prefers resources/app.asar (2.36.0) over Electron `version` file (44.9.1)
+  const root = mkdtempSync(join(tmpdir(), 'agy-asar-ver-'));
+  try {
+    const installDir = join(root, 'antigravity');
+    const resDir = join(installDir, 'resources');
+    mkdirSync(resDir, { recursive: true });
+    writeFileSync(join(installDir, 'version'), '44.9.1\n', 'utf8');
+
+    // Build minimal valid Electron ASAR archive containing package.json {"version":"2.36.0"}
+    const pkgBytes = Buffer.from(JSON.stringify({ name: 'antigravity', version: '2.36.0' }), 'utf8');
+    const metaBytes = Buffer.from(JSON.stringify({ files: { 'package.json': { size: pkgBytes.length, offset: '0' } } }), 'utf8');
+    const padLen = (4 - (metaBytes.length % 4)) % 4;
+    const innerPicklePayload = 4 + metaBytes.length + padLen;
+    const headerSize = 4 + innerPicklePayload;
+    const hdr = Buffer.alloc(16);
+    hdr.writeUInt32LE(4, 0);
+    hdr.writeUInt32LE(headerSize, 4);
+    hdr.writeUInt32LE(innerPicklePayload, 8);
+    hdr.writeUInt32LE(metaBytes.length, 12);
+    const asarFile = join(resDir, 'app.asar');
+    writeFileSync(asarFile, Buffer.concat([hdr, metaBytes, Buffer.alloc(padLen), pkgBytes]));
+
+    assert.equal(readPackageVersionFromAsar(asarFile), '2.36.0');
+    const det = detectOfficialAntigravityVersion({
+      antigravityInstallDir: installDir,
+      lastSeenVersion: '44.9.1', // legacy Electron version stored by v2.0.0 should NOT cause fake upgrade warning
+      liveDomSignals: { domHealth: { missingAnchors: [] } },
+    });
+    assert.equal(det.installedVersion, '2.36.0');
+    assert.equal(det.source, 'app.asar');
+    assert.equal(det.status, 'verified');
+    assert.equal(det.changedSinceLastRun, false);
+
+    // Genuine future Antigravity release 2.37.0 after 2.36.0 SHOULD flag updated
+    const pkgBytesNew = Buffer.from(JSON.stringify({ name: 'antigravity', version: '2.37.0' }), 'utf8');
+    const metaBytesNew = Buffer.from(JSON.stringify({ files: { 'package.json': { size: pkgBytesNew.length, offset: '0' } } }), 'utf8');
+    const padNew = (4 - (metaBytesNew.length % 4)) % 4;
+    const innerNew = 4 + metaBytesNew.length + padNew;
+    const hdrNew = Buffer.alloc(16);
+    hdrNew.writeUInt32LE(4, 0);
+    hdrNew.writeUInt32LE(4 + innerNew, 4);
+    hdrNew.writeUInt32LE(innerNew, 8);
+    hdrNew.writeUInt32LE(metaBytesNew.length, 12);
+    writeFileSync(asarFile, Buffer.concat([hdrNew, metaBytesNew, Buffer.alloc(padNew), pkgBytesNew]));
+
+    const detNew = detectOfficialAntigravityVersion({
+      antigravityInstallDir: installDir,
+      lastSeenVersion: '2.36.0',
+      liveDomSignals: { domHealth: { missingAnchors: [] } },
+    });
+    assert.equal(detNew.installedVersion, '2.37.0');
+    assert.equal(detNew.status, 'updated');
+    assert.equal(detNew.changedSinceLastRun, true);
+    assert.equal(detNew.newerThanTested, true);
+
+    // 6. Removed/disabled plugin leaving orphaned DOM runtime is marked as cleanable residue
+    const emptyPluginsDir = join(root, 'empty-plugins');
+    mkdirSync(emptyPluginsDir, { recursive: true });
+    const orphanRep = scanPluginConflicts({
+      pluginsDir: emptyPluginsDir,
+      configPath: join(root, 'no-cfg.json'),
+      antigravityInstallDir: installDir,
+      skipEnvDllScan: true,
+      settings: { revealEnabled: true },
+      liveDomSignals: {
+        foreignThemeStyles: [],
+        foreignGlobals: ['__agyRevealRuntime', '__agyRevealInvoke'],
+        foreignWidgets: ['#agy-reveal-toast-host'],
+      },
+    });
+    const revHit = orphanRep.conflicts.find(c => c.sourceId === 'dom:foreign-reveal');
+    assert.ok(revHit);
+    assert.equal(revHit.isOrphanResidue, true);
+    assert.equal(revHit.canCleanupResidue, true);
+    assert.equal(revHit.cleanupTarget, 'reveal');
+    assert.match(revHit.sourceName, /残留/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

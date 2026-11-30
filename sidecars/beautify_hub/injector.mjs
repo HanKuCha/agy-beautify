@@ -158,6 +158,51 @@ export function evaluateAutoCompactGuard({
   return { allow: true, reason: 'ok' };
 }
 
+export function isForeignThemeStyle({
+  id = '',
+  text = '',
+  inRoot = false,
+  inHomeGreeting = false,
+  isReactOwned = false,
+  hasViteDevId = false,
+} = {}) {
+  const sid = String(id || '').trim();
+  if (sid && sid.startsWith('agy-beautify')) return false;
+  if (hasViteDevId) return false;
+  if (inHomeGreeting) return false;
+  const txt = String(text || '');
+  if (!txt || txt.length > 140000) return false;
+
+  const isKnownForeignThemeId = Boolean(
+    sid && /^(agy-|antigravity-)(capsule|theme|wallpaper|glass|motion|beautify|backdrop|acrylic|mica)/i.test(sid)
+  );
+
+  // Skip Antigravity's own React-mounted component <style> tags (e.g. [data-testid="home-greeting"],
+  // .agy-layout-vars, remark-github-blockquote-alert, xterm) unless tagged with a foreign plugin id.
+  if (!isKnownForeignThemeId) {
+    if (isReactOwned) return false;
+    if (inRoot && !sid) return false;
+    if (!sid && /(?:^|[\s,}])\.(?:home-greeting-mark|home-greeting-frosted|home-greeting-title|agy-layout-vars|markdown-alert|xterm)\b/.test(txt)) {
+      return false;
+    }
+  }
+
+  // Require an actual global shell/root target OR a CSS theme variable override (`--background:`,
+  // NOT merely reading `var(--background)` inside a scoped component) paired with a theme/wallpaper/blur rule.
+  const hasGlobalThemeTarget =
+    /(?:^|[\s},])(?::root|html\b|body\b|\.agy-shell\b|\.agy-inset-shell\b|\[data-testid=["']conversation-view["']\]|\[data-agy-(?:theme|wallpaper|glass))/im.test(txt)
+    || /(?:^|[\s{;])(?:--background|--card|--sidebar|--foreground|--agy-bg)\s*:/i.test(txt);
+
+  const hasVisualThemeOverride =
+    /backdrop-filter\s*:/i.test(txt)
+    || /background-image\s*:\s*url\(/i.test(txt)
+    || /(?:--wallpaper|wallpaper-layer|motion-theme)/i.test(txt)
+    || /(?:^|[\s{;])--background\s*:[^;{}]*!important/i.test(txt);
+
+  if (isKnownForeignThemeId && (hasGlobalThemeTarget || hasVisualThemeOverride)) return true;
+  return hasGlobalThemeTarget && hasVisualThemeOverride;
+}
+
 function pageInstallBeautifyRuntime(
   owner,
   hash,
@@ -167,6 +212,7 @@ function pageInstallBeautifyRuntime(
   initialSettings,
   inspectQueuedItemIsCompactFn,
   evaluateAutoCompactGuardFn,
+  isForeignThemeStyleFn,
 ) {
   if (globalThis.__agyBeautifyRuntime?.owner > owner) return 'superseded';
   if (globalThis.__agyBeautifyRuntime?.owner === owner && globalThis.__agyBeautifyRuntime?.hash === hash) return true;
@@ -514,14 +560,16 @@ function pageInstallBeautifyRuntime(
 
   const ensureUtilStyle = () => {
     if (!utilStyle || !utilStyle.isConnected) {
-      utilStyle = document.createElement('style');
+      const existing = [...document.querySelectorAll('#agy-beautify-util-style')];
+      utilStyle = existing[0] || document.createElement('style');
+      for (let i = 1; i < existing.length; i++) existing[i].remove();
       utilStyle.id = 'agy-beautify-util-style';
       utilStyle.textContent = `
         html[data-agy-monitor-open="1"] .agy-sheet { z-index: 60 !important; }
         html[data-agy-beautify-popover-open="1"] [role="tooltip"],
         html[data-agy-beautify-popover-open="1"] .react-tooltip { opacity: 0 !important; pointer-events: none !important; }
       `;
-      document.head.appendChild(utilStyle);
+      if (!utilStyle.isConnected) document.head.appendChild(utilStyle);
     }
   };
 
@@ -6352,17 +6400,22 @@ function pageInstallBeautifyRuntime(
   let wizardAutoTriggered = false;
   let liveDomProbeSent = false;
   let wizardOpenTimer = null;
+  const cleanedResidueGlobals = new Set();
 
   const probeLiveDomConflicts = () => {
     const foreignThemeStyles = [];
     try {
       for (const st of document.querySelectorAll('style')) {
-        if (st.id && st.id.startsWith('agy-beautify')) continue;
-        if (st.hasAttribute('data-vite-dev-id')) continue;
         const txt = st.textContent || '';
-        if (!txt || txt.length > 140000) continue;
-        const hitsTheme = /(agy-shell|conversation-view|--background)[\s\S]{0,600}(backdrop-filter|background-image|url\(|wallpaper|glass)/i.test(txt)
-          || /(backdrop-filter|wallpaper|motion-theme)[\s\S]{0,600}(agy-shell|conversation-view|--background)/i.test(txt);
+        const isReactOwned = Object.keys(st).some(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+        const hitsTheme = isForeignThemeStyleFn({
+          id: st.id || '',
+          text: txt,
+          inRoot: Boolean(st.closest?.('#root')),
+          inHomeGreeting: Boolean(st.closest?.('[data-testid="home-greeting"]')),
+          isReactOwned,
+          hasViteDevId: st.hasAttribute('data-vite-dev-id'),
+        });
         if (hitsTheme) {
           foreignThemeStyles.push(st.id || `inline-style(${txt.length}B)`);
           if (foreignThemeStyles.length >= 5) break;
@@ -6374,7 +6427,9 @@ function pageInstallBeautifyRuntime(
     try {
       for (const k of Object.keys(globalThis)) {
         if (!/^__(agy|antigravity)/i.test(k)) continue;
+        if (/^__agyExpected/i.test(k)) continue;
         if (k === '__agyBeautifyRuntime' || k === '__agyBeautifyInvoke' || k === bindingName) continue;
+        if (cleanedResidueGlobals.has(k) || globalThis[k] == null) continue;
         foreignGlobals.push(k);
         if (foreignGlobals.length >= 8) break;
       }
@@ -6404,6 +6459,95 @@ function pageInstallBeautifyRuntime(
       foreignWidgets,
       domHealth: { missingAnchors, checkedAt: Date.now() },
       probedAt: Date.now(),
+    };
+  };
+
+  const cleanupOrphanedResidue = (targetsInput = ['all']) => {
+    const targetList = Array.isArray(targetsInput) ? targetsInput : [String(targetsInput || 'all')];
+    const want = new Set(targetList.map(t => String(t || '').trim().toLowerCase()).filter(Boolean));
+    const wantAll = want.has('all');
+    const cleanedGlobals = [];
+    const cleanedNodes = [];
+
+    const globalMatchers = [];
+    const idMatchers = [];
+    if (wantAll || want.has('reveal')) {
+      globalMatchers.push(/^__(agy|antigravity)reveal/i);
+      idMatchers.push(/^(agy-|antigravity-)reveal/i);
+    }
+    if (wantAll || want.has('capsule')) {
+      globalMatchers.push(/^__(agy|antigravity)capsule/i);
+      idMatchers.push(/^(agy-|antigravity-)capsule/i);
+    }
+    if (wantAll || want.has('effort')) {
+      globalMatchers.push(/^__(agy|antigravity)(effort|model[-_]?picker|picker)/i);
+      idMatchers.push(/^(agy-|antigravity-)(effort|picker)/i);
+    }
+    if (wantAll || want.has('i18n')) {
+      globalMatchers.push(/^__(agy|antigravity)(hans|i18n|zh)/i);
+      idMatchers.push(/^(agy-|antigravity-)(hans|i18n)/i);
+    }
+    if (wantAll || want.has('theme')) {
+      globalMatchers.push(/^__(agy|antigravity)(theme|wallpaper|motion)/i);
+      idMatchers.push(/^(agy-|antigravity-)(theme|wallpaper|motion)/i);
+    }
+
+    try {
+      for (const k of Object.keys(globalThis)) {
+        if (k === '__agyBeautifyRuntime' || k === '__agyBeautifyInvoke' || k === bindingName) continue;
+        if (/^__agyExpected/i.test(k)) continue;
+        if (!globalMatchers.some(re => re.test(k))) continue;
+        try {
+          const val = globalThis[k];
+          if (val && typeof val.dispose === 'function') val.dispose();
+        } catch {}
+        let removed = false;
+        try { removed = delete globalThis[k]; } catch {}
+        if (!removed) {
+          try { globalThis[k] = undefined; } catch {}
+          cleanedResidueGlobals.add(k);
+        }
+        cleanedGlobals.push(k);
+      }
+    } catch {}
+
+    try {
+      for (const el of [...document.querySelectorAll('[id]')]) {
+        const id = el.id || '';
+        if (!id || id.startsWith('agy-beautify')) continue;
+        if (idMatchers.some(re => re.test(id))) {
+          el.remove();
+          cleanedNodes.push('#' + id);
+        }
+      }
+    } catch {}
+
+    if (wantAll || want.has('theme')) {
+      try {
+        for (const st of [...document.querySelectorAll('style')]) {
+          const txt = st.textContent || '';
+          const isReactOwned = Object.keys(st).some(k => k.startsWith('__reactFiber$') || k.startsWith('__reactProps$'));
+          if (isForeignThemeStyleFn({
+            id: st.id || '',
+            text: txt,
+            inRoot: Boolean(st.closest?.('#root')),
+            inHomeGreeting: Boolean(st.closest?.('[data-testid="home-greeting"]')),
+            isReactOwned,
+            hasViteDevId: st.hasAttribute('data-vite-dev-id'),
+          })) {
+            const label = st.id ? ('#' + st.id) : `inline-style(${txt.length}B)`;
+            st.remove();
+            cleanedNodes.push(label);
+          }
+        }
+      } catch {}
+    }
+
+    return {
+      ok: true,
+      cleanedGlobals,
+      cleanedNodes,
+      probe: probeLiveDomConflicts(),
     };
   };
 
@@ -6666,7 +6810,9 @@ function pageInstallBeautifyRuntime(
         : cInfo.list.map(c => {
             const sevLbl = c.severity === 'high' ? '高风险冲突' : c.severity === 'medium' ? '功能重叠' : '共存提示';
             const stateTag = c.active
-              ? `<span class="c-pill err">🔴 活跃冲突 · 建议处理</span>`
+              ? (c.isOrphanResidue
+                ? `<span class="c-pill warn">🧹 窗口内存残留 · 可一键清理</span>`
+                : `<span class="c-pill err">🔴 活跃冲突 · 建议处理</span>`)
               : c.avoided
                 ? `<span class="c-pill ok">✓ 已禁用我方模块 (安全避让)</span>`
                 : `<span class="c-pill muted">对方插件已停用 · 暂无冲突</span>`;
@@ -6674,6 +6820,9 @@ function pageInstallBeautifyRuntime(
               ? `<span class="c-src">${escHtml(c.sourceName)}${c.sourceVersion ? ` v${escHtml(c.sourceVersion)}` : ''} · ${c.sourceEnabled ? '已启用' : '已停用'}</span>`
               : `<span class="c-src">${escHtml(c.sourceName)}</span>`;
             const evHtml = (c.evidence || []).map(e => `<span class="ev-chip">${escHtml(e)}</span>`).join('');
+            const cleanBtn = c.canCleanupResidue && c.cleanupTarget
+              ? `<button type="button" class="btn-sm warn" data-cleanup-residue="${escHtml(c.cleanupTarget)}">🧹 一键清理残留</button>`
+              : '';
             const actBtn = c.sourceEnabled
               ? (c.moduleEnabled
                 ? `<button type="button" class="btn-sm err" data-toggle-mod="${escHtml(c.settingKey)}" data-val="0">禁用我方「${escHtml(c.moduleShortName || c.moduleName)}」</button>`
@@ -6695,7 +6844,7 @@ function pageInstallBeautifyRuntime(
                 <div class="cf-reason">${escHtml(c.reason)}</div>
                 <div class="cf-foot">
                   <div class="cf-ev">${evHtml}</div>
-                  ${actBtn}
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">${cleanBtn}${actBtn}</div>
                 </div>
               </div>
             `;
@@ -7185,6 +7334,19 @@ function pageInstallBeautifyRuntime(
       if (n > 0) showToast(`已勾选避让 ${n} 项冲突模块，点击右下角「保存」即生效`);
       renderWizardModal();
     });
+    for (const btn of shadow.querySelectorAll('[data-cleanup-residue]')) {
+      btn.onclick = () => {
+        const target = btn.dataset.cleanupResidue || 'all';
+        btn.disabled = true;
+        btn.textContent = '正在清理...';
+        invokeSidecar({ action: 'cleanupOrphanResidue', target }, res => {
+          if (res?.conflicts) {
+            telemetry = { ...(telemetry || {}), conflicts: res.conflicts };
+          }
+          renderWizardModal();
+        });
+      };
+    }
     for (const btn of shadow.querySelectorAll('[data-toggle-mod]')) {
       btn.onclick = () => {
         const key = btn.dataset.toggleMod;
@@ -7268,6 +7430,7 @@ function pageInstallBeautifyRuntime(
     hash,
     resolveFileFromTarget,
     probeLiveDom: probeLiveDomConflicts,
+    cleanupOrphanedResidue,
     openWizard(step = 1) { return openWizardModal(Number(step) || 1, { isOnboarding: false }); },
     readConversationId() {
       const view = document.querySelector('[data-testid="conversation-view"][data-cascade-id]');
@@ -7427,9 +7590,10 @@ function buildRuntimeBundle(owner, initialSettings) {
   const fnSrc = pageInstallBeautifyRuntime.toString();
   const qHelperSrc = inspectQueuedItemIsCompact.toString();
   const guardHelperSrc = evaluateAutoCompactGuard.toString();
+  const styleHelperSrc = isForeignThemeStyle.toString();
   const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS);
-  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + dictSrc).digest('hex').slice(0, 16);
-  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}))`;
+  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + dictSrc).digest('hex').slice(0, 16);
+  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}))`;
   return { code, hash };
 }
 
@@ -7700,7 +7864,17 @@ export function startBeautifyInjector({
     return null;
   };
 
+  const cleanupOrphanedResidue = async (targets = ['all']) => {
+    const arr = Array.isArray(targets) ? targets : [String(targets || 'all')];
+    for (const entry of sockets.values()) {
+      if (!entry.context) continue;
+      const res = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.cleanupOrphanedResidue(${JSON.stringify(arr)})`);
+      if (res && typeof res === 'object') return res;
+    }
+    return { ok: false, cleanedGlobals: [], cleanedNodes: [], probe: null };
+  };
+
   const timer = setInterval(tick, INTERVAL_MS);
   void tick();
-  return { stop, tick, triggerCompact, openWizard, probeLiveDom, status: () => cdpState, attachedPages: () => sockets.size };
+  return { stop, tick, triggerCompact, openWizard, probeLiveDom, cleanupOrphanedResidue, status: () => cdpState, attachedPages: () => sockets.size };
 }

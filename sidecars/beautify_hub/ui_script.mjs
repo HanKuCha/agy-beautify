@@ -271,7 +271,7 @@ function renderConflictsAndModules(data) {
   const cf = data?.conflicts;
   const mods = Array.isArray(data?.modules) ? data.modules : [];
   const modFlags = mods.map(m => s[m.settingKey] !== false ? 1 : 0).join('');
-  const uiSig = JSON.stringify([modFlags, cf?.summary, cf?.officialStatus, (cf?.conflicts || []).map(c => [c.id, c.active, c.avoided, c.sourceEnabled]), (cf?.plugins || []).length]);
+  const uiSig = JSON.stringify([modFlags, cf?.summary, cf?.officialStatus, (cf?.conflicts || []).map(c => [c.id, c.active, c.avoided, c.sourceEnabled, c.isOrphanResidue, c.canCleanupResidue]), (cf?.plugins || []).length]);
   if (uiSig === lastConflictUiSig) return;
   lastConflictUiSig = uiSig;
 
@@ -337,8 +337,8 @@ function renderConflictsAndModules(data) {
         pair.style.cssText = 'font-size:12px;font-weight:700;color:var(--agy-text);';
         pair.textContent = c.moduleIcon + ' ' + c.moduleShortName + ' ⚡ ' + c.sourceName + (c.sourceEnabled ? '' : ' (已停用)');
         const tag = document.createElement('span');
-        tag.className = 'cf-tag ' + (c.active ? 'err' : c.avoided ? 'ok' : 'muted');
-        tag.textContent = c.active ? '🔴 活跃冲突' : c.avoided ? '✓ 已避让' : '对方已停用';
+        tag.className = 'cf-tag ' + (c.active ? (c.isOrphanResidue ? 'warn' : 'err') : c.avoided ? 'ok' : 'muted');
+        tag.textContent = c.active ? (c.isOrphanResidue ? '🧹 窗口内存残留' : '🔴 活跃冲突') : c.avoided ? '✓ 已避让' : '对方已停用';
         head.append(pair, tag);
         const reason = document.createElement('div');
         reason.className = 'sub-txt';
@@ -354,10 +354,40 @@ function renderConflictsAndModules(data) {
           evWrap.appendChild(sp);
         }
         foot.appendChild(evWrap);
+        const btnWrap = document.createElement('div');
+        btnWrap.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+        if (c.canCleanupResidue && c.cleanupTarget) {
+          const cleanBtn = document.createElement('button');
+          cleanBtn.type = 'button';
+          cleanBtn.className = 'btn primary';
+          cleanBtn.style.cssText = 'padding:4px 9px;font-size:11px;';
+          cleanBtn.textContent = '🧹 一键清理残留';
+          cleanBtn.onclick = async () => {
+            cleanBtn.disabled = true;
+            cleanBtn.textContent = '正在清理...';
+            const msg = document.getElementById('cfActionMsg');
+            try {
+              const res = await post('/api/conflicts/cleanup-residue', { target: c.cleanupTarget });
+              if (res?.conflicts && latestData) {
+                latestData.conflicts = res.conflicts;
+                latestData.settings = res.settings || latestData.settings;
+                renderConflictsAndModules(latestData);
+              }
+              const cleaned = (res?.cleanedGlobals?.length || 0) + (res?.cleanedNodes?.length || 0);
+              if (msg) msg.textContent = res?.ok
+                ? (cleaned > 0 ? ('✓ 已清理 ' + cleaned + ' 处旧插件页面残留，冲突已解除！') : '✓ 当前窗口已无对应残留')
+                : (res?.error || '清理失败，请按 Ctrl+R / ⌘R 重载窗口');
+              await refresh(false);
+            } finally {
+              cleanBtn.disabled = false;
+            }
+          };
+          btnWrap.appendChild(cleanBtn);
+        }
         if (c.sourceEnabled) {
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'btn' + (c.moduleEnabled ? ' primary' : '');
+          btn.className = 'btn' + (c.moduleEnabled && !c.canCleanupResidue ? ' primary' : '');
           btn.style.cssText = 'padding:4px 9px;font-size:11px;';
           btn.textContent = c.moduleEnabled ? ('禁用「' + c.moduleShortName + '」') : '恢复启用';
           btn.onclick = async () => {
@@ -373,8 +403,9 @@ function renderConflictsAndModules(data) {
             lastWallpaperSig = '';
             await refresh(false);
           };
-          foot.appendChild(btn);
+          btnWrap.appendChild(btn);
         }
+        if (btnWrap.childNodes.length > 0) foot.appendChild(btnWrap);
         box.append(head, reason, foot);
         cfList.appendChild(box);
       }

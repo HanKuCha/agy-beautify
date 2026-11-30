@@ -20,7 +20,7 @@ function readSelfPluginVersion() {
     const pkg = JSON.parse(readFileSync(manifestPath, 'utf8'));
     if (pkg?.version) return String(pkg.version).trim();
   } catch {}
-  return '2.0.0';
+  return '2.0.1';
 }
 
 export const DEFAULT_NO_PROXY = 'localhost,127.0.0.1,[::1],::1,0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local';

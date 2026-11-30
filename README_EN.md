@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.0.0-10b981?style=flat-square" alt="Version 2.0.0" />
+    <img src="https://img.shields.io/badge/Version-2.0.1-10b981?style=flat-square" alt="Version 2.0.1" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,14 @@
 
 ---
 
-**AGY Beautify v2.0.0** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its 12 modules with zero CSS/event residue.
+**AGY Beautify v2.0.1** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its 12 modules with zero CSS/event residue.
+
+## What's New in v2.0.1
+
+- **Eliminate Live Style Probe False Positives (ref #6)**: Whitelists Antigravity's native `[data-testid="home-greeting"]` and React-owned internal `<style>` nodes, and tightens theme conflict matching to require actual global selectors or CSS variable assignments (`--background:`) rather than scoped components reading `var(--background)`.
+- **Real-Time Plugin Watch & 1-Click Orphaned DOM Residue Cleanup**: Automatically watches `~/.gemini/config/plugins` and `config.json` changes; when a removed/disabled plugin still leaves a zombie runtime in an un-reloaded Antigravity window, clearly labels it as window memory residue and offers **1-Click Residue Cleanup** without disabling your module or restarting Antigravity.
+- **Accurate Official Client Version Detection (`2.36.0` vs Electron `44.9.1`)**: Reads Antigravity's real app version read-only from `resources/app.asar` `package.json` ahead of the Electron runtime `version` file, with smooth migration from legacy `44.9.1` cached state.
+- **Hot-Reload Style Deduplication**: Reuses and deduplicates `#agy-beautify-util-style` across runtime reloads.
 
 ## What's New in v2.0.0
 
@@ -50,7 +57,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### Option 2: Release ZIP
 
-1. Download **`agy-beautify-v2.0.0.zip`** from **Releases**.
+1. Download **`agy-beautify-v2.0.1.zip`** from **Releases**.
 2. Extract into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 
