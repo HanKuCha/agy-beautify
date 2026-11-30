@@ -1,11 +1,13 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanPluginConflicts } from './conflict_detector.mjs';
 import { startBeautifyInjector } from './injector.mjs';
 import { previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import { openTargetWithDefaultApp, openTerminalInFolder, revealInFileManager } from './path_utils.mjs';
-import { createProxyBridge } from './proxy_bridge.mjs';
+import { createProxyBridge, getProxyLauncherDir } from './proxy_bridge.mjs';
 import {
   createSettingsStore,
   deleteCustomWallpaper,
@@ -13,6 +15,9 @@ import {
   getPresetPatch,
   importWallpaperFromLocalPath,
   listWallpapers,
+  MODULE_PROFILES,
+  MODULES_CATALOG,
+  ONBOARDING_VERSION,
   PRESETS,
   resolveWallpaperDataUri,
   saveCustomWallpaper,
@@ -94,6 +99,9 @@ const telemetryEngine = createTelemetryEngine({ conversationDirs: getConversatio
 let lastStatus = { cdpState: 'unknown', pageCount: 0, attachedCount: 0 };
 let cachedUsage = null;
 let cachedUsageAt = 0;
+let cachedConflicts = null;
+let cachedConflictsAt = 0;
+let lastLiveDomSignals = null;
 let injectorRef = null;
 let triggerShutdown = null;
 let ackClientRev = 0;
@@ -125,6 +133,113 @@ function readUsageCached(force = false) {
   return cachedUsage;
 }
 
+function readConflictsCached(force = false) {
+  const now = Date.now();
+  if (!force && cachedConflicts && now - cachedConflictsAt < 12_000) return cachedConflicts;
+  const curSettings = settingsStore.read();
+  cachedConflicts = scanPluginConflicts({
+    settings: curSettings,
+    liveDomSignals: lastLiveDomSignals,
+  });
+  const detectedVer = cachedConflicts?.officialStatus?.installedVersion || '';
+  if (detectedVer && !curSettings.lastSeenOfficialVersion) {
+    settingsStore.update({ lastSeenOfficialVersion: detectedVer });
+  }
+  cachedConflictsAt = now;
+  return cachedConflicts;
+}
+
+function enterSafeMode() {
+  const patch = {};
+  for (const m of MODULES_CATALOG) patch[m.settingKey] = false;
+  const next = settingsStore.update(patch);
+  invalidateConflictsCache();
+  sidecarRev++;
+  const rep = readConflictsCached(true);
+  void injectorRef?.tick();
+  return { ok: true, settings: next, conflicts: rep };
+}
+
+async function performSafeUninstall({ removeUserData = false } = {}) {
+  const targetDir = resolve(pluginRootDir);
+  const normLower = targetDir.replace(/\\/g, '/').toLowerCase();
+  if (basename(targetDir) !== 'agy-beautify' || !normLower.includes('/.gemini/config/plugins/agy-beautify')) {
+    return { ok: false, error: '安全校验未通过：目标目录不是标准的 agy-beautify 插件目录，已中止删除' };
+  }
+
+  // 1. Fully restore original official shortcuts (keepDebugPort: false) & user env vars
+  try {
+    const cleanSettings = settingsStore.update({
+      noTunEnabled: false,
+      noTunStartMenuShortcut: false,
+      noTunSyncUserEnv: false,
+      noTunShortcutBootstrapped: true,
+      noTunNoticeDismissed: true,
+    });
+    await proxyBridge.applySettings(cleanSettings, { keepDebugPort: false });
+  } catch {}
+
+  // 2. Clean launcher artifacts (and optionally user config/wallpapers)
+  try {
+    const launcherDir = getProxyLauncherDir(getConfigDir());
+    if (existsSync(launcherDir)) rmSync(launcherDir, { recursive: true, force: true });
+    if (removeUserData) {
+      const cfgDir = getConfigDir();
+      if (basename(cfgDir) === 'agy-beautify' && existsSync(cfgDir)) {
+        rmSync(cfgDir, { recursive: true, force: true });
+      }
+    }
+  } catch {}
+
+  // 3. Dispose live CDP UI/CSS/i18n cleanly before removing plugin folder
+  try { await injectorRef?.stop(); } catch {}
+
+  // 4. Spawn detached post-exit folder remover so locked files are cleanly deleted after sidecar exits
+  if (process.platform === 'win32') {
+    const psCmd = `Start-Sleep -Milliseconds 1100; if (Test-Path -LiteralPath $env:AGY_DEL_DIR) { Remove-Item -LiteralPath $env:AGY_DEL_DIR -Recurse -Force -ErrorAction SilentlyContinue }`;
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', psCmd],
+      { env: { ...process.env, AGY_DEL_DIR: targetDir }, detached: true, stdio: 'ignore', windowsHide: true },
+    );
+    child.unref();
+  } else {
+    const child = spawn(
+      '/bin/sh',
+      ['-c', 'sleep 1.1; rm -rf -- "$1"', 'sh', targetDir],
+      { detached: true, stdio: 'ignore' },
+    );
+    child.unref();
+  }
+
+  setTimeout(() => { triggerShutdown?.('uninstalled'); }, 250);
+  return {
+    ok: true,
+    removedDir: targetDir,
+    removedUserData: Boolean(removeUserData),
+    message: '✓ 已还原系统快捷方式/环境变量并卸载 AGY Beautify（零残留）。重启 Antigravity 即可完全移除侧边栏入口。',
+  };
+}
+
+function invalidateConflictsCache() {
+  cachedConflicts = null;
+  cachedConflictsAt = 0;
+}
+
+function maybeBootstrapNoTunShortcut(curSettings) {
+  if (process.platform !== 'win32' && process.platform !== 'darwin' && process.platform !== 'linux') return;
+  if (!curSettings?.onboardingCompleted) return;
+  if (curSettings.noTunModuleEnabled === false) return;
+  if (curSettings.noTunShortcutBootstrapped) return;
+  void proxyBridge.ensureDesktopShortcut(curSettings).then(res => {
+    settingsStore.update({ noTunShortcutBootstrapped: true });
+    if (res?.ok && res.desktopShortcut) {
+      sidecarRev++;
+      void injectorRef?.tick();
+    }
+  }).catch(() => {});
+}
+
 function getWallpaperCatalogForPage() {
   return listWallpapers().map(({ id, name, tone, builtin, kind, dataUri }) => ({
     id,
@@ -139,6 +254,90 @@ function getWallpaperCatalogForPage() {
 
 function handleInvoke(payload = {}) {
   const { action, raw, replyId } = payload;
+
+  // Modular Onboarding Wizard & Conflict Detector Actions
+  if (action === 'reportLiveDomSignals') {
+    if (payload.signals && typeof payload.signals === 'object') {
+      lastLiveDomSignals = payload.signals;
+      invalidateConflictsCache();
+    }
+    const rep = readConflictsCached(true);
+    void injectorRef?.tick();
+    return { replyId, silent: true, data: rep };
+  }
+  if (action === 'scanConflicts') {
+    if (payload.signals && typeof payload.signals === 'object') {
+      lastLiveDomSignals = payload.signals;
+    }
+    const rep = readConflictsCached(true);
+    void injectorRef?.tick();
+    return { replyId, silent: true, data: rep };
+  }
+  if (action === 'completeOnboarding') {
+    bumpAckRev(payload);
+    const modPatch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
+    const next = settingsStore.update({
+      ...modPatch,
+      onboardingCompleted: true,
+      onboardingVersion: ONBOARDING_VERSION,
+    });
+    invalidateConflictsCache();
+    sidecarRev++;
+    maybeBootstrapNoTunShortcut(next);
+    void injectorRef?.tick();
+    const enabledCount = MODULES_CATALOG.filter(m => next[m.settingKey] !== false).length;
+    return {
+      replyId,
+      data: { ok: true, settings: next, conflicts: readConflictsCached(true) },
+      message: `✓ 已保存你的 DIY 模块组合（已启用 ${enabledCount}/${MODULES_CATALOG.length} 项模块），随时可在「模块 DIY」或侧边栏调整`,
+      isError: false,
+    };
+  }
+  if (action === 'applyModules') {
+    bumpAckRev(payload);
+    const modPatch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
+    const next = settingsStore.update(modPatch);
+    invalidateConflictsCache();
+    sidecarRev++;
+    if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
+      maybeBootstrapNoTunShortcut(next);
+    }
+    const rep = readConflictsCached(true);
+    void injectorRef?.tick();
+    return {
+      replyId,
+      data: { ok: true, settings: next, conflicts: rep },
+      message: payload.toast || '',
+      silent: !payload.toast,
+      isError: false,
+    };
+  }
+
+  if (action === 'enterSafeMode') {
+    const res = enterSafeMode();
+    return {
+      replyId,
+      data: res,
+      message: '🛡️ 已进入安全模式（全部 12 项模块已静音），Antigravity 已恢复原生外观，可随时重新勾选启用',
+      isError: false,
+    };
+  }
+  if (action === 'ackOfficialVersion') {
+    const ver = String(payload.version || '').trim().slice(0, 40);
+    if (ver) settingsStore.update({ lastSeenOfficialVersion: ver });
+    invalidateConflictsCache();
+    sidecarRev++;
+    void injectorRef?.tick();
+    return { replyId, silent: true, data: readConflictsCached(true) };
+  }
+  if (action === 'uninstallPlugin') {
+    return performSafeUninstall({ removeUserData: Boolean(payload.removeUserData) }).then(res => ({
+      replyId,
+      data: res,
+      message: res.ok ? res.message : `卸载失败：${res.error}`,
+      isError: !res.ok,
+    }));
+  }
 
   // Side-panel Office Document Preview Actions (Word / Excel / PowerPoint / CSV)
   if (action === 'previewOffice') {
@@ -179,10 +378,14 @@ function handleInvoke(payload = {}) {
     return proxyBridge.ensureDesktopShortcut(next).then(res => {
       sidecarRev++;
       void injectorRef?.tick();
-      if (!res.ok) return { message: `生成快捷方式失败：${res.error}`, isError: true };
-      const smTxt = res.startMenuShortcut ? '（并已同步添加到开始菜单）' : '';
+      if (!res.ok) return { message: `生成启动入口失败：${res.error}`, isError: true };
+      const isMac = process.platform === 'darwin';
+      const isLinux = process.platform === 'linux';
+      const smTxt = res.startMenuShortcut
+        ? (isMac ? '（并已同步添加到 ~/Applications）' : isLinux ? '（并已同步添加到 Linux 应用菜单）' : '（并已同步添加到开始菜单）')
+        : '';
       return {
-        message: `✓ 已在桌面生成「Antigravity (免 TUN)」快捷方式${smTxt}，关闭 TUN 后双击该图标即可启动`,
+        message: `✓ 已在桌面生成「${res.status?.desktopShortcutName || 'Antigravity (免 TUN)'}」${smTxt}，关闭 TUN 后双击该图标即可启动`,
         isError: false,
       };
     });
@@ -195,12 +398,22 @@ function handleInvoke(payload = {}) {
     return runner.then(res => {
       sidecarRev++;
       void injectorRef?.tick();
-      if (!res.ok) return { message: `同步开始菜单快捷方式失败：${res.error}`, isError: true };
       const isMac = process.platform === 'darwin';
+      const isLinux = process.platform === 'linux';
+      const smLbl = isMac ? '~/Applications' : isLinux ? '应用菜单' : '开始菜单';
+      if (!res.ok) return { message: `同步${smLbl}入口失败：${res.error}`, isError: true };
       return {
         message: enableSm
-          ? (isMac ? '✓ 已同步在 ~/Applications 生成「Antigravity (免 TUN).app」' : '✓ 已同步在开始菜单生成「Antigravity (免 TUN).lnk」')
-          : (isMac ? '✓ 已从 ~/Applications 移除免 TUN 副本' : '✓ 已从开始菜单移除「Antigravity (免 TUN).lnk」'),
+          ? (isMac
+            ? '✓ 已同步在 ~/Applications 生成「Antigravity (免 TUN).app」'
+            : isLinux
+              ? '✓ 已同步在应用菜单 (~/.local/share/applications) 生成「Antigravity (免 TUN).desktop」'
+              : '✓ 已同步在开始菜单生成「Antigravity (免 TUN).lnk」')
+          : (isMac
+            ? '✓ 已从 ~/Applications 移除免 TUN 副本'
+            : isLinux
+              ? '✓ 已从 Linux 应用菜单移除免 TUN 入口'
+              : '✓ 已从开始菜单移除「Antigravity (免 TUN).lnk」'),
         isError: false,
       };
     });
@@ -261,6 +474,7 @@ function handleInvoke(payload = {}) {
     const patch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
     if (!('activePreset' in patch)) patch.activePreset = 'custom';
     settingsStore.update(patch);
+    invalidateConflictsCache();
     void injectorRef?.tick();
     return { ok: true, silent: true };
   }
@@ -339,12 +553,15 @@ if (isMain) {
     getWallpaperDataUri: id => resolveWallpaperDataUri(id),
     getWallpaperCatalog: () => getWallpaperCatalogForPage(),
     getPresets: () => PRESETS.map(({ id, name, desc, icon, patch }) => ({ id, name, desc, icon, patch })),
+    getModulesMeta: () => ({ modules: MODULES_CATALOG, profiles: MODULE_PROFILES, onboardingVersion: ONBOARDING_VERSION }),
+    isFreshInstall: () => !settingsStore.existedAtStart,
     getTelemetry: async convId => ({
       context: telemetryEngine.getConversationMetrics(convId),
       quotas: await telemetryEngine.fetchQuota(),
       dashboard: readUsageCached(false),
       update: updater.getState(),
       proxy: await proxyBridge.getStatus({ force: false }),
+      conflicts: readConflictsCached(false),
     }),
     onInvoke: handleInvoke,
     onStatus: s => { lastStatus = s; },
@@ -386,12 +603,84 @@ if (isMain) {
         settings: settingsStore.read(),
         wallpapers,
         presets: PRESETS.map(({ id, name, desc, icon }) => ({ id, name, desc, icon })),
+        modules: MODULES_CATALOG,
+        moduleProfiles: MODULE_PROFILES,
         context: telemetryEngine.getConversationMetrics(convId),
         quotas: await telemetryEngine.fetchQuota(),
         usage: data?.includeUsage ? readUsageCached(false) : cachedUsage,
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: Boolean(data?.forceProxy) }),
+        conflicts: readConflictsCached(Boolean(data?.forceConflicts)),
       };
+    }, 'POST');
+
+    app.api('/api/conflicts', async data => {
+      if (data?.force !== false && typeof injector.probeLiveDom === 'function') {
+        try {
+          const domSignals = await injector.probeLiveDom();
+          if (domSignals && typeof domSignals === 'object') lastLiveDomSignals = domSignals;
+        } catch {}
+      }
+      const rep = readConflictsCached(true);
+      void injector.tick();
+      return { ok: true, conflicts: rep, settings: settingsStore.read() };
+    }, 'POST');
+
+    app.api('/api/conflicts/avoid-all', async () => {
+      const rep = readConflictsCached(true);
+      const patch = rep.recommendedDisablePatch || {};
+      const keys = Object.keys(patch);
+      if (keys.length === 0) {
+        return { ok: true, disabledCount: 0, settings: settingsStore.read(), conflicts: rep };
+      }
+      const next = settingsStore.update(patch);
+      invalidateConflictsCache();
+      sidecarRev++;
+      const nextRep = readConflictsCached(true);
+      void injector.tick();
+      return { ok: true, disabledCount: keys.length, settings: next, conflicts: nextRep };
+    }, 'POST');
+
+    app.api('/api/modules/apply', data => {
+      const patch = data?.patch && typeof data.patch === 'object' ? { ...data.patch } : {};
+      if (data?.completeOnboarding) {
+        patch.onboardingCompleted = true;
+        patch.onboardingVersion = ONBOARDING_VERSION;
+      }
+      const next = settingsStore.update(patch);
+      invalidateConflictsCache();
+      sidecarRev++;
+      if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
+        maybeBootstrapNoTunShortcut(next);
+      }
+      const rep = readConflictsCached(true);
+      void injector.tick();
+      return { ok: true, settings: next, conflicts: rep };
+    }, 'POST');
+
+    app.api('/api/wizard/open', async data => {
+      const step = Number(data?.step) || 1;
+      const ok = await injector.openWizard(step);
+      return { ok };
+    }, 'POST');
+
+    app.api('/api/cdp/repair', async data => {
+      return await proxyBridge.repairCdpAndRestart({ restart: data?.restart !== false });
+    }, 'POST');
+
+    app.api('/api/plugin/safe-mode', () => enterSafeMode(), 'POST');
+
+    app.api('/api/plugin/ack-official-version', data => {
+      const ver = String(data?.version || '').trim().slice(0, 40);
+      if (ver) settingsStore.update({ lastSeenOfficialVersion: ver });
+      invalidateConflictsCache();
+      sidecarRev++;
+      void injector.tick();
+      return { ok: true, conflicts: readConflictsCached(true) };
+    }, 'POST');
+
+    app.api('/api/plugin/uninstall', async data => {
+      return await performSafeUninstall({ removeUserData: Boolean(data?.removeUserData) });
     }, 'POST');
 
     app.api('/api/proxy/status', async data => ({
@@ -412,13 +701,14 @@ if (isMain) {
       const onlyStartMenuToggle = Object.keys(patch).length === 1 && 'noTunStartMenuShortcut' in patch && !next.noTunEnabled;
       const res = onlyStartMenuToggle
         ? await proxyBridge.ensureDesktopShortcut(next)
-        : await proxyBridge.applySettings(next);
+        : await proxyBridge.applySettings(next, { keepDebugPort: true });
       sidecarRev++;
       void injector.tick();
       return { ...res, settings: next };
     }, 'POST');
 
-    app.api('/api/proxy/restore', async () => {
+    app.api('/api/proxy/restore', async data => {
+      const keepDebugPort = data?.keepDebugPort !== false;
       const next = settingsStore.update({
         noTunEnabled: false,
         noTunStartMenuShortcut: false,
@@ -426,10 +716,10 @@ if (isMain) {
         noTunShortcutBootstrapped: true,
         noTunNoticeDismissed: true,
       });
-      const res = await proxyBridge.applySettings(next);
+      const res = await proxyBridge.applySettings(next, { keepDebugPort });
       sidecarRev++;
       void injector.tick();
-      return { ...res, settings: next };
+      return { ...res, keepDebugPort, settings: next };
     }, 'POST');
 
     app.api('/api/proxy/desktop-shortcut', async data => {
@@ -477,6 +767,7 @@ if (isMain) {
         }
       }
       const next = settingsStore.update(patch);
+      invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
       return { ok: true, settings: next };
@@ -491,6 +782,7 @@ if (isMain) {
       const patch = getPresetPatch(data?.presetId);
       if (!patch) return { ok: false, error: '未找到预设方案' };
       const next = settingsStore.update(patch);
+      invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
       return { ok: true, settings: next };
@@ -549,21 +841,10 @@ if (isMain) {
   };
   triggerShutdown = reason => { void shutdown(reason); };
 
-  // First-run Windows / macOS convenience: automatically prepare the non-invasive Desktop
-  // "Antigravity (免 TUN).lnk" (Windows) / "Antigravity (免 TUN).app" (macOS) launcher once
-  // (never modifies existing official shortcuts unless user opts in, and never recreates if user later deletes/restores it).
-  const initShortcutTimer = setTimeout(async () => {
-    if (process.platform !== 'win32' && process.platform !== 'darwin') return;
-    const cur = settingsStore.read();
-    if (cur.noTunShortcutBootstrapped) return;
-    try {
-      const res = await proxyBridge.ensureDesktopShortcut(cur);
-      settingsStore.update({ noTunShortcutBootstrapped: true });
-      if (res?.ok && res.desktopShortcut) {
-        sidecarRev++;
-        void injector.tick();
-      }
-    } catch {}
+  // First-run Windows / macOS / Linux convenience: automatically prepare the non-invasive Desktop
+  // "Antigravity (免 TUN)" launcher once — ONLY after onboarding is completed AND No-TUN module is enabled!
+  const initShortcutTimer = setTimeout(() => {
+    maybeBootstrapNoTunShortcut(settingsStore.read());
   }, 1500);
   initShortcutTimer.unref?.();
 

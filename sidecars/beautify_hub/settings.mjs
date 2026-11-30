@@ -3,7 +3,208 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const ONBOARDING_VERSION = 1;
+
+export const MODULES_CATALOG = [
+  {
+    id: 'appearance',
+    settingKey: 'appearanceEnabled',
+    name: '液态玻璃、主题与壁纸美化',
+    shortName: '外观美化',
+    icon: '🎨',
+    category: '视觉美化',
+    desc: '深浅色切换、液态玻璃/磨砂材质、内置与自定义壁纸、阅读护眼玻璃及宽表格防溢出',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'chinese',
+    settingKey: 'autoChinese',
+    name: '全界面自动汉化 (zh-CN)',
+    shortName: '界面汉化',
+    icon: '🔤',
+    category: '视觉美化',
+    desc: '自动汉化 Antigravity 菜单、按钮与设置项，智能跳过对话正文与代码块，关闭即刻还原英文',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'modelPicker',
+    settingKey: 'geminiModelPicker',
+    name: 'Gemini 星尘模型与推理滑条',
+    shortName: '星尘滑条',
+    icon: '✦',
+    category: '对话增强',
+    desc: '悬浮于对话框上方的液态玻璃模型家族切换与推理深度滑条（Shift 点击可调出原生菜单）',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'liveThought',
+    settingKey: 'showLiveThoughtChain',
+    name: '运行中实时思维链与心跳提示',
+    shortName: '实时思维链',
+    icon: '🧠',
+    category: '对话增强',
+    desc: '长任务执行期间实时显示思考摘要、当前调用工具与活跃心跳，避免只看计时器误以为掉线',
+    defaultEnabled: true,
+    conflictRisk: 'medium',
+  },
+  {
+    id: 'contextCompact',
+    settingKey: 'contextCompactEnabled',
+    name: '上下文压缩与自动阈值 (/compact)',
+    shortName: '上下文压缩',
+    icon: '⚡',
+    category: '效率工具',
+    desc: '一键立即压缩或拖动阈值进度条，对话结束后超过设定比例自动执行 /compact 释放上下文',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'sidebarDock',
+    settingKey: 'showSidebarDock',
+    name: '左下角配额重置、速率与状态卡',
+    shortName: '左下角状态卡',
+    icon: '📊',
+    category: '监控配额',
+    desc: '在左侧栏底部常驻显示 5h/周配额重置倒计时、高亮 tok/s 生成速率及上下文进度',
+    defaultEnabled: true,
+    conflictRisk: 'medium',
+  },
+  {
+    id: 'sidebarMonitor',
+    settingKey: 'showSidebarMonitor',
+    name: '左侧导航栏「监控台」与 Token/美元分析',
+    shortName: '全屏监控台',
+    icon: '📈',
+    category: '监控配额',
+    desc: '在左侧导航栏新增「监控台」入口，全屏展示今日/7天/30天 Token、美元费用、缓存省费与模型分布',
+    defaultEnabled: true,
+    conflictRisk: 'medium',
+  },
+  {
+    id: 'contextCapsule',
+    settingKey: 'showContextCapsule',
+    name: '底栏快捷胶囊与浮窗控制中心',
+    shortName: '底栏胶囊',
+    icon: '💊',
+    category: '监控配额',
+    desc: '在输入框底栏展示上下文占比、生成速率与快捷入口，点击展开液态玻璃浮窗快速调参',
+    defaultEnabled: true,
+    conflictRisk: 'medium',
+  },
+  {
+    id: 'officePreview',
+    settingKey: 'officePreviewEnabled',
+    name: '侧边栏 Office 文档实时预览',
+    shortName: 'Office 预览',
+    icon: '📄',
+    category: '文档文件',
+    desc: '零依赖直接在侧边栏渲染 Word (.docx) / Excel (.xlsx) / PPT (.pptx) / CSV，文件改动自动刷新',
+    defaultEnabled: true,
+    conflictRisk: 'medium',
+  },
+  {
+    id: 'revealFile',
+    settingKey: 'revealEnabled',
+    name: '文件右键定位 (打开文件夹 / 终端)',
+    shortName: '右键定位',
+    icon: '📂',
+    category: '文档文件',
+    desc: '右键对话中生成的文件链接、Artifact 或代码路径，直接打开所在文件夹、复制路径或在终端打开',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'noTunProxy',
+    settingKey: 'noTunModuleEnabled',
+    name: '免 TUN 代理助手 (跨平台快捷方式)',
+    shortName: '免 TUN 代理',
+    icon: '🌐',
+    category: '网络系统',
+    desc: '零改原程序、零 DLL 注入，支持 Windows/macOS/Linux 自动生成免 TUN 启动入口与连通性测速',
+    defaultEnabled: true,
+    conflictRisk: 'high',
+  },
+  {
+    id: 'autoUpdate',
+    settingKey: 'autoCheckUpdate',
+    name: 'GitHub Release 自动检查更新',
+    shortName: '自动更新',
+    icon: '🔄',
+    category: '网络系统',
+    desc: '启动与定时检查 GitHub Releases 稳定新版，支持 SHA-256 校验一键热更新（保留个人配置）',
+    defaultEnabled: true,
+    conflictRisk: 'low',
+  },
+];
+
+export const MODULE_PROFILES = [
+  {
+    id: 'full',
+    name: '✨ 全能满血版',
+    desc: '开启全部 12 项功能模块',
+    patch: {
+      appearanceEnabled: true,
+      autoChinese: true,
+      geminiModelPicker: true,
+      showLiveThoughtChain: true,
+      contextCompactEnabled: true,
+      showSidebarDock: true,
+      showSidebarMonitor: true,
+      showContextCapsule: true,
+      officePreviewEnabled: true,
+      revealEnabled: true,
+      noTunModuleEnabled: true,
+      autoCheckUpdate: true,
+    },
+  },
+  {
+    id: 'efficiency',
+    name: '⚡ 纯效率模式 (不含美化)',
+    desc: '关闭美化与壁纸，完美兼容其他美化/主题插件',
+    patch: {
+      appearanceEnabled: false,
+      autoChinese: true,
+      geminiModelPicker: true,
+      showLiveThoughtChain: true,
+      contextCompactEnabled: true,
+      showSidebarDock: true,
+      showSidebarMonitor: true,
+      showContextCapsule: true,
+      officePreviewEnabled: true,
+      revealEnabled: true,
+      noTunModuleEnabled: true,
+      autoCheckUpdate: true,
+    },
+  },
+  {
+    id: 'visual',
+    name: '🎨 纯美学轻享版',
+    desc: '只保留液态玻璃壁纸美化、自动汉化与星尘滑条',
+    patch: {
+      appearanceEnabled: true,
+      autoChinese: true,
+      geminiModelPicker: true,
+      showLiveThoughtChain: false,
+      contextCompactEnabled: false,
+      showSidebarDock: false,
+      showSidebarMonitor: false,
+      showContextCapsule: true,
+      officePreviewEnabled: false,
+      revealEnabled: false,
+      noTunModuleEnabled: false,
+      autoCheckUpdate: true,
+    },
+  },
+];
+
 export const DEFAULT_SETTINGS = {
+  // Modular Onboarding Wizard state
+  onboardingCompleted: false,
+  onboardingVersion: 0,
+  lastSeenOfficialVersion: '',
   // Module 1: Gemini-style model & effort picker
   geminiModelPicker: true,
   // Module 2: Auto Chinese localization
@@ -15,6 +216,7 @@ export const DEFAULT_SETTINGS = {
   showSidebarMonitor: true,
   showSidebarDock: true,
   sidebarDockCollapsed: false,
+  contextCompactEnabled: true,
   autoCompactEnabled: false,
   autoCompactThreshold: 80, // 40..95 (%)
   // Module 4: Right-click reveal file in folder
@@ -25,6 +227,7 @@ export const DEFAULT_SETTINGS = {
   revealShowCopyActions: true,
   revealShowTerminal: true,
   // Module 5: Humanized Appearance, Liquid Glass & Wallpaper Engine
+  appearanceEnabled: true,
   themeMode: 'dark', // 'auto' | 'light' | 'dark'
   glassStyle: 'liquid', // 'liquid' | 'frosted' | 'solid'
   glassStrength: 0.78, // 0.2 .. 1.0
@@ -42,6 +245,7 @@ export const DEFAULT_SETTINGS = {
   // Module 8: Built-in GitHub Release Auto-Updater
   autoCheckUpdate: true,
   // Module 9: No-TUN Proxy Bridge (Antigravity-scoped proxy injection without TUN mode)
+  noTunModuleEnabled: true,
   noTunEnabled: false,
   noTunSource: 'auto', // 'auto' | 'manual'
   noTunProxyUrl: '',
@@ -53,6 +257,8 @@ export const DEFAULT_SETTINGS = {
   noTunNoticeDismissed: false,
   // Module 10: In-Pane Office Document Preview (Word / Excel / PowerPoint / CSV)
   officePreviewEnabled: true,
+  // Module 11: Live Chain-of-Thought & Step Activity Ticker
+  showLiveThoughtChain: true,
   // History
   recentReveals: [],
 };
@@ -424,8 +630,21 @@ export function saveCustomWallpaper(filename, base64Data, customDir = getCustomW
   return `custom:${safeBase}`;
 }
 
-export function importWallpaperFromLocalPath(localPath, customDir = getCustomWallpapersDir()) {
-  const cleaned = String(localPath || '').trim().replace(/^["']|["']$/g, '');
+export function importWallpaperFromLocalPath(localPath, customDir = getCustomWallpapersDir(), home = homedir()) {
+  let cleaned = String(localPath || '').trim().replace(/^["']|["']$/g, '');
+  if (/^file:\//i.test(cleaned)) {
+    let rest = cleaned.replace(/[?#].*$/, '').replace(/^file:\/\/(?:localhost)?/i, '').replace(/^file:/i, '');
+    try { rest = decodeURIComponent(rest); } catch {}
+    if (/^\/[A-Za-z]:/.test(rest)) rest = rest.slice(1);
+    cleaned = rest;
+  }
+  if (cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('~\\')) {
+    cleaned = join(home, cleaned.slice(2));
+  }
+  if (cleaned && !existsSync(cleaned) && /\\[\s()[\]']/.test(cleaned)) {
+    const unescaped = cleaned.replace(/\\([\s()[\]'])/g, '$1');
+    if (existsSync(unescaped)) cleaned = unescaped;
+  }
   if (!cleaned || !existsSync(cleaned)) {
     throw new Error('找不到该图片文件，请检查路径');
   }
@@ -489,6 +708,9 @@ function sanitizeSettings(raw) {
   if (preset === 'gta-neon') preset = DEFAULT_SETTINGS.activePreset;
 
   return {
+    onboardingCompleted: bool('onboardingCompleted', DEFAULT_SETTINGS.onboardingCompleted),
+    onboardingVersion: Math.max(0, Math.round(clamp(obj.onboardingVersion, 0, 999, DEFAULT_SETTINGS.onboardingVersion))),
+    lastSeenOfficialVersion: typeof obj.lastSeenOfficialVersion === 'string' ? obj.lastSeenOfficialVersion.trim().slice(0, 40) : '',
     geminiModelPicker: bool('geminiModelPicker', DEFAULT_SETTINGS.geminiModelPicker),
     autoChinese: bool('autoChinese', DEFAULT_SETTINGS.autoChinese),
     showContextCapsule: bool('showContextCapsule', DEFAULT_SETTINGS.showContextCapsule),
@@ -497,6 +719,7 @@ function sanitizeSettings(raw) {
     showSidebarMonitor: bool('showSidebarMonitor', DEFAULT_SETTINGS.showSidebarMonitor),
     showSidebarDock: bool('showSidebarDock', DEFAULT_SETTINGS.showSidebarDock),
     sidebarDockCollapsed: bool('sidebarDockCollapsed', DEFAULT_SETTINGS.sidebarDockCollapsed),
+    contextCompactEnabled: bool('contextCompactEnabled', DEFAULT_SETTINGS.contextCompactEnabled),
     autoCompactEnabled: bool('autoCompactEnabled', DEFAULT_SETTINGS.autoCompactEnabled),
     autoCompactThreshold: Math.round(clamp(obj.autoCompactThreshold, 40, 95, DEFAULT_SETTINGS.autoCompactThreshold)),
     revealEnabled: bool('revealEnabled', DEFAULT_SETTINGS.revealEnabled),
@@ -505,6 +728,7 @@ function sanitizeSettings(raw) {
     revealShowOpenFile: bool('revealShowOpenFile', DEFAULT_SETTINGS.revealShowOpenFile),
     revealShowCopyActions: bool('revealShowCopyActions', DEFAULT_SETTINGS.revealShowCopyActions),
     revealShowTerminal: bool('revealShowTerminal', DEFAULT_SETTINGS.revealShowTerminal),
+    appearanceEnabled: bool('appearanceEnabled', DEFAULT_SETTINGS.appearanceEnabled),
     themeMode: oneOf(obj.themeMode, ['auto', 'light', 'dark'], DEFAULT_SETTINGS.themeMode),
     glassStyle,
     glassStrength: clamp(obj.glassStrength, 0.2, 1.0, DEFAULT_SETTINGS.glassStrength),
@@ -520,6 +744,7 @@ function sanitizeSettings(raw) {
     wallpaperBrightness: clamp(obj.wallpaperBrightness, 0.5, 1.35, DEFAULT_SETTINGS.wallpaperBrightness),
     wallpaperSaturation: clamp(obj.wallpaperSaturation, 0.6, 1.6, DEFAULT_SETTINGS.wallpaperSaturation),
     autoCheckUpdate: bool('autoCheckUpdate', DEFAULT_SETTINGS.autoCheckUpdate),
+    noTunModuleEnabled: bool('noTunModuleEnabled', DEFAULT_SETTINGS.noTunModuleEnabled),
     noTunEnabled: bool('noTunEnabled', DEFAULT_SETTINGS.noTunEnabled),
     noTunSource: oneOf(obj.noTunSource, ['auto', 'manual'], DEFAULT_SETTINGS.noTunSource),
     noTunProxyUrl: typeof obj.noTunProxyUrl === 'string' ? obj.noTunProxyUrl.trim().slice(0, 180) : DEFAULT_SETTINGS.noTunProxyUrl,
@@ -532,12 +757,14 @@ function sanitizeSettings(raw) {
     noTunShortcutBootstrapped: bool('noTunShortcutBootstrapped', DEFAULT_SETTINGS.noTunShortcutBootstrapped),
     noTunNoticeDismissed: bool('noTunNoticeDismissed', DEFAULT_SETTINGS.noTunNoticeDismissed),
     officePreviewEnabled: bool('officePreviewEnabled', DEFAULT_SETTINGS.officePreviewEnabled),
+    showLiveThoughtChain: bool('showLiveThoughtChain', DEFAULT_SETTINGS.showLiveThoughtChain),
     recentReveals: history,
   };
 }
 
 export function createSettingsStore(filePath = getSettingsFilePath()) {
   let cached = null;
+  const existedAtStart = existsSync(filePath);
   const read = () => {
     if (cached) return cached;
     try {
@@ -560,5 +787,5 @@ export function createSettingsStore(filePath = getSettingsFilePath()) {
     return write({ ...cur, recentReveals: [{ ...entry, at: Date.now() }, ...filtered].slice(0, MAX_HISTORY) });
   };
   const clearReveals = () => update({ recentReveals: [] });
-  return { read, update, recordReveal, clearReveals, filePath };
+  return { read, update, recordReveal, clearReveals, filePath, existedAtStart };
 }

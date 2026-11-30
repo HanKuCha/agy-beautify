@@ -1,12 +1,12 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "1.7.0",
-  "description": "All-in-one Antigravity beautification & productivity suite: real-time Liquid Glass/Frosted/Solid & Light/Dark Quick Studio with native titlebar overlay sync, zero-dependency in-pane Office document preview (Word .docx / Excel .xlsx / PowerPoint .pptx / CSV with live auto-refresh), built-in No-TUN Proxy Bridge (Desktop & optional Start Menu / ~/Applications launcher), live quota & reset time countdown, draggable auto-compact context threshold (/compact), full-pane Token & USD Monitor, Gemini Starlight effort slider, full Chinese UI localization, right-click reveal file, and one-click GitHub Release self-update.",
+  "version": "2.0.0",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.0.0): 12 independent DIY modules with 3-step Welcome Wizard, dual-layer Plugin Conflict Detection (static + DLL/DYLD/LD_PRELOAD + live DOM probe), Official Antigravity Version Status with Safe Mode & one-click uninstall, full-pane Token & USD Monitor with Per-Request Call Logs (time, cost, tok/s, TTFT), Live Chain-of-Thought heartbeat card, zero-VBS cross-platform No-TUN & CLI proxy (Windows/macOS/Linux) with native Cloud Conversations passthrough, side-panel Office preview (Word/Excel/PPT/CSV), Liquid Glass/Light/Dark Quick Studio, subagent-safe auto-compact (/compact), Gemini Starlight effort slider, Chinese UI localization, right-click reveal file, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/agy-beautify 打开 AGY Beautify 液态玻璃与美化控制台",
-    "/agy-beautify 查看监控台的 Token 与美元统计",
-    "/agy-beautify 切换深浅色液态玻璃或自定义壁纸"
+    "/agy-beautify 打开 AGY Beautify 模块 DIY 与美化控制台",
+    "/agy-beautify 查看监控台的调用明细、首字速度与美元统计",
+    "/agy-beautify 扫描插件冲突或切换液态玻璃壁纸"
   ]
 }

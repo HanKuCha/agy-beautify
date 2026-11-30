@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ZH_EXACT, ZH_PATTERNS } from './i18n_dict.mjs';
@@ -9,12 +9,36 @@ const INSTANCE_TS = Date.now();
 const INTERVAL_MS = 1500;
 const BINDING_NAME = '__agyBeautifyInvoke';
 
-const PORT_FILE =
-  process.platform === 'darwin'
-    ? join(homedir(), 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort')
-    : process.platform === 'win32'
-      ? join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'Antigravity', 'DevToolsActivePort')
-      : join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'Antigravity', 'DevToolsActivePort');
+export function resolveDevToolsPortFile({ platform = process.platform, env = process.env, home = homedir(), existsImpl = existsSync } = {}) {
+  if (platform === 'darwin') {
+    const macCands = [
+      join(home, 'Library', 'Application Support', 'Antigravity', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Antigravity IDE', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Google', 'Antigravity', 'DevToolsActivePort'),
+    ];
+    return macCands.find(p => existsImpl(p)) || macCands[0];
+  }
+  if (platform === 'win32') {
+    const appData = env.APPDATA || join(home, 'AppData', 'Roaming');
+    const winCands = [
+      join(appData, 'Antigravity', 'DevToolsActivePort'),
+      join(appData, 'Antigravity IDE', 'DevToolsActivePort'),
+    ];
+    return winCands.find(p => existsImpl(p)) || winCands[0];
+  }
+  const xdg = env.XDG_CONFIG_HOME || join(home, '.config');
+  const linuxCands = [
+    join(xdg, 'Antigravity', 'DevToolsActivePort'),
+    join(xdg, 'antigravity', 'DevToolsActivePort'),
+    join(xdg, 'Antigravity IDE', 'DevToolsActivePort'),
+    join(xdg, 'Google', 'Antigravity', 'DevToolsActivePort'),
+    join(home, '.config', 'Antigravity', 'DevToolsActivePort'),
+    join(home, '.config', 'antigravity', 'DevToolsActivePort'),
+    join(home, 'snap', 'antigravity', 'current', '.config', 'Antigravity', 'DevToolsActivePort'),
+    join(home, '.var', 'app', 'com.google.antigravity', 'config', 'Antigravity', 'DevToolsActivePort'),
+  ];
+  return linuxCands.find(p => existsImpl(p)) || linuxCands[0];
+}
 
 export function createComposerOriginResolver(productRoots = [], env = process.env, now = Date.now) {
   let session = null;
@@ -62,7 +86,88 @@ export function createComposerOriginResolver(productRoots = [], env = process.en
   };
 }
 
-function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPatterns, initialSettings) {
+export function inspectQueuedItemIsCompact(item) {
+  if (!item) return false;
+  if (typeof item === 'string') return /^\s*\/compact(?:\s|$)/i.test(item);
+  if (typeof item !== 'object') return false;
+  try {
+    const step = item.step && typeof item.step === 'object' ? item.step : item;
+    if (typeof step.userResponse === 'string' && /^\s*\/compact(?:\s|$)/i.test(step.userResponse)) {
+      return true;
+    }
+    if (typeof step.text === 'string' && /^\s*\/compact(?:\s|$)/i.test(step.text)) {
+      return true;
+    }
+    const items = Array.isArray(step.items) ? step.items : [];
+    for (const entry of items) {
+      if (!entry || typeof entry !== 'object') continue;
+      const ch = entry.chunk && typeof entry.chunk === 'object' ? entry.chunk : entry;
+      if (ch.case === 'text' && typeof ch.value === 'string' && /^\s*\/compact(?:\s|$)/i.test(ch.value)) {
+        return true;
+      }
+      if (ch.case === 'item' && ch.value && typeof ch.value === 'object') {
+        const sc = ch.value.scopeItem;
+        if (sc && sc.case === 'slashCommand') {
+          const name = String(sc.value?.info?.name || sc.value?.name || '').trim().toLowerCase();
+          if (name === 'compact') return true;
+        }
+      }
+    }
+  } catch {}
+  return false;
+}
+
+export function evaluateAutoCompactGuard({
+  threshold = 80,
+  context = null,
+  control = null,
+  prevRecord = null,
+  activeConversationId = '',
+  now = Date.now(),
+} = {}) {
+  if (!control || control.isRunning) return { allow: false, reason: 'agent-running' };
+  if (control.hasQueuedCompact) return { allow: false, reason: 'queued-compact-exists' };
+  if (Number(control.queuedCount || 0) > 0) return { allow: false, reason: 'queued-messages-pending' };
+  if (control.hasActiveBackgroundWork) return { allow: false, reason: 'background-work-active' };
+  if (!context || typeof context !== 'object') return { allow: false, reason: 'no-context' };
+  if (activeConversationId && context.conversationId && activeConversationId !== context.conversationId) {
+    return { allow: false, reason: 'conversation-mismatch' };
+  }
+  if (context.hasPendingCompact) return { allow: false, reason: 'pending-compact-step' };
+  if (context.activity?.running) return { allow: false, reason: 'telemetry-step-running' };
+  if (context.compacted) return { allow: false, reason: 'already-compacted' };
+
+  const pct = Number(context.contextPct || 0);
+  if (pct <= Number(threshold ?? 80)) return { allow: false, reason: 'below-threshold' };
+
+  if (prevRecord && typeof prevRecord === 'object') {
+    const curCompleted = Number(context.completedCompactCount ?? 0);
+    const prevCompleted = Number(prevRecord.completedCompactCount);
+    // Do NOT auto-trigger another /compact until the previously triggered /compact actually completes in SQLite!
+    if (Number.isFinite(prevCompleted) && prevCompleted >= 0 && curCompleted <= prevCompleted) {
+      return { allow: false, reason: 'awaiting-previous-compact-completion' };
+    }
+    if (now - Number(prevRecord.at || 0) < 60_000) {
+      return { allow: false, reason: 'cooldown' };
+    }
+    const reqCount = Number(context.requestCount || 0);
+    if (reqCount > 0 && reqCount <= Number(prevRecord.reqCount || 0)) {
+      return { allow: false, reason: 'no-new-requests' };
+    }
+  }
+  return { allow: true, reason: 'ok' };
+}
+
+function pageInstallBeautifyRuntime(
+  owner,
+  hash,
+  bindingName,
+  zhExact,
+  zhPatterns,
+  initialSettings,
+  inspectQueuedItemIsCompactFn,
+  evaluateAutoCompactGuardFn,
+) {
   if (globalThis.__agyBeautifyRuntime?.owner > owner) return 'superseded';
   if (globalThis.__agyBeautifyRuntime?.owner === owner && globalThis.__agyBeautifyRuntime?.hash === hash) return true;
   globalThis.__agyBeautifyRuntime?.dispose?.();
@@ -78,12 +183,19 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   let presetsCatalog = [];
   let telemetry = null;
   let disposed = false;
+  const isFreshHold = () => Boolean(settings._freshInstallHold && !settings.onboardingCompleted);
 
   const nativeBodyClasses = {
     dark: document.body.classList.contains('dark'),
     darkTheme: document.body.classList.contains('dark-theme'),
     themeDark: document.body.classList.contains('theme-dark'),
     themeLight: document.body.classList.contains('theme-light'),
+  };
+  const nativeHtmlClasses = {
+    dark: document.documentElement.classList.contains('dark'),
+    darkTheme: document.documentElement.classList.contains('dark-theme'),
+    themeDark: document.documentElement.classList.contains('theme-dark'),
+    themeLight: document.documentElement.classList.contains('theme-light'),
   };
 
   const isColorDark = raw => {
@@ -112,13 +224,16 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   };
 
   const isDarkTheme = () => {
+    if (settings.appearanceEnabled === false) return isHostDark();
     if (settings.themeMode === 'dark') return true;
     if (settings.themeMode === 'light') return false;
     return isHostDark();
   };
 
   let lastTboSig = '';
+  let titleBarModified = false;
   const syncTitleBarOverlay = (force = false) => {
+    if (settings.appearanceEnabled === false) return;
     const tbo = window.electronNative?.setTitleBarOverlay;
     if (typeof tbo !== 'function' || window.electronNative?.customWindowControls === true) return;
     const dark = isDarkTheme();
@@ -133,10 +248,14 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     lastTboSig = sig;
     try {
       tbo({ color, symbolColor, height });
+      titleBarModified = true;
     } catch {}
   };
 
   const restoreNativeTitleBarOverlay = () => {
+    if (!titleBarModified) return;
+    titleBarModified = false;
+    lastTboSig = '';
     const tbo = window.electronNative?.setTitleBarOverlay;
     if (typeof tbo !== 'function' || window.electronNative?.customWindowControls === true) return;
     const hostDark = isHostDark();
@@ -154,21 +273,36 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     } catch {}
   };
 
+  let bodyClassesModified = false;
+  const restoreNativeThemeClasses = () => {
+    document.documentElement.removeAttribute('data-agy-beautify-theme');
+    if (!bodyClassesModified) return;
+    bodyClassesModified = false;
+    document.documentElement.classList.toggle('dark', nativeHtmlClasses.dark);
+    document.documentElement.classList.toggle('dark-theme', nativeHtmlClasses.darkTheme);
+    document.documentElement.classList.toggle('theme-dark', nativeHtmlClasses.themeDark);
+    document.documentElement.classList.toggle('theme-light', nativeHtmlClasses.themeLight);
+    document.body.classList.toggle('dark', nativeBodyClasses.dark);
+    document.body.classList.toggle('dark-theme', nativeBodyClasses.darkTheme);
+    document.body.classList.toggle('theme-dark', nativeBodyClasses.themeDark);
+    document.body.classList.toggle('theme-light', nativeBodyClasses.themeLight);
+  };
+
   const syncBodyThemeClasses = () => {
-    const mode = settings.themeMode || 'auto';
-    if (mode === 'auto') {
-      const hostDark = isHostDark();
-      document.body.classList.toggle('dark', hostDark);
-      document.body.classList.toggle('dark-theme', hostDark);
-      document.body.classList.toggle('theme-dark', hostDark);
-      document.body.classList.toggle('theme-light', !hostDark);
-    } else {
-      const dark = mode === 'dark';
-      document.body.classList.toggle('dark', dark);
-      document.body.classList.toggle('dark-theme', dark);
-      document.body.classList.toggle('theme-dark', dark);
-      document.body.classList.toggle('theme-light', !dark);
+    if (settings.appearanceEnabled === false) {
+      restoreNativeThemeClasses();
+      return;
     }
+    const mode = settings.themeMode || 'auto';
+    const dark = mode === 'auto' ? isHostDark() : mode === 'dark';
+    for (const el of [document.documentElement, document.body]) {
+      el.classList.toggle('dark', dark);
+      el.classList.toggle('dark-theme', dark);
+      el.classList.toggle('theme-dark', dark);
+      el.classList.toggle('theme-light', !dark);
+    }
+    bodyClassesModified = true;
+    document.documentElement.setAttribute('data-agy-beautify-theme', dark ? 'dark' : 'light');
   };
 
   const onWindowResize = () => {
@@ -250,7 +384,9 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const syncNoTunNoticeBanner = () => {
     const px = telemetry?.proxy;
     const shouldShow = !disposed
-      && (px?.platform === 'win32' || px?.platform === 'darwin')
+      && settings.noTunModuleEnabled !== false
+      && Boolean(settings.onboardingCompleted)
+      && (px?.platform === 'win32' || px?.platform === 'darwin' || px?.platform === 'linux')
       && Boolean(px?.desktopShortcut)
       && !px?.running?.injected
       && !settings.noTunNoticeDismissed;
@@ -263,6 +399,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const dark = isDarkTheme();
     const pxUrl = px.effectiveProxy?.url || '系统代理';
     const isMac = px.platform === 'darwin';
+    const isLinux = px.platform === 'linux';
     const smChecked = Boolean(px.startMenuShortcutEnabled ?? settings.noTunStartMenuShortcut);
     const sig = `${dark}:${pxUrl}:${px.tun?.active ? 1 : 0}:${smChecked ? 1 : 0}:${px.startMenuShortcut ? 1 : 0}`;
     if (noTunNoticeHost?.isConnected && sig === noTunNoticeSig) return;
@@ -329,7 +466,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         </div>
         <label class="sm-opt">
           <input type="checkbox" id="ntStartMenu" ${smChecked ? 'checked' : ''} />
-          <span>${isMac ? '同时在 ~/Applications 也放一份（方便 Spotlight 搜索）' : '同时往「开始菜单」也发一份快捷方式'}</span>
+          <span>${isMac ? '同时在 ~/Applications 也放一份（方便 Spotlight 搜索）' : isLinux ? '同时添加到应用菜单（~/.local/share/applications）' : '同时往「开始菜单」也发一份快捷方式'}</span>
         </label>
         <div class="acts">
           <button type="button" class="btn pri" id="ntRestart">⚡ 立即免 TUN 重启</button>
@@ -373,15 +510,39 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   // ---------------- Module 5: Humanized Theme + Liquid Glass + Wallpaper Engine ----------------
   let wpLayer = null;
   let wpStyle = null;
+  let utilStyle = null;
+
+  const ensureUtilStyle = () => {
+    if (!utilStyle || !utilStyle.isConnected) {
+      utilStyle = document.createElement('style');
+      utilStyle.id = 'agy-beautify-util-style';
+      utilStyle.textContent = `
+        html[data-agy-monitor-open="1"] .agy-sheet { z-index: 60 !important; }
+        html[data-agy-beautify-popover-open="1"] [role="tooltip"],
+        html[data-agy-beautify-popover-open="1"] .react-tooltip { opacity: 0 !important; pointer-events: none !important; }
+      `;
+      document.head.appendChild(utilStyle);
+    }
+  };
 
   const applyWallpaperAndTheme = () => {
+    ensureUtilStyle();
+    if (settings.appearanceEnabled === false) {
+      wpLayer?.remove();
+      wpLayer = null;
+      wpStyle?.remove();
+      wpStyle = null;
+      restoreNativeThemeClasses();
+      restoreNativeTitleBarOverlay();
+      return;
+    }
     const hasWp = Boolean(settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri);
     const themeMode = settings.themeMode || 'auto';
     const glassStyle = settings.glassStyle || (settings.wallpaperGlass === false ? 'solid' : 'liquid');
     const dark = isDarkTheme();
     const hostDark = isHostDark();
     const needThemeOverride = (themeMode === 'dark' && !hostDark) || (themeMode === 'light' && hostDark);
-    const needStyleTag = true; // Always keep topbar stacking / monitor overlay z-index / popover rules active
+    const needStyleTag = true;
 
     syncBodyThemeClasses();
     syncTitleBarOverlay(false);
@@ -522,53 +683,53 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         :root, html, body {
           color-scheme: light !important;
           --background: #ffffff !important;
-          --foreground: #0a0a0c !important;
+          --foreground: #0f172a !important;
           --primary: #2563eb !important;
           --primary-foreground: #ffffff !important;
           --link: #1d4ed8 !important;
           --error: #dc2626 !important;
           --warning: #b45309 !important;
-          --success: #16a34a !important;
-          --secondary: rgba(10, 10, 12, 0.06) !important;
-          --secondary-foreground: #3f3f46 !important;
-          --muted: rgba(10, 10, 12, 0.04) !important;
-          --muted-foreground: #64748b !important;
-          --placeholder: #8e8e95 !important;
-          --sidebar: #fafafa !important;
-          --sidebar-secondary: rgba(10, 10, 12, 0.075) !important;
-          --sidebar-muted: rgba(10, 10, 12, 0.045) !important;
-          --content: #ffffff !important;
-          --card: #ffffff !important;
-          --card-border: rgba(10, 10, 12, 0.08) !important;
-          --card-edge: rgba(15, 23, 42, 0.11) !important;
-          --border: rgba(10, 10, 12, 0.07) !important;
-          --shell: #fafafa !important;
-          --shell-canvas: ${hasWp ? 'transparent' : '#fafafa'} !important;
-          --scrim: rgba(10, 10, 12, 0.28) !important;
-          --glass: #ffffff !important;
-          --glass-border: rgba(10, 10, 12, 0.08) !important;
-          --glass-highlight: rgba(255, 255, 255, 1) !important;
-          --onyx-frame: #f4f6fb !important;
-          --onyx-well: rgba(10, 10, 12, 0.055) !important;
-          --onyx-raised: #ffffff !important;
-          --onyx-selected: rgba(37, 99, 235, 0.11) !important;
-          --onyx-key: #ffffff !important;
+          --success: #15803d !important;
+          --secondary: rgba(15, 23, 42, 0.065) !important;
+          --secondary-foreground: #334155 !important;
+          --muted: rgba(15, 23, 42, 0.048) !important;
+          --muted-foreground: #475569 !important;
+          --placeholder: #64748b !important;
+          --sidebar: #f8fafc !important;
+          --sidebar-secondary: rgba(15, 23, 42, 0.08) !important;
+          --sidebar-muted: rgba(15, 23, 42, 0.05) !important;
+          --content: ${hasWp ? 'transparent' : '#ffffff'} !important;
+          --card: ${hasWp ? 'rgba(255, 255, 255, 0.84)' : '#ffffff'} !important;
+          --card-border: rgba(15, 23, 42, 0.11) !important;
+          --card-edge: rgba(15, 23, 42, 0.12) !important;
+          --border: rgba(15, 23, 42, 0.1) !important;
+          --shell: ${hasWp ? 'transparent' : '#f8fafc'} !important;
+          --shell-canvas: ${hasWp ? 'transparent' : '#f8fafc'} !important;
+          --scrim: rgba(15, 23, 42, 0.24) !important;
+          --glass: rgba(255, 255, 255, 0.84) !important;
+          --glass-border: rgba(15, 23, 42, 0.1) !important;
+          --glass-highlight: rgba(255, 255, 255, 0.96) !important;
+          --onyx-frame: rgba(241, 245, 249, 0.88) !important;
+          --onyx-well: rgba(15, 23, 42, 0.06) !important;
+          --onyx-raised: rgba(255, 255, 255, 0.94) !important;
+          --onyx-selected: rgba(37, 99, 235, 0.13) !important;
+          --onyx-key: rgba(255, 255, 255, 0.96) !important;
           --home-glow: rgba(37, 99, 235, 0.08) !important;
-          --editor-selection-background: rgba(47, 117, 195, 0.32) !important;
+          --editor-selection-background: rgba(47, 117, 195, 0.3) !important;
           --editor-comment-selection-background: rgba(47, 117, 195, 0.2) !important;
-          --editor-diff-inserted-line-background: rgba(102, 232, 123, 0.16) !important;
-          --editor-diff-removed-line-background: rgba(245, 145, 130, 0.22) !important;
-          --editor-diff-inserted-text-background: rgba(102, 232, 123, 0.28) !important;
-          --editor-diff-removed-text-background: rgba(245, 145, 130, 0.3) !important;
+          --editor-diff-inserted-line-background: rgba(34, 197, 94, 0.16) !important;
+          --editor-diff-removed-line-background: rgba(239, 68, 68, 0.16) !important;
+          --editor-diff-inserted-text-background: rgba(34, 197, 94, 0.28) !important;
+          --editor-diff-removed-text-background: rgba(239, 68, 68, 0.28) !important;
           --chart-1: #1d4ed8 !important;
           --chart-2: #b45309 !important;
           --chart-3: #15803d !important;
           --chart-4: #7e22ce !important;
           --chart-5: #be123c !important;
           --chart-6: #0369a1 !important;
-          --code-foreground: #1e293b !important;
+          --code-foreground: #0f172a !important;
           --syntax-comment: #64748b !important;
-          --syntax-punctuation: #64748b !important;
+          --syntax-punctuation: #475569 !important;
           --syntax-property: #be185d !important;
           --syntax-string: #15803d !important;
           --syntax-keyword: #0369a1 !important;
@@ -576,18 +737,70 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           --syntax-variable: #b45309 !important;
           --syntax-default-fg: #0f172a !important;
         }
+        /* Light mode dialogs, popovers, command palette & settings stay crisp and legible even if host OS is dark */
+        [role="dialog"],
+        [role="menu"],
+        .agy-fastpick,
+        .quick-input-widget,
+        body[data-agy-theme] .surface-opaque,
+        body[data-agy-theme] .surface-glass {
+          color: #0f172a !important;
+        }
+        [role="dialog"]:not(.agy-office-preview-host),
+        [role="menu"],
+        .agy-fastpick.surface-glass,
+        .quick-input-widget.surface-glass {
+          background-color: rgba(255, 255, 255, 0.94) !important;
+          border-color: rgba(15, 23, 42, 0.12) !important;
+        }
+        [data-testid="conversation-row-sidebar"][aria-current="page"],
+        [data-testid="conversation-row-sidebar"].bg-sidebar-secondary {
+          background: rgba(37, 99, 235, 0.13) !important;
+          color: #0f172a !important;
+        }
       `);
     } else if (hasWp) {
-      cssParts.push(`:root, html, body { --shell-canvas: transparent !important; }`);
+      cssParts.push(`:root, html, body { --shell-canvas: transparent !important; --shell: transparent !important; }`);
     }
 
-    // 2. Transparent canvas containers & eliminate bottom scroll fade band when wallpaper is active
+    // 2. Full Edge-to-Edge Immersion (fixes macOS inset-sheet opaque slabs, light mode white boxes, & bottom scroll fade band)
     if (hasWp) {
+      const auxGlassBg = glassStyle === 'solid'
+        ? (dark ? '#111827' : '#ffffff')
+        : glassStyle === 'frosted'
+          ? (dark ? 'rgba(15, 21, 35, 0.86)' : 'rgba(255, 255, 255, 0.86)')
+          : (dark ? 'linear-gradient(165deg, rgba(14,20,35,0.74), rgba(10,15,28,0.64))' : 'linear-gradient(165deg, rgba(255,255,255,0.74), rgba(246,249,255,0.62))');
       cssParts.push(`
         html, body { background-color: transparent !important; }
-        #root, .agy-shell, .agy-inset-shell { background: transparent !important; }
+        #root,
+        .agy-shell,
+        body[data-agy-theme] .agy-shell,
+        .agy-inset-shell,
+        body[data-agy-theme] .agy-inset-shell,
+        .agy-sheet,
+        .agy-sheet[data-sheet-inset],
+        .agy-sheet[data-sheet-inset] [data-main-content-body],
+        [data-main-content-body],
+        [data-testid="conversation-view"],
+        .browser-hole-opaque > .flex-1.min-h-0.flex.flex-col {
+          background: transparent !important;
+          background-color: transparent !important;
+        }
+        /* Soften macOS/Windows inset sheet hairline frame so wallpaper flows seamlessly edge-to-edge */
+        .agy-sheet[data-sheet-inset] [data-main-content-body]::after {
+          box-shadow: inset 0 0 0 0.5px ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)'} !important;
+        }
+        /* Right-hand Aux Pane / File Viewer / Terminal uses matching translucent glass instead of opaque slab */
+        .agy-inset-shell [data-side-panel-body] {
+          background: ${auxGlassBg} !important;
+          ${glassStyle !== 'solid' ? `backdrop-filter: blur(${Math.max(12, blurPx - 4)}px) saturate(${satPct}%) !important;` : ''}
+          border-color: ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.1)'} !important;
+        }
+        .agy-inset-shell [data-side-panel-strip] {
+          background: transparent !important;
+          border-bottom-color: ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)'} !important;
+        }
         #root { position: relative !important; z-index: 1 !important; }
-        .browser-hole-opaque > .flex-1.min-h-0.flex.flex-col { background: transparent !important; }
         [data-testid="conversation-list-sidebar"],
         [data-testid="conversation-list-sidebar"] .bg-sidebar {
           background: transparent !important;
@@ -845,8 +1058,59 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       `);
     }
 
-    // 4. Crisp topbar menu dropdowns, Monitor z-index layering above aux toggle, & suppress stray tooltip when popover is open
+    // 4. Card Overflow Containment (fixes wide Markdown tables & code blocks bleeding past Reading Glass / macOS sheet cards!),
+    //    crisp step action highlights, topbar menu dropdowns, Monitor z-index layering, & popover tooltip suppression
     cssParts.push(`
+      /* Strictly contain .md-table-host inside AI reply cards (prevents Antigravity's 100cqw table bleed from breaking out of cards) */
+      [data-testid="planner-response-text"],
+      [data-testid="agent-response"] > div:has(> .prose, > .markdown-body) {
+        max-width: 100% !important;
+        min-width: 0 !important;
+        box-sizing: border-box !important;
+        overflow-x: clip !important;
+      }
+      .md-table-bleed [data-testid="planner-response-text"] .md-table-host,
+      .md-table-bleed [data-testid="planner-response-text"] .md-table-host[data-width-mode],
+      .md-table-bleed [data-testid="agent-response"] .md-table-host[data-width-mode],
+      [data-testid="planner-response-text"] .md-table-host {
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+        margin-inline: 0 !important;
+        margin-inline-start: 0 !important;
+        transform: none !important;
+      }
+      [data-testid="planner-response-text"] .md-table-scroll {
+        width: 100% !important;
+        max-width: 100% !important;
+        overflow-x: auto !important;
+        box-sizing: border-box !important;
+      }
+      [data-testid="planner-response-text"] .agy-md-table {
+        background: ${dark ? 'rgba(15, 23, 42, 0.52)' : 'rgba(255, 255, 255, 0.88)'} !important;
+        border-color: ${dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.13)'} !important;
+      }
+      [data-testid="planner-response-text"] table.md-table-el thead th {
+        background: ${dark ? 'rgba(30, 41, 59, 0.72)' : 'rgba(241, 245, 249, 0.92)'} !important;
+        color: ${dark ? '#f1f5f9' : '#0f172a'} !important;
+      }
+      [data-testid="planner-response-text"] :is(pre, img, svg, .katex-display, .md-math-display, blockquote) {
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+      }
+      [data-testid="planner-response-text"] pre {
+        overflow-x: auto !important;
+      }
+      /* Crisp cyan/teal step & tool-group summary links (stands out clearly on both dark & light wallpapers) */
+      [data-testid="tool-group-collapsible"],
+      [data-testid="worked-for-collapsible"] {
+        color: ${dark ? '#67e8f9' : '#0369a1'} !important;
+        font-weight: 500 !important;
+      }
+      [data-testid="tool-group-collapsible"]:hover,
+      [data-testid="worked-for-collapsible"]:hover {
+        background: ${dark ? 'rgba(56, 189, 248, 0.13)' : 'rgba(2, 132, 199, 0.1)'} !important;
+      }
       [data-testid="title-menu-bar"] .border-menu-border {
         background: ${dark ? 'rgba(18, 24, 38, 0.94)' : 'rgba(255, 255, 255, 0.96)'} !important;
         backdrop-filter: blur(18px) saturate(160%) !important;
@@ -870,7 +1134,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const compiledPatterns = zhPatterns.map(([p, r]) => [new RegExp(p), r]);
   const origTextMap = new WeakMap();
   const origAttrMap = new WeakMap();
-  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock, .agy-office-preview-host';
+  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock, .agy-office-preview-host, .agy-thought-stream-host';
 
   const translateStr = raw => {
     if (typeof raw !== 'string') return null;
@@ -886,7 +1150,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   };
 
   const runLocalization = (root = document.body) => {
-    if (!root || settings.autoChinese === false) return;
+    if (!root || isFreshHold() || settings.autoChinese === false) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = walker.nextNode())) {
@@ -940,6 +1204,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       if (disposed) return;
       if (settings.autoChinese !== false) runLocalization(document.body);
       if (typeof syncOfficePreviews === 'function') syncOfficePreviews();
+      if (typeof syncLiveThoughtChain === 'function') syncLiveThoughtChain();
     });
   });
   i18nObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
@@ -1653,7 +1918,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   };
 
   const findModelTrigger = ev => {
-    if (disposed || settings.geminiModelPicker === false || ev.shiftKey) return null;
+    if (disposed || isFreshHold() || settings.geminiModelPicker === false || ev.shiftKey) return null;
     if (Date.now() < allowNativeModelMenuUntil) return null;
     const target = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
     const trigger = target?.closest?.('button[data-testid="model-selector-trigger"]');
@@ -1806,7 +2071,8 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   let oneShotCompactConvId = '';
   let autoCompactTimer = null;
   let autoCompactTimerKind = ''; // 'oneshot' | 'auto' | ''
-  const lastCompactByConv = new Map(); // convId -> { at, reqCount }
+  let compactSubmitting = false;
+  const lastCompactByConv = new Map(); // convId -> { at, reqCount, completedCompactCount }
 
   const readComposerControl = () => {
     const ib = document.querySelector('[data-testid="agent-input-box"]');
@@ -1828,15 +2094,100 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     }
     const hasCancelBtn = Boolean(document.querySelector('button[data-testid="input-cancel-button"]'));
     const isRunning = Boolean(propsFound?.isRunning) || hasCancelBtn;
-    return { ib, props: propsFound, isRunning };
+
+    // 1. Inspect Queued Messages card ([data-testid="queued-messages-card"]) for pending/queued items & queued /compact
+    let queuedCount = 0;
+    let hasQueuedCompact = false;
+    const qCard = ib.querySelector('[data-testid="queued-messages-card"]')
+      || document.querySelector('[data-testid="queued-messages-card"]');
+    if (qCard) {
+      try {
+        const qfk = Object.keys(qCard).find(k => k.startsWith('__reactFiber$'));
+        let qf = qfk && qCard[qfk];
+        if (qf?.alternate) {
+          let qroot = qf;
+          while (qroot.return) qroot = qroot.return;
+          if (qroot.stateNode?.current && qroot !== qroot.stateNode.current) qf = qf.alternate;
+        }
+        const seenItems = [];
+        for (let i = 0; qf && i < 10; qf = qf.return, i++) {
+          const qp = qf.memoizedProps;
+          if (Array.isArray(qp?.queuedUserInputs) && qp.queuedUserInputs.length > 0) {
+            queuedCount = Math.max(queuedCount, qp.queuedUserInputs.length);
+            seenItems.push(...qp.queuedUserInputs);
+          }
+          if (Array.isArray(qp?.pendingUserInputs) && qp.pendingUserInputs.length > 0) {
+            queuedCount = Math.max(queuedCount, qp.pendingUserInputs.length);
+            seenItems.push(...qp.pendingUserInputs);
+          }
+        }
+        for (const item of seenItems) {
+          if (typeof inspectQueuedItemIsCompactFn === 'function' && inspectQueuedItemIsCompactFn(item)) {
+            hasQueuedCompact = true;
+            break;
+          }
+        }
+        const qRect = qCard.getBoundingClientRect();
+        if (qRect.height > 0 && qRect.width > 0) {
+          if (queuedCount === 0 && qCard.querySelector('[data-testid="queued-decorators"], [data-testid="queued-messages-status"]')) {
+            queuedCount = 1;
+          }
+          if (!hasQueuedCompact && /\/compact(?:\s|$)/i.test(qCard.textContent || '')) {
+            hasQueuedCompact = true;
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Detect active background subagents / async tasks still running while main composer looks idle
+    const isVisibleEl = el => {
+      if (!el || el.closest?.('[id^="agy-beautify-"]')) return false;
+      const r = el.getBoundingClientRect?.();
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || '1') > 0;
+    };
+    let hasActiveBackgroundWork = false;
+    try {
+      const convView = document.querySelector('[data-testid="conversation-view"]');
+      if (convView) {
+        const convSpinners = convView.querySelectorAll(
+          '[data-testid="status-loading-spinner"], [data-testid*="subagent"] .animate-spin, [data-testid*="background-task"] .animate-spin',
+        );
+        for (const sp of convSpinners) {
+          if (isVisibleEl(sp)) { hasActiveBackgroundWork = true; break; }
+        }
+      }
+      if (!hasActiveBackgroundWork) {
+        // Active conversation row in sidebar retains status-loading-spinner while subagents / background tasks run
+        const activeRow = document.querySelector(
+          '[data-testid="conversation-row-sidebar"][data-active="true"], [data-testid="conversation-row-sidebar"][aria-current="page"], [data-testid="conversation-row-sidebar"].bg-onyx-selected',
+        );
+        const rowSpinner = activeRow?.querySelector?.('[data-testid="status-loading-spinner"]');
+        if (rowSpinner && isVisibleEl(rowSpinner)) {
+          hasActiveBackgroundWork = true;
+        }
+      }
+    } catch {}
+
+    return { ib, props: propsFound, isRunning, queuedCount, hasQueuedCompact, hasActiveBackgroundWork };
   };
 
-  let wasAgentRunning = Boolean(readComposerControl()?.isRunning);
+  const isControlBusy = ctrl => Boolean(ctrl && (ctrl.isRunning || ctrl.hasActiveBackgroundWork || ctrl.queuedCount > 0));
+  let wasAgentBusy = isControlBusy(readComposerControl());
 
   const triggerCompactContext = async ({ auto = false } = {}) => {
+    if (compactSubmitting) return false;
     const ctrl = readComposerControl();
     if (!ctrl) {
       if (!auto) showToast('未找到当前对话输入框', true);
+      return false;
+    }
+    if (ctrl.hasQueuedCompact) {
+      if (!auto) showToast('排队队列中已存在待执行的 /compact，无需重复提交');
+      return false;
+    }
+    if (auto && (ctrl.isRunning || ctrl.queuedCount > 0 || ctrl.hasActiveBackgroundWork)) {
       return false;
     }
     if (ctrl.isRunning) {
@@ -1858,15 +2209,19 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
 
     const convId = api.readConversationId() || telemetry?.context?.conversationId || 'current';
     const reqCount = telemetry?.context?.requestCount || 0;
-    lastCompactByConv.set(convId, { at: Date.now(), reqCount });
-    oneShotCompactPending = false;
-    oneShotCompactConvId = '';
+    const completedCompactCount = Number(telemetry?.context?.completedCompactCount || 0);
+    const prevRecord = lastCompactByConv.get(convId);
+    const nextRecord = { at: Date.now(), reqCount, completedCompactCount };
 
     const p = ctrl.props;
     const compactDef = Array.isArray(p?.slashCommandItems)
       ? p.slashCommandItems.find(x => x?.info?.name === 'compact' || x?.title === 'compact')
       : null;
     if (typeof p?.handleSubmit === 'function' && compactDef?.info) {
+      compactSubmitting = true;
+      lastCompactByConv.set(convId, nextRecord);
+      oneShotCompactPending = false;
+      oneShotCompactConvId = '';
       try {
         const chunk = {
           $typeName: 'exa.codeium_common_pb.TextOrScopeItem',
@@ -1896,23 +2251,39 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1800);
         setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 4200);
         return true;
-      } catch {}
+      } catch {
+        if (prevRecord) lastCompactByConv.set(convId, prevRecord);
+        else lastCompactByConv.delete(convId);
+      } finally {
+        compactSubmitting = false;
+      }
     }
 
     const editor = ctrl.ib.querySelector('[contenteditable="true"]');
     if (editor && !(editor.textContent || '').trim()) {
-      editor.focus();
-      document.execCommand('insertText', false, '/compact');
-      await new Promise(r => setTimeout(r, 120));
-      const sendBtn = ctrl.ib.querySelector('button[data-testid="send-button"]');
-      if (sendBtn && !sendBtn.disabled) sendBtn.click();
-      else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-      showToast(auto ? '已自动发送 /compact 压缩上下文' : '已发送 /compact 压缩上下文，完成后将立即更新占比');
-      if (studioPopoverHost) renderStudioContent();
-      syncSidebarDock(true);
-      setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1800);
-      setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 4200);
-      return true;
+      compactSubmitting = true;
+      lastCompactByConv.set(convId, nextRecord);
+      oneShotCompactPending = false;
+      oneShotCompactConvId = '';
+      try {
+        editor.focus();
+        document.execCommand('insertText', false, '/compact');
+        await new Promise(r => setTimeout(r, 120));
+        const sendBtn = ctrl.ib.querySelector('button[data-testid="send-button"]');
+        if (sendBtn && !sendBtn.disabled) sendBtn.click();
+        else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        showToast(auto ? '已自动发送 /compact 压缩上下文' : '已发送 /compact 压缩上下文，完成后将立即更新占比');
+        if (studioPopoverHost) renderStudioContent();
+        syncSidebarDock(true);
+        setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1800);
+        setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 4200);
+        return true;
+      } catch {
+        if (prevRecord) lastCompactByConv.set(convId, prevRecord);
+        else lastCompactByConv.delete(convId);
+      } finally {
+        compactSubmitting = false;
+      }
     }
 
     if (!auto) showToast('输入框中有未发送草稿，请清空后重试或手动输入 /compact', true);
@@ -1923,11 +2294,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     if (disposed) return;
     const ctrl = readComposerControl();
     if (!ctrl) return;
-    const runningNow = ctrl.isRunning;
-    const justFinishedTurn = wasAgentRunning && !runningNow;
-    wasAgentRunning = runningNow;
+    const busyNow = isControlBusy(ctrl);
+    const justFinishedTurn = wasAgentBusy && !busyNow;
+    wasAgentBusy = busyNow;
 
-    if (runningNow) {
+    if (busyNow) {
       if (autoCompactTimer) {
         clearTimeout(autoCompactTimer);
         autoCompactTimer = null;
@@ -1936,7 +2307,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       return;
     }
 
-    // 1. Reserved one-shot compact ("已预约压缩"): fire once after 900ms idle without resetting existing timer
+    // 1. Reserved one-shot compact ("已预约压缩"): fire once after 900ms fully idle without resetting existing timer
     if (oneShotCompactPending) {
       const curConvId = api.readConversationId() || '';
       if (oneShotCompactConvId && curConvId && oneShotCompactConvId !== curConvId) {
@@ -1954,18 +2325,18 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         autoCompactTimerKind = '';
         if (disposed || !oneShotCompactPending) return;
         const latestCtrl = readComposerControl();
-        if (!latestCtrl || latestCtrl.isRunning) return;
+        if (!latestCtrl || isControlBusy(latestCtrl) || latestCtrl.hasQueuedCompact) return;
         void triggerCompactContext({ auto: false });
       }, 900);
       return;
     }
 
-    // 2. Always refresh live context telemetry immediately when ANY turn (including /compact) finishes!
+    // 2. Always refresh live context telemetry immediately when ANY turn (including subagents & /compact) finishes!
     if (!justFinishedTurn) return;
     invokeSidecar({ action: 'refreshTelemetry' });
     setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1200);
 
-    if (!settings.autoCompactEnabled) return;
+    if (settings.contextCompactEnabled === false || !settings.autoCompactEnabled) return;
 
     invokeSidecar({ action: 'refreshDashboard' });
     if (autoCompactTimer) clearTimeout(autoCompactTimer);
@@ -1973,18 +2344,20 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     autoCompactTimer = setTimeout(() => {
       autoCompactTimer = null;
       autoCompactTimerKind = '';
-      if (disposed || !settings.autoCompactEnabled) return;
+      if (disposed || settings.contextCompactEnabled === false || !settings.autoCompactEnabled) return;
       const latestCtrl = readComposerControl();
-      if (!latestCtrl || latestCtrl.isRunning) return;
-      const threshold = Number(settings.autoCompactThreshold ?? 80);
+      const activeConvId = api.readConversationId() || '';
       const ctx = telemetry?.context;
-      const pct = Number(ctx?.contextPct || 0);
-      if (pct <= threshold) return;
-
-      const convId = api.readConversationId() || ctx?.conversationId || 'current';
-      const reqCount = ctx?.requestCount || 0;
-      const prev = lastCompactByConv.get(convId);
-      if (prev && (Date.now() - prev.at < 60_000 || (reqCount > 0 && reqCount <= prev.reqCount))) return;
+      const convId = activeConvId || ctx?.conversationId || 'current';
+      const guard = evaluateAutoCompactGuardFn({
+        threshold: Number(settings.autoCompactThreshold ?? 80),
+        context: ctx,
+        control: latestCtrl,
+        prevRecord: lastCompactByConv.get(convId) || null,
+        activeConversationId: activeConvId,
+        now: Date.now(),
+      });
+      if (!guard.allow) return;
 
       void triggerCompactContext({ auto: true });
     }, 1800);
@@ -2297,6 +2670,22 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       };
       tabs.appendChild(tb);
     }
+    const activeConflictNum = telemetry?.conflicts?.summary?.activeConflicts || 0;
+    const modBtn = document.createElement('button');
+    modBtn.type = 'button';
+    modBtn.className = 'tab';
+    modBtn.style.cssText = activeConflictNum > 0
+      ? 'color:#fecaca;background:rgba(239,68,68,0.22);border:1px solid rgba(248,113,113,0.45);'
+      : '';
+    modBtn.textContent = activeConflictNum > 0 ? `⚠ 冲突(${activeConflictNum})` : '🧩 模块';
+    modBtn.title = activeConflictNum > 0
+      ? `检测到 ${activeConflictNum} 项活跃插件冲突，点击打开冲突检测与模块 DIY 面板`
+      : '打开模块化 DIY 配置与插件冲突检测';
+    modBtn.onclick = () => {
+      closeStudioPopover();
+      openWizardModal(activeConflictNum > 0 ? 3 : 2);
+    };
+    tabs.appendChild(modBtn);
     hdr.appendChild(tabs);
     box.appendChild(hdr);
 
@@ -2344,6 +2733,20 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     };
 
     if (studioActiveTab === 'beautify') {
+      if (s.appearanceEnabled === false) {
+        const offBox = document.createElement('div');
+        offBox.className = 'compact-box';
+        offBox.style.cssText = 'margin-top:4px;text-align:center;padding:12px 10px;';
+        offBox.innerHTML = `<div style="font-size:12px;font-weight:700;margin-bottom:4px;">🎨 外观美化模块已禁用（纯净兼容模式）</div>
+          <div class="muted" style="font-size:10.5px;line-height:1.5;margin-bottom:8px;">当前零注入主题、壁纸与液态玻璃样式，可与其他美化插件和平共存。</div>`;
+        const enBtn = document.createElement('button');
+        enBtn.type = 'button';
+        enBtn.className = 'mini-btn';
+        enBtn.textContent = '✨ 重新启用外观美化模块';
+        enBtn.onclick = () => pushSetting({ appearanceEnabled: true });
+        offBox.appendChild(enBtn);
+        box.appendChild(offBox);
+      } else {
       // Theme Mode: Auto / Light / Dark (auto-pairs opposite-tone built-in wallpaper while preserving custom/none)
       const DARK_BUILTIN_WPS = new Set(['deep-ocean-glass', 'gemini-aurora', 'midnight-grid']);
       const LIGHT_BUILTIN_WPS = new Set(['liquid-prism-light', 'sakura-mist-light']);
@@ -2498,8 +2901,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         rRow.appendChild(rng);
         box.appendChild(rRow);
       }
+      } // end appearanceEnabled
 
       // Context Auto-Compact Module (Manual Trigger + Toggle + Draggable Threshold Progress Bar!)
+      if (s.contextCompactEnabled !== false) {
       const compactBox = document.createElement('div');
       compactBox.className = 'compact-box';
       const autoOn = Boolean(s.autoCompactEnabled);
@@ -2581,14 +2986,16 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         showToast(`已设置上下文 > ${v}% 时对话结束自动压缩`);
       };
       box.appendChild(compactBox);
+      } // end contextCompactEnabled
 
       // Quick Toggles
       const checks = document.createElement('div');
       checks.className = 'quick-checks';
       const toggles = [
-        ['readingSurface', '阅读护眼玻璃', s.readingSurface !== false],
+        ...(s.appearanceEnabled !== false ? [['readingSurface', '阅读护眼玻璃', s.readingSurface !== false]] : []),
         ['autoChinese', '中文界面', s.autoChinese !== false],
         ['geminiModelPicker', '星尘模型滑条', s.geminiModelPicker !== false],
+        ['showLiveThoughtChain', '实时思维链', s.showLiveThoughtChain !== false],
       ];
       for (const [k, label, on] of toggles) {
         const p = document.createElement('button');
@@ -2599,7 +3006,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         checks.appendChild(p);
       }
       const pxSnap = telemetry?.proxy;
-      if (pxSnap) {
+      if (pxSnap && s.noTunModuleEnabled !== false) {
         const pxPill = document.createElement('button');
         pxPill.type = 'button';
         const pxLive = Boolean(pxSnap.running?.injected);
@@ -2663,7 +3070,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       }
       // Compact No-TUN Proxy Bridge card inside Quick Studio Usage tab
       const px = telemetry?.proxy;
-      if (px) {
+      if (px && s.noTunModuleEnabled !== false) {
         const pxBox = document.createElement('div');
         pxBox.style.cssText = 'margin-top:8px;padding:8px 10px;border-radius:11px;background:' + (dark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.038)') + ';border:1px solid ' + (dark ? 'rgba(255,255,255,0.1)' : 'rgba(15,23,42,0.08)') + ';';
         const pxRunning = Boolean(px.running?.injected);
@@ -2671,7 +3078,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         const pxUrl = px.running?.proxyUrl || px.effectiveProxy?.url || '未检测到代理';
         const stBadgeColor = pxRunning ? (dark ? '#6ee7b7' : '#047857') : pxEnabled ? (dark ? '#fcd34d' : '#b45309') : (dark ? '#94a3b8' : '#64748b');
         const stBadgeTxt = pxRunning ? '✓ 已免 TUN' : pxEnabled ? '待重启生效' : '未启用';
-        const supportsDesk = px.platform === 'win32' || px.platform === 'darwin';
+        const supportsDesk = px.platform === 'win32' || px.platform === 'darwin' || px.platform === 'linux';
         const deskName = px.desktopShortcutName || 'Antigravity (免 TUN)';
         pxBox.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
           <span style="font-size:11px;font-weight:700;">🌐 免 TUN 代理</span>
@@ -2713,7 +3120,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         }
         if (supportsDesk) {
           const smOn = Boolean(px.startMenuShortcutEnabled ?? settings.noTunStartMenuShortcut);
-          const smLbl = px.platform === 'darwin' ? '应用程序' : '开始菜单';
+          const smLbl = px.platform === 'darwin' ? '应用程序' : px.platform === 'linux' ? '应用菜单' : '开始菜单';
           const btnSm = document.createElement('button');
           btnSm.type = 'button';
           btnSm.className = 'auto-switch' + (smOn ? ' on' : '');
@@ -2920,6 +3327,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         .spark { font-size: 10.5px; background: linear-gradient(135deg,#3b82f6,#8b5cf6); -webkit-background-clip: text; -webkit-text-fill-color: transparent; font-weight: 700; }
         .sep { opacity:0.32; }
         .muted { color:${dark ? '#94a3b8' : '#64748b'}; }
+        .spd { font-weight:700; font-variant-numeric:tabular-nums; color:${(ctx?.speedTokPerSec || 0) >= 60 ? (dark ? '#34d399' : '#059669') : (ctx?.speedTokPerSec || 0) >= 30 ? (dark ? '#38bdf8' : '#0284c7') : (ctx?.speedTokPerSec || 0) >= 15 ? (dark ? '#fbbf24' : '#d97706') : (dark ? '#fb7185' : '#e11d48')}; }
         .rst { display:inline-flex; align-items:center; gap:2.5px; color:${dark ? '#7dd3fc' : '#0369a1'}; font-weight:600; font-size:11px; }
       </style>
       <div class="wrap">
@@ -2931,7 +3339,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           </svg>
           <span>${pct}%</span>
           ${!useCompact ? `<span class="muted">${fmtTok(ctx?.usedContext || 0)}</span>` : ''}
-          ${!useCompact && ctx?.speedTokPerSec ? `<span class="sep">·</span><span class="muted">${ctx.speedTokPerSec} t/s</span>` : ''}
+          ${!useCompact && ctx?.speedTokPerSec ? `<span class="sep">·</span><span class="spd">⚡ ${ctx.speedTokPerSec} t/s</span>` : ''}
           ${!useCompact && settings.showQuotaInFooter !== false && quotaPct !== null ? `<span class="sep">·</span><span>额度 ${quotaPct}%</span>` : ''}
           ${settings.showQuotaInFooter !== false && resetShort ? `<span class="sep">·</span><span class="rst">↻ ${escHtml(resetShort)}</span>` : ''}
         </button>
@@ -3019,7 +3427,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   const resolveFileFromTarget = rawTarget => {
     const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
     if (!(target instanceof Element)) return '';
-    if (target.closest('#agy-beautify-menu-host, #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay, #agy-beautify-monitor-nav, #agy-beautify-sidebar-dock')) return '';
+    if (target.closest('#agy-beautify-menu-host, #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay, #agy-beautify-monitor-nav, #agy-beautify-sidebar-dock, .agy-thought-stream-host')) return '';
     const inInputBox = target.closest('[data-testid="agent-input-box"]');
     if (inInputBox && !target.closest('[data-uri]')) return '';
 
@@ -3159,7 +3567,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   };
 
   const onContextMenu = ev => {
-    if (disposed || settings.revealEnabled === false || ev.defaultPrevented) return;
+    if (disposed || isFreshHold() || settings.revealEnabled === false || ev.defaultPrevented) return;
     const raw = resolveFileFromTarget(ev.target);
     if (!raw) return;
     ev.preventDefault();
@@ -3263,7 +3671,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   let monitorNavBtn = null;
   let monitorOverlayHost = null;
   let monitorOpen = false;
-  let monitorTab = 'overview'; // 'overview' | 'insights' | 'sessions'
+  let monitorTab = 'overview'; // 'overview' | 'logs' | 'insights' | 'sessions'
   let monitorPeriod = 'all'; // 'all' | 'month' | 'week' | 'today'
   let monitorChartMode = 'usd'; // 'usd' | 'tokens'
   let monitorOverviewDonut = 'tokens'; // 'tokens' | 'time'
@@ -3273,6 +3681,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
   let monitorSearch = '';
   let monitorWorkspace = 'all';
   let monitorSort = 'cost'; // 'cost' | 'tokens' | 'recent' | 'context'
+  let monitorLogSearch = '';
+  let monitorLogModel = 'all';
+  let monitorLogSort = 'time'; // 'time' | 'cost' | 'ttft' | 'speed'
+  let monitorLogLimit = 50;
 
   const closeMonitorOverlay = () => {
     monitorOpen = false;
@@ -3346,8 +3758,8 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     }
 
     const shadow = monitorOverlayHost.shadowRoot;
-    // Skip re-render while user is typing in session search box unless explicitly forced
-    if (!force && !firstMount && shadow.activeElement?.id === 'monSearch') return;
+    // Skip re-render while user is typing in search box unless explicitly forced
+    if (!force && !firstMount && (shadow.activeElement?.id === 'monSearch' || shadow.activeElement?.id === 'monLogSearch')) return;
 
     const dark = isDarkTheme();
     const glassStyle = settings.glassStyle || 'liquid';
@@ -3359,7 +3771,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const nextSig = JSON.stringify([
       themeKey, monitorTab, monitorPeriod, monitorChartMode, monitorOverviewDonut,
       monitorHeatMode, monitorCol3Mode, monitorWorkspace, monitorSort,
-      dash?.updatedAt || 0, dash?.totals?.[monitorPeriod]?.tokens || 0, quotas.length,
+      monitorLogModel, monitorLogSort, monitorLogLimit,
+      dash?.updatedAt || 0, dash?.totals?.[monitorPeriod]?.tokens || 0,
+      Array.isArray(dash?.recentRequests) ? dash.recentRequests.length : 0,
+      quotas.length,
       telemetry?.update?.status || '', telemetry?.update?.latestVersion || '',
     ]);
     if (!force && !firstMount && nextSig === monitorRenderSig) return;
@@ -3368,7 +3783,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const totals = dash?.totals || {};
     const b = totals[monitorPeriod] || totals.all || {
       tokens: 0, requests: 0, cached: 0, uncached: 0, output: 0, think: 0, reply: 0,
-      costUsd: 0, savedUsd: 0, inputUsd: 0, cachedUsd: 0, outputUsd: 0, avgSpeed: null,
+      costUsd: 0, savedUsd: 0, inputUsd: 0, cachedUsd: 0, outputUsd: 0, avgSpeed: null, avgTtft: null, p95Ttft: null,
       toolCalls: 0, turns: 0, sessions: 0,
       timings: { waitSec: 0, thinkSec: 0, replySec: 0, toolSec: 0, totalSec: 0 },
       byModel: [], topTools: [], topCommands: [], topSkills: [],
@@ -3381,6 +3796,16 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const topSkills = Array.isArray(b.topSkills) ? b.topSkills : [];
     const byWorkspace = Array.isArray(dash?.byWorkspace) ? dash.byWorkspace : [];
     const allConvs = Array.isArray(dash?.conversations) ? dash.conversations : (Array.isArray(dash?.topConversations) ? dash.topConversations : []);
+    const allReqLogs = Array.isArray(dash?.recentRequests) ? dash.recentRequests : [];
+    const periodReqLogs = (() => {
+      if (monitorPeriod === 'all') return allReqLogs;
+      const nowMs = Date.now();
+      const dNow = new Date(nowMs);
+      const todayKeyStr = `${dNow.getFullYear()}-${String(dNow.getMonth() + 1).padStart(2, '0')}-${String(dNow.getDate()).padStart(2, '0')}`;
+      if (monitorPeriod === 'today') return allReqLogs.filter(r => r.dateKey === todayKeyStr);
+      const cutoff = monitorPeriod === 'week' ? (nowMs - 7 * 86400_000) : (nowMs - 30 * 86400_000);
+      return allReqLogs.filter(r => (r.atMs || 0) >= cutoff);
+    })();
     const timings = b.timings || { waitSec: 0, thinkSec: 0, replySec: 0, toolSec: 0, totalSec: 0 };
 
     const inputTotal = b.cached + b.uncached;
@@ -3654,6 +4079,94 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         margin-top: 12px; padding-top: 10px;
         border-top: 1px solid ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.08)'};
       }
+      /* Per-Request Call Log Table (Time, App, Provider, Model, Cost, In, Out, Cache, Speed, TTFT) */
+      .log-kpis {
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px; margin-bottom: 14px;
+      }
+      @media (max-width: 860px) { .log-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+      .log-kpi {
+        background: ${cardBg}; border: 1px solid ${borderCol};
+        border-radius: 15px; padding: 13px 15px;
+        box-shadow: ${dark ? '0 10px 26px rgba(0,0,0,0.28), inset 0 1px 0 ' + innerTop : '0 6px 18px rgba(15,23,42,0.06), inset 0 1px 0 ' + innerTop};
+      }
+      .log-kpi-top {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        font-size: 11.5px; font-weight: 600; color: ${textMuted}; margin-bottom: 6px;
+      }
+      .log-kpi-pill {
+        font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+        background: ${subCardBg}; color: ${textSub};
+        border: 1px solid ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.08)'};
+      }
+      .log-kpi-val {
+        font-size: 21px; font-weight: 800; color: ${textMain}; line-height: 1.2;
+        font-variant-numeric: tabular-nums;
+      }
+      .log-kpi-sub { font-size: 11px; color: ${textMuted}; margin-top: 4px; }
+      .log-card {
+        background: ${cardBg}; border: 1px solid ${borderCol};
+        border-radius: 16px; overflow: hidden;
+        box-shadow: ${dark ? '0 10px 28px rgba(0,0,0,0.28), inset 0 1px 0 ' + innerTop : '0 8px 22px rgba(15,23,42,0.06), inset 0 1px 0 ' + innerTop};
+      }
+      .log-table-wrap { width: 100%; overflow-x: auto; }
+      table.log-tbl {
+        width: 100%; border-collapse: collapse; min-width: 860px;
+        font-size: 12.5px; font-variant-numeric: tabular-nums;
+      }
+      table.log-tbl thead th {
+        text-align: left; font-size: 11.5px; font-weight: 600; color: ${textMuted};
+        padding: 11px 13px; white-space: nowrap;
+        background: ${dark ? 'rgba(255,255,255,0.035)' : 'rgba(15,23,42,0.03)'};
+        border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.09)'};
+        user-select: none;
+      }
+      table.log-tbl thead th.num, table.log-tbl tbody td.num { text-align: right; }
+      table.log-tbl tbody tr {
+        cursor: pointer; transition: background .12s ease;
+        border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.065)' : 'rgba(15,23,42,0.065)'};
+      }
+      table.log-tbl tbody tr:last-child { border-bottom: 0; }
+      table.log-tbl tbody tr:hover {
+        background: ${dark ? 'rgba(255,255,255,0.045)' : 'rgba(79,70,229,0.048)'};
+      }
+      table.log-tbl tbody td {
+        padding: 11px 13px; white-space: nowrap; color: ${textMain}; vertical-align: middle;
+      }
+      .log-time { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; color: ${textSub}; font-size: 12px; }
+      .log-app { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: ${textMain}; }
+      .log-app-ic {
+        width: 17px; height: 17px; border-radius: 5px; display: inline-grid; place-items: center;
+        background: linear-gradient(135deg, rgba(59,130,246,0.22), rgba(139,92,246,0.26));
+        border: 1px solid ${dark ? 'rgba(129,140,248,0.34)' : 'rgba(99,102,241,0.26)'};
+        color: ${dark ? '#a5b4fc' : '#4f46e5'}; font-size: 10.5px; line-height: 1; flex-shrink: 0;
+      }
+      .log-prov { color: ${textSub}; font-size: 12px; }
+      .log-model {
+        font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+        font-size: 12px; color: ${textMain}; max-width: 210px;
+        overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom;
+      }
+      .log-cost { font-weight: 700; color: ${textMain}; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+      .log-num { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; color: ${textSub}; }
+      .log-spd { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 700; color: ${textMain}; }
+      .log-spd .u { font-weight: 500; font-size: 11px; color: ${textMuted}; margin-left: 2px; }
+      .log-ttft { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 600; color: ${textMain}; }
+      .log-ttft.fast { color: ${dark ? '#4ade80' : '#15803d'}; }
+      .log-ttft.slow { color: ${dark ? '#fbbf24' : '#b45309'}; }
+      .th-q {
+        display: inline-grid; place-items: center; width: 14px; height: 14px; margin-left: 4px;
+        border-radius: 50%; border: 1px solid ${textMuted}; color: ${textMuted};
+        font-size: 9.5px; font-weight: 700; line-height: 1; cursor: help; vertical-align: -1px;
+        opacity: 0.78;
+      }
+      .th-q:hover { opacity: 1; color: ${textMain}; border-color: ${textMain}; }
+      .log-foot {
+        display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        padding: 10px 14px; border-top: 1px solid ${dark ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.07)'};
+        background: ${dark ? 'rgba(255,255,255,0.02)' : 'rgba(15,23,42,0.02)'};
+        font-size: 11.5px; color: ${textMuted};
+      }
     `;
     }
 
@@ -3698,6 +4211,86 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
             </div>
           `).join('')}
         </div>
+      </div>
+    `;
+
+    // Shared formatters for the per-request Call Log table (matches Time / App / Provider / Model / Cost / In / Out / Cache / Speed / TTFT)
+    const nowDateObj = new Date();
+    const todayDatePrefix = `${nowDateObj.getFullYear()}-${String(nowDateObj.getMonth() + 1).padStart(2, '0')}-${String(nowDateObj.getDate()).padStart(2, '0')}`;
+    const fmtReqTime = ms => {
+      if (!ms) return '—';
+      const d = new Date(ms);
+      const pad = n => String(n).padStart(2, '0');
+      const hhmmss = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      const dk = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      return dk === todayDatePrefix ? hhmmss : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmmss}`;
+    };
+    const fmtReqFullTime = ms => {
+      if (!ms) return '';
+      const d = new Date(ms);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    };
+    const fmtReqNum = n => {
+      const v = Math.max(0, Math.round(Number(n) || 0));
+      return v < 10_000 ? v.toLocaleString('en-US') : fmtTok(v);
+    };
+    const fmtReqCost = v => '$' + (Number(v) || 0).toFixed(4);
+    const buildRequestRowsHtml = rows => {
+      if (!rows.length) {
+        return `<tr><td colspan="10" style="text-align:center;color:${textMuted};padding:28px 12px;">该时段暂无模型调用记录</td></tr>`;
+      }
+      return rows.map(r => {
+        const hitBase = (r.cachedIn || 0) + (r.uncachedIn || 0);
+        const hitPct = hitBase > 0 ? Math.round((r.cachedIn / hitBase) * 100) : 0;
+        const spdHtml = typeof r.speed === 'number' && r.speed > 0
+          ? `<span class="log-spd">≈${Math.round(r.speed)}<span class="u">tok/s</span></span>`
+          : `<span class="log-num">—</span>`;
+        const ttftCls = typeof r.ttft === 'number'
+          ? (r.ttft <= 3 ? ' fast' : r.ttft >= 20 ? ' slow' : '')
+          : '';
+        const ttftHtml = typeof r.ttft === 'number'
+          ? `<span class="log-ttft${ttftCls}">≈${r.ttft.toFixed(1)}s</span>`
+          : `<span class="log-num">—</span>`;
+        const rowTip = `${fmtReqFullTime(r.atMs)} · ${r.convTitle || r.convId} (${r.workspace || '全局对话'})\n点击跳转到该会话`;
+        const outTip = `总输出 ${fmtReqNum(r.totalOut)}（思考 ${fmtReqNum(r.thinkTokens)} + 回复 ${fmtReqNum(r.replyTokens)}）`;
+        const cacheTip = `缓存命中 ${fmtReqNum(r.cachedIn)}（命中率 ${hitPct}% · 节省 ${fmtReqCost(r.savedUsd)}）`;
+        const spdTip = typeof r.streaming === 'number' && typeof r.ttft === 'number'
+          ? `输出 ${r.totalOut} tok ÷ 总耗时 ${(r.ttft + r.streaming).toFixed(1)}s（首字 ${r.ttft.toFixed(1)}s + 流式 ${r.streaming.toFixed(1)}s）`
+          : '输出 Token ÷ 生成总耗时';
+        return `<tr data-cid="${escHtml(r.convId || '')}" title="${escHtml(rowTip)}">
+          <td class="log-time">${escHtml(fmtReqTime(r.atMs))}</td>
+          <td><span class="log-app"><span class="log-app-ic">✦</span><span>${escHtml(r.app || 'Antigravity')}</span></span></td>
+          <td class="log-prov">${escHtml(r.provider || '会话日志')}</td>
+          <td><span class="log-model" title="${escHtml(r.modelId || r.model)}">${escHtml(r.model || 'Unknown')}</span></td>
+          <td class="num log-cost">${fmtReqCost(r.costUsd)}</td>
+          <td class="num log-num">${fmtReqNum(r.uncachedIn)}</td>
+          <td class="num log-num" title="${escHtml(outTip)}">${fmtReqNum(r.totalOut)}</td>
+          <td class="num log-num" title="${escHtml(cacheTip)}">${fmtReqNum(r.cachedIn)}</td>
+          <td class="num" title="${escHtml(spdTip)}">${spdHtml}</td>
+          <td class="num" title="TTFT 首字响应耗时">${ttftHtml}</td>
+        </tr>`;
+      }).join('');
+    };
+    const buildRequestTableShell = (tbodyId, rowsHtml) => `
+      <div class="log-table-wrap">
+        <table class="log-tbl">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>应用</th>
+              <th>供应商</th>
+              <th>模型</th>
+              <th class="num">成本</th>
+              <th class="num">新增输入</th>
+              <th class="num">输出</th>
+              <th class="num">缓存命中</th>
+              <th class="num">速度<span class="th-q" title="估算生成速率：输出 Token ÷ (首字耗时 + 流式生成耗时)">?</span></th>
+              <th class="num">首字<span class="th-q" title="TTFT（Time To First Token）：从发出请求到收到首个响应 Token 的耗时">?</span></th>
+            </tr>
+          </thead>
+          <tbody${tbodyId ? ` id="${tbodyId}"` : ''}>${rowsHtml}</tbody>
+        </table>
       </div>
     `;
 
@@ -3888,6 +4481,68 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
             })()}
           </div>
         </div>
+
+        <div class="log-card" style="margin-top:14px;">
+          <div class="card-hd" style="padding:14px 16px 10px;margin-bottom:0;">
+            <h2>最近调用明细（时间 · 速度 · 首字）</h2>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="hd-meta">平均首字 ${b.avgTtft != null ? '≈' + b.avgTtft.toFixed(1) + 's' : '—'} · 均速 ${b.avgSpeed != null ? '≈' + Math.round(b.avgSpeed) + ' tok/s' : '—'}</span>
+              <button type="button" class="act-btn" id="monOpenAllLogs" style="padding:4px 10px;font-size:11px;">查看全部明细 →</button>
+            </div>
+          </div>
+          ${buildRequestTableShell('', buildRequestRowsHtml(periodReqLogs.slice(0, 6)))}
+        </div>
+      `;
+    } else if (monitorTab === 'logs') {
+      // Tab 2: Full Per-Request Call Log Explorer (Time / App / Provider / Model / Cost / In / Out / Cache / Speed / TTFT)
+      const logModels = [...new Set(periodReqLogs.map(r => r.modelFamily || r.model).filter(Boolean))].slice(0, 6);
+      bodyHtml = `
+        <div class="log-kpis">
+          <div class="log-kpi">
+            <div class="log-kpi-top"><span>本时段调用</span><span class="log-kpi-pill">${periodLabel}</span></div>
+            <div class="log-kpi-val">${b.requests.toLocaleString()} <span style="font-size:13px;font-weight:600;color:${textMuted};">次</span></div>
+            <div class="log-kpi-sub">明细保留最近 ${periodReqLogs.length} 条记录</div>
+          </div>
+          <div class="log-kpi">
+            <div class="log-kpi-top"><span>估算总成本</span><span class="log-kpi-pill">API 计价</span></div>
+            <div class="log-kpi-val" style="color:${dark ? '#34d399' : '#059669'};">${fmtUsd(b.costUsd)}</div>
+            <div class="log-kpi-sub">缓存命中累计省 ${fmtUsd(b.savedUsd)}</div>
+          </div>
+          <div class="log-kpi">
+            <div class="log-kpi-top"><span>平均输出速度</span><span class="log-kpi-pill">tok/s</span></div>
+            <div class="log-kpi-val">${b.avgSpeed != null ? '≈' + b.avgSpeed + ' <span style="font-size:12.5px;font-weight:600;color:' + textMuted + ';">tok/s</span>' : '—'}</div>
+            <div class="log-kpi-sub">输出总计 ${fmtTok(b.output)} tokens</div>
+          </div>
+          <div class="log-kpi">
+            <div class="log-kpi-top"><span>平均首字 (TTFT)</span><span class="log-kpi-pill">P95 ${b.p95Ttft != null ? b.p95Ttft.toFixed(1) + 's' : '—'}</span></div>
+            <div class="log-kpi-val">${b.avgTtft != null ? '≈' + b.avgTtft.toFixed(1) + 's' : '—'}</div>
+            <div class="log-kpi-sub">从发出请求到首个 Token 返回</div>
+          </div>
+        </div>
+
+        <div class="sess-toolbar">
+          <div class="sess-left">
+            <input id="monLogSearch" class="search-inp" type="text" placeholder="搜索模型、会话标题、项目或供应商..." value="${escHtml(monitorLogSearch)}" />
+            <div class="ws-pills" id="monLogModelPills">
+              <button type="button" data-lm="all" class="ws-pill ${monitorLogModel === 'all' ? 'on' : ''}">全部模型 ${periodReqLogs.length}</button>
+              ${logModels.map(m => {
+                const cnt = periodReqLogs.filter(r => (r.modelFamily || r.model) === m).length;
+                return `<button type="button" data-lm="${escHtml(m)}" class="ws-pill ${monitorLogModel === m ? 'on' : ''}">${escHtml(m)} ${cnt}</button>`;
+              }).join('')}
+            </div>
+          </div>
+          <div class="seg" id="monLogSort">
+            <button type="button" data-ls="time" class="${monitorLogSort === 'time' ? 'on' : ''}">最新时间</button>
+            <button type="button" data-ls="cost" class="${monitorLogSort === 'cost' ? 'on' : ''}">成本最高</button>
+            <button type="button" data-ls="ttft" class="${monitorLogSort === 'ttft' ? 'on' : ''}">首字最慢</button>
+            <button type="button" data-ls="speed" class="${monitorLogSort === 'speed' ? 'on' : ''}">速度最快</button>
+          </div>
+        </div>
+
+        <div class="log-card">
+          ${buildRequestTableShell('monLogTbody', '')}
+          <div class="log-foot" id="monLogFoot"></div>
+        </div>
       `;
     } else if (monitorTab === 'insights') {
       const toolColors = ['#38bdf8', '#818cf8', '#34d399', '#f59e0b', '#f472b6', '#2dd4bf', '#a78bfa', '#60a5fa', '#fb923c', '#94a3b8'];
@@ -4011,6 +4666,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         </div>
         <div class="nav-tabs" id="monTabs">
           <button type="button" data-t="overview" class="${monitorTab === 'overview' ? 'on' : ''}">总览</button>
+          <button type="button" data-t="logs" class="${monitorTab === 'logs' ? 'on' : ''}">调用明细 <span class="tab-cnt">${periodReqLogs.length}</span></button>
           <button type="button" data-t="insights" class="${monitorTab === 'insights' ? 'on' : ''}">工具与耗时</button>
           <button type="button" data-t="sessions" class="${monitorTab === 'sessions' ? 'on' : ''}">全部会话 <span class="tab-cnt">${allConvs.length}</span></button>
         </div>
@@ -4089,6 +4745,80 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           heatInfoEl.innerHTML = `<b>${d.date}</b> · 美元 <b>${fmtUsd(d.costUsd)}</b> · Token <b>${fmtTok(d.tokens)}</b> · ${d.requests} 次调用 · ${d.sessions} 个会话`;
         }
       };
+    }
+
+    // Bind Overview recent call log jump & row click
+    container.querySelector('#monOpenAllLogs')?.addEventListener('click', () => {
+      monitorTab = 'logs';
+      renderMonitorOverlay(true);
+    });
+    if (monitorTab === 'overview') {
+      for (const tr of container.querySelectorAll('table.log-tbl tbody tr[data-cid]')) {
+        if (tr.dataset.cid) tr.onclick = () => openConversationById(tr.dataset.cid);
+      }
+    }
+
+    // Bind Call Logs Tab (independent re-render keeps #monLogSearch focus intact!)
+    if (monitorTab === 'logs') {
+      const tbody = container.querySelector('#monLogTbody');
+      const foot = container.querySelector('#monLogFoot');
+      const renderLogRows = () => {
+        if (!tbody) return;
+        const q = monitorLogSearch.trim().toLowerCase();
+        const filtered = periodReqLogs.filter(r => {
+          if (monitorLogModel !== 'all' && (r.modelFamily || r.model) !== monitorLogModel) return false;
+          if (!q) return true;
+          return `${r.model} ${r.modelId} ${r.provider} ${r.app} ${r.convTitle} ${r.workspace}`.toLowerCase().includes(q);
+        });
+        const sorted = [...filtered].sort((a, b2) => {
+          if (monitorLogSort === 'cost') return (b2.costUsd || 0) - (a.costUsd || 0);
+          if (monitorLogSort === 'ttft') return (b2.ttft ?? -1) - (a.ttft ?? -1);
+          if (monitorLogSort === 'speed') return (b2.speed ?? -1) - (a.speed ?? -1);
+          return (b2.atMs - a.atMs) || ((b2.idx || 0) - (a.idx || 0));
+        });
+        const shown = sorted.slice(0, monitorLogLimit);
+        tbody.innerHTML = buildRequestRowsHtml(shown);
+        for (const tr of tbody.querySelectorAll('tr[data-cid]')) {
+          if (tr.dataset.cid) tr.onclick = () => openConversationById(tr.dataset.cid);
+        }
+        if (foot) {
+          const remain = Math.max(0, sorted.length - shown.length);
+          foot.innerHTML = `<span>已显示 ${shown.length} / ${sorted.length} 条调用明细（点击任意行可跳转至对应会话）</span>${
+            remain > 0
+              ? `<button type="button" class="act-btn" id="monLogMore" style="padding:4px 11px;font-size:11px;">加载更多（剩余 ${remain} 条）</button>`
+              : '<span>已展示全部匹配记录</span>'
+          }`;
+          foot.querySelector('#monLogMore')?.addEventListener('click', () => {
+            monitorLogLimit += 50;
+            renderLogRows();
+          });
+        }
+      };
+      renderLogRows();
+
+      const logSearchEl = container.querySelector('#monLogSearch');
+      if (logSearchEl) {
+        logSearchEl.oninput = () => {
+          monitorLogSearch = logSearchEl.value;
+          monitorLogLimit = 50;
+          renderLogRows();
+        };
+      }
+      for (const btn of container.querySelectorAll('#monLogModelPills button')) {
+        btn.onclick = () => {
+          monitorLogModel = btn.dataset.lm;
+          monitorLogLimit = 50;
+          for (const b2 of container.querySelectorAll('#monLogModelPills button')) b2.classList.toggle('on', b2 === btn);
+          renderLogRows();
+        };
+      }
+      for (const btn of container.querySelectorAll('#monLogSort button')) {
+        btn.onclick = () => {
+          monitorLogSort = btn.dataset.ls;
+          for (const b2 of container.querySelectorAll('#monLogSort button')) b2.classList.toggle('on', b2 === btn);
+          renderLogRows();
+        };
+      }
     }
 
     // Bind Insights Controls
@@ -4305,6 +5035,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const usedTok = ctx.usedContext || 0;
     const maxTok = ctx.maxContext || 200000;
     const compacted = Boolean(ctx.compacted);
+    const speed = typeof ctx.speedTokPerSec === 'number' && Number.isFinite(ctx.speedTokPerSec) && ctx.speedTokPerSec > 0
+      ? ctx.speedTokPerSec
+      : null;
+    const compactOn = settings.contextCompactEnabled !== false;
     const autoOn = Boolean(settings.autoCompactEnabled);
     const thresh = Math.round(Number(settings.autoCompactThreshold ?? 80));
     const quotas = Array.isArray(telemetry?.quotas) ? telemetry.quotas : [];
@@ -4325,9 +5059,19 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     const winSig = activeGroup
       ? activeGroup.windows.map(w => `${w.label}:${w.pct}:${fmtDockReset(w.resetTime)}`).join('|')
       : 'none';
-    const sig = `${dark}:${glassStyle}:${collapsed ? 1 : 0}:${pct}:${usedTok}:${maxTok}:${compacted ? 1 : 0}:${autoOn ? 1 : 0}:${thresh}:${oneShotCompactPending ? 1 : 0}:${activePoolIdx}:${quotaGroups.length}:${winSig}:${resetCompact}`;
+    const sig = `${dark}:${glassStyle}:${collapsed ? 1 : 0}:${compactOn ? 1 : 0}:${pct}:${usedTok}:${maxTok}:${compacted ? 1 : 0}:${speed ?? 'none'}:${autoOn ? 1 : 0}:${thresh}:${oneShotCompactPending ? 1 : 0}:${activePoolIdx}:${quotaGroups.length}:${winSig}:${resetCompact}`;
     if (!force && sig === lastDockSig) return;
     lastDockSig = sig;
+
+    const spdTone = speed === null
+      ? { fg: dark ? '#94a3b8' : '#64748b', bg: dark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.06)', bd: dark ? 'rgba(148,163,184,0.22)' : 'rgba(15,23,42,0.12)', glow: 'none', tag: '待测' }
+      : speed >= 60
+        ? { fg: dark ? '#34d399' : '#047857', bg: dark ? 'rgba(16,185,129,0.20)' : 'rgba(16,185,129,0.14)', bd: dark ? 'rgba(52,211,153,0.52)' : 'rgba(5,150,105,0.38)', glow: dark ? '0 0 12px rgba(52,211,153,0.24)' : 'none', tag: '极速' }
+        : speed >= 30
+          ? { fg: dark ? '#38bdf8' : '#0369a1', bg: dark ? 'rgba(56,189,248,0.18)' : 'rgba(2,132,199,0.12)', bd: dark ? 'rgba(56,189,248,0.48)' : 'rgba(2,132,199,0.34)', glow: dark ? '0 0 12px rgba(56,189,248,0.22)' : 'none', tag: '流畅' }
+          : speed >= 15
+            ? { fg: dark ? '#fbbf24' : '#b45309', bg: dark ? 'rgba(245,158,11,0.20)' : 'rgba(245,158,11,0.14)', bd: dark ? 'rgba(251,191,36,0.50)' : 'rgba(217,119,6,0.36)', glow: dark ? '0 0 10px rgba(251,191,36,0.20)' : 'none', tag: '平稳' }
+            : { fg: dark ? '#fb7185' : '#be123c', bg: dark ? 'rgba(244,63,94,0.20)' : 'rgba(244,63,94,0.13)', bd: dark ? 'rgba(251,113,133,0.48)' : 'rgba(225,29,72,0.34)', glow: 'none', tag: '偏慢' };
 
     const cardBg = isSolid
       ? (dark ? '#151c2e' : '#ffffff')
@@ -4443,6 +5187,28 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
           transition: filter .12s ease;
         }
         .btn-auto:hover { filter: brightness(1.1); }
+        .spd-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          margin-top: 7px; padding: 5px 8px; border-radius: 9px;
+          background: ${spdTone.bg};
+          border: 1px solid ${spdTone.bd};
+          box-shadow: ${spdTone.glow};
+        }
+        .spd-lbl {
+          display: inline-flex; align-items: center; gap: 4px;
+          font-size: 10.5px; font-weight: 700; color: ${textSub}; white-space: nowrap;
+        }
+        .spd-val {
+          display: inline-flex; align-items: baseline; gap: 3px;
+          font-size: 12.5px; font-weight: 800; letter-spacing: -0.2px;
+          font-variant-numeric: tabular-nums; color: ${spdTone.fg}; white-space: nowrap;
+        }
+        .spd-unit { font-size: 9.5px; font-weight: 700; opacity: 0.88; }
+        .mini-spd {
+          font-size: 10px; font-weight: 800; font-variant-numeric: tabular-nums;
+          padding: 2px 5px; border-radius: 6px; white-space: nowrap;
+          color: ${spdTone.fg}; background: ${spdTone.bg}; border: 1px solid ${spdTone.bd};
+        }
         .div { height: 1px; background: ${divCol}; margin: 8px 0 7px; }
         .q-tabs {
           display: inline-flex; padding: 1.5px; border-radius: 7px;
@@ -4496,17 +5262,19 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       shadow.innerHTML = `${baseStyle}
         <div class="dock">
           <div class="mini-row">
-            <button type="button" class="mini-cmp" id="dkMiniCmp" title="当前上下文 ${pct}% (${fmtTok(usedTok)} / ${fmtTok(maxTok)})，点击立即压缩">
+            ${compactOn ? `<button type="button" class="mini-cmp" id="dkMiniCmp" title="当前上下文 ${pct}% (${fmtTok(usedTok)} / ${fmtTok(maxTok)})，点击立即压缩">
               ⚡ ${oneShotCompactPending ? '已预约' : `${pct}%`}
-            </button>
-            <button type="button" class="mini-rst" id="dkMiniExp" title="点击展开配额重置与上下文压缩卡片">
-              ${resetCompact ? `↻ ${escHtml(resetCompact)}` : '配额重置'}
+            </button>` : ''}
+            ${speed !== null ? `<span class="mini-spd" title="最近生成速率 ${speed} tok/s">${speed} t/s</span>` : ''}
+            <button type="button" class="mini-rst" id="dkMiniExp" title="点击展开配额重置、生成速率与状态卡片">
+              ${resetCompact ? `↻ ${escHtml(resetCompact)}` : '配额'}
             </button>
             <button type="button" class="fold-btn" id="dkFold" title="展开面板">▴</button>
           </div>
         </div>
       `;
-      shadow.getElementById('dkMiniCmp').onclick = () => void triggerCompactContext({ auto: false });
+      const miniCmp = shadow.getElementById('dkMiniCmp');
+      if (miniCmp) miniCmp.onclick = () => void triggerCompactContext({ auto: false });
       const expand = () => pushDockSetting({ sidebarDockCollapsed: false });
       shadow.getElementById('dkMiniExp').onclick = expand;
       shadow.getElementById('dkFold').onclick = expand;
@@ -4546,6 +5314,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
             <button type="button" class="fold-btn" id="dkFold" title="收起左下角面板">▾</button>
           </div>
         </div>
+        ${compactOn ? `
         <div class="meter-wrap" title="拖动圆点调整自动压缩阈值（40%–95%）">
           <div class="track"><div class="fill" id="dkCtxFill" style="width:${pct}%;background:${ctxFillCol};"></div></div>
           <div class="marker" id="dkMarker" style="left:${thresh}%;"></div>
@@ -4554,6 +5323,13 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         <div class="acts">
           <button type="button" class="btn-cmp" id="dkCompactBtn">${oneShotCompactPending ? '⏳ 已预约压缩' : '⚡ 立即压缩'}</button>
           <button type="button" class="btn-auto" id="dkAutoBtn" title="${autoOn ? `上下文 > ${thresh}% 时对话结束自动压缩（点击关闭）` : `点击开启自动压缩（阈值 ${thresh}%）`}">${autoOn ? `自动 ${thresh}%` : '自动：关'}</button>
+        </div>` : ''}
+        <div class="spd-row" title="${speed !== null ? `最近回复输出速率：${speed} tok/s（${spdTone.tag}）${ctx.modelName ? ' · 模型：' + ctx.modelName : ''}` : '等待本会话产生回复后自动显示输出速率'}">
+          <span class="spd-lbl">
+            <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="${spdTone.fg}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span>输出速率</span>
+          </span>
+          <span class="spd-val">${speed !== null ? `${speed}` : '—'}<span class="spd-unit">tok/s</span></span>
         </div>
         <div class="div"></div>
         <div class="hd">
@@ -4568,8 +5344,10 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     `;
 
     shadow.getElementById('dkFold').onclick = () => pushDockSetting({ sidebarDockCollapsed: true });
-    shadow.getElementById('dkCompactBtn').onclick = () => void triggerCompactContext({ auto: false });
-    shadow.getElementById('dkAutoBtn').onclick = () => pushDockSetting({ autoCompactEnabled: !autoOn });
+    const cmpBtn = shadow.getElementById('dkCompactBtn');
+    if (cmpBtn) cmpBtn.onclick = () => void triggerCompactContext({ auto: false });
+    const autoBtnInit = shadow.getElementById('dkAutoBtn');
+    if (autoBtnInit) autoBtnInit.onclick = () => pushDockSetting({ autoCompactEnabled: !autoOn });
 
     for (const tabBtn of shadow.querySelectorAll('.q-tab[data-pidx]')) {
       tabBtn.onclick = () => {
@@ -5339,29 +6117,1158 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
     }
   };
 
+  // ---------------- Module 11: Live Chain-of-Thought & Step Heartbeat Ticker ----------------
+  let thoughtHost = null;
+  let thoughtSig = '';
+  let thoughtExpanded = false;
+  let domWorkingSinceMs = 0;
+
+  const disposeThoughtStream = () => {
+    thoughtHost?.remove();
+    thoughtHost = null;
+    thoughtSig = '';
+    domWorkingSinceMs = 0;
+  };
+
+  const findActiveWorkingTurn = () => {
+    const responses = [...document.querySelectorAll('[data-testid="agent-response"]')];
+    if (!responses.length) return { el: null, domWorking: false };
+    for (let i = responses.length - 1; i >= 0; i--) {
+      const r = responses[i];
+      const sr = (r.querySelector('h6.sr-only')?.textContent || '').trim();
+      if (/working|正在工作/i.test(sr)) return { el: r, domWorking: true };
+    }
+    return { el: responses[responses.length - 1], domWorking: false };
+  };
+
+  const fmtSecShort = sec => {
+    const s = Math.max(0, Math.floor(sec || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  };
+
+  const syncLiveThoughtChain = () => {
+    if (disposed || settings.showLiveThoughtChain === false) {
+      disposeThoughtStream();
+      return;
+    }
+    const act = telemetry?.context?.activity || null;
+    const { el: turnEl, domWorking } = findActiveWorkingTurn();
+    const isWorking = Boolean(domWorking || act?.running);
+    if (!isWorking || !turnEl || !turnEl.isConnected) {
+      disposeThoughtStream();
+      return;
+    }
+
+    const now = Date.now();
+    if (!domWorkingSinceMs) domWorkingSinceMs = act?.startedAtMs || now;
+    const startedMs = act?.startedAtMs && act.startedAtMs > 0 ? act.startedAtMs : domWorkingSinceMs;
+    const elapsedSec = Math.max(0, Math.floor((now - startedMs) / 1000));
+    const lastActMs = act?.lastActivityMs && act.lastActivityMs > 0 ? act.lastActivityMs : now;
+    const idleSec = Math.max(0, Math.floor((now - lastActMs) / 1000));
+
+    const dark = isDarkTheme();
+    const glassStyle = settings.glassStyle || 'liquid';
+    const isSolid = glassStyle === 'solid';
+    const phase = act?.phase && act.phase !== 'idle' ? act.phase : 'thinking';
+    const domFocusTxt = (turnEl.querySelector('[data-testid="tool-group-collapsible"]')?.textContent || '')
+      .replace(/\d+\s*[ms](?:\s*\d+\s*s)?\s*$/i, '')
+      .trim();
+
+    let phaseTitle = '正在深度思考推理';
+    let phaseIcon = '✦';
+    if (phase === 'tool' && act?.activeTool?.label) {
+      phaseTitle = `正在执行：${act.activeTool.label}`;
+      phaseIcon = act.activeTool.icon || '⚡';
+    } else if (phase === 'responding') {
+      phaseTitle = '正在流式生成回复';
+      phaseIcon = '✍';
+    } else if (phase === 'connecting') {
+      phaseTitle = '正在连接模型并构建思维链';
+      phaseIcon = '⏳';
+    } else if (domFocusTxt && domFocusTxt.length > 2 && domFocusTxt.length < 100) {
+      phaseTitle = domFocusTxt;
+      phaseIcon = '✦';
+    }
+
+    const rawThought = String(act?.thoughtText || '').trim();
+    const displayThought = rawThought
+      || (domFocusTxt ? `当前焦点：${domFocusTxt}` : '模型正在后台分析上下文并规划下一步操作，连接正常，请放心等待...');
+    const isLongThought = displayThought.length > 175;
+    const shownThought = (!thoughtExpanded && isLongThought) ? (displayThought.slice(0, 175) + '…') : displayThought;
+    const steps = Array.isArray(act?.recentSteps) ? act.recentSteps.slice(-4) : [];
+    const heartbeatOk = idleSec < 45;
+    const heartbeatTxt = idleSec <= 4
+      ? '连接正常 · 刚刚活跃'
+      : heartbeatOk
+        ? `连接正常 · ${idleSec}s 前活跃`
+        : `深度推理中 · ${idleSec}s`;
+
+    const sig = `${dark}:${glassStyle}:${phaseTitle}:${shownThought}:${thoughtExpanded ? 1 : 0}:${elapsedSec}:${heartbeatTxt}:${steps.map(s => s.idx + ':' + s.status + ':' + s.label).join('|')}`;
+    if (!thoughtHost || !thoughtHost.isConnected || thoughtHost.parentElement !== turnEl) {
+      thoughtHost?.remove();
+      thoughtHost = document.createElement('div');
+      thoughtHost.className = 'agy-thought-stream-host';
+      thoughtHost.style.cssText = 'display:block;width:100%;max-width:100%;margin:8px 0 4px;box-sizing:border-box;';
+      thoughtHost.attachShadow({ mode: 'open' });
+      turnEl.appendChild(thoughtHost);
+      thoughtSig = '';
+    }
+    if (sig === thoughtSig) return;
+    thoughtSig = sig;
+
+    const cardBg = isSolid
+      ? (dark ? '#141c2f' : '#f8fafc')
+      : dark
+        ? 'linear-gradient(145deg, rgba(16,25,44,0.78), rgba(11,18,34,0.68))'
+        : 'linear-gradient(145deg, rgba(255,255,255,0.88), rgba(240,247,255,0.78))';
+    const cardBd = dark ? 'rgba(56,189,248,0.34)' : 'rgba(2,132,199,0.28)';
+    const textMain = dark ? '#e2e8f0' : '#0f172a';
+    const textSub = dark ? '#cbd5e1' : '#334155';
+    const accent = dark ? '#38bdf8' : '#0284c7';
+    const okCol = dark ? '#34d399' : '#059669';
+    const warnCol = dark ? '#fbbf24' : '#d97706';
+    const dotCol = heartbeatOk ? okCol : warnCol;
+
+    const stepsHtml = steps.length
+      ? `<div class="st-list">${steps.map(st => {
+          const runCls = st.status === 'running' ? ' run' : '';
+          const mark = st.status === 'running' ? '<span class="spin">◌</span>' : '<span class="chk">✓</span>';
+          return `<div class="st-item${runCls}">${mark}<span class="st-ic">${escHtml(st.icon || '•')}</span><span class="st-txt">${escHtml(st.label || '')}</span></div>`;
+        }).join('')}</div>`
+      : '';
+
+    const shadow = thoughtHost.shadowRoot;
+    shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; }
+        @keyframes agyPulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.45); opacity: 0.45; } }
+        @keyframes agySpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        .card {
+          width: 100%; border-radius: 13px; padding: 10px 12px;
+          font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+          background: ${cardBg};
+          border: 1px solid ${cardBd};
+          color: ${textMain};
+          box-shadow: ${dark ? '0 8px 24px rgba(0,0,0,0.32), inset 0 1px 0 rgba(255,255,255,0.12)' : '0 6px 20px rgba(15,23,42,0.07), inset 0 1px 0 rgba(255,255,255,0.94)'};
+          ${isSolid ? '' : 'backdrop-filter: blur(16px) saturate(165%);'}
+        }
+        .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+        .top-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+        .pulse-wrap { position: relative; width: 9px; height: 9px; flex-shrink: 0; }
+        .pulse-ring {
+          position: absolute; inset: 0; border-radius: 50%; background: ${dotCol};
+          animation: agyPulse 1.6s ease-in-out infinite;
+        }
+        .pulse-core { position: absolute; inset: 1.5px; border-radius: 50%; background: ${dotCol}; }
+        .phase {
+          font-size: 12px; font-weight: 700; color: ${accent};
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .top-r { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+        .hb-pill {
+          font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+          padding: 2px 7px; border-radius: 999px;
+          color: ${dotCol};
+          background: ${heartbeatOk ? (dark ? 'rgba(16,185,129,0.15)' : 'rgba(16,185,129,0.11)') : (dark ? 'rgba(245,158,11,0.16)' : 'rgba(245,158,11,0.12)')};
+          border: 1px solid ${heartbeatOk ? (dark ? 'rgba(52,211,153,0.35)' : 'rgba(5,150,105,0.28)') : (dark ? 'rgba(251,191,36,0.35)' : 'rgba(217,119,6,0.28)')};
+        }
+        .elap { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: ${textSub}; }
+        .t-box {
+          display: flex; align-items: flex-start; gap: 8px; margin-top: 8px;
+          padding: 7px 9px; border-radius: 10px;
+          background: ${dark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.038)'};
+          border: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)'};
+        }
+        .t-star {
+          flex-shrink: 0; width: 20px; height: 20px; border-radius: 7px;
+          display: grid; place-items: center; font-size: 11px; font-weight: 800;
+          color: ${accent}; background: ${dark ? 'rgba(56,189,248,0.14)' : 'rgba(2,132,199,0.1)'};
+          border: 1px solid ${dark ? 'rgba(56,189,248,0.28)' : 'rgba(2,132,199,0.22)'};
+        }
+        .t-body { flex: 1; min-width: 0; font-size: 12px; line-height: 1.55; color: ${textSub}; white-space: pre-wrap; word-break: break-word; }
+        .st-list { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; }
+        .st-item {
+          display: flex; align-items: center; gap: 6px; font-size: 11.5px; line-height: 1.35;
+          color: ${dark ? '#67e8f9' : '#0369a1'};
+        }
+        .st-item.run { color: ${dark ? '#7dd3fc' : '#1d4ed8'}; font-weight: 700; }
+        .chk { color: ${okCol}; font-weight: 800; flex-shrink: 0; }
+        .spin { display: inline-block; color: ${accent}; font-weight: 800; flex-shrink: 0; animation: agySpin 1.1s linear infinite; }
+        .st-ic { flex-shrink: 0; opacity: 0.9; }
+        .st-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+        .lk {
+          border: 0; background: transparent; padding: 1px 4px; border-radius: 5px;
+          font-size: 10.5px; font-weight: 600; color: ${accent}; cursor: pointer;
+        }
+        .lk:hover { background: ${dark ? 'rgba(56,189,248,0.14)' : 'rgba(2,132,199,0.1)'}; }
+      </style>
+      <div class="card">
+        <div class="top">
+          <div class="top-l">
+            <span class="pulse-wrap"><span class="pulse-ring"></span><span class="pulse-core"></span></span>
+            <span class="phase">${escHtml(phaseIcon)} ${escHtml(phaseTitle)}</span>
+          </div>
+          <div class="top-r">
+            <span class="elap">⏱ ${fmtSecShort(elapsedSec)}</span>
+            <span class="hb-pill">● ${escHtml(heartbeatTxt)}</span>
+          </div>
+        </div>
+        <div class="t-box">
+          <span class="t-star">✦</span>
+          <div class="t-body">${escHtml(shownThought)}</div>
+        </div>
+        ${stepsHtml}
+        <div class="foot">
+          ${isLongThought ? `<button type="button" class="lk" id="thToggle">${thoughtExpanded ? '收起思维链 ▴' : '展开完整思维链 ▾'}</button>` : ''}
+          <button type="button" class="lk" id="thNative">查看原生步骤 ›</button>
+        </div>
+      </div>
+    `;
+
+    shadow.getElementById('thToggle')?.addEventListener('click', () => {
+      thoughtExpanded = !thoughtExpanded;
+      thoughtSig = '';
+      syncLiveThoughtChain();
+    });
+    shadow.getElementById('thNative')?.addEventListener('click', () => {
+      const btn = turnEl.querySelector('[data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"]');
+      btn?.click?.();
+    });
+  };
+
+  // ---------------- Module 12: Live DOM Conflict Probe + Welcome / DIY Module & Conflict Wizard ----------------
+  let modulesCatalog = [];
+  let moduleProfiles = [];
+  let targetOnboardingVersion = 1;
+  let wizardHost = null;
+  let wizardStep = 1; // 1 = Welcome & Intro, 2 = 12-Module DIY Checkboxes, 3 = Plugin Conflict Detection Report
+  let wizardIsOnboarding = false;
+  let wizardDraft = null; // { [settingKey]: boolean }
+  let wizardScanning = false;
+  let wizardAutoTriggered = false;
+  let liveDomProbeSent = false;
+  let wizardOpenTimer = null;
+
+  const probeLiveDomConflicts = () => {
+    const foreignThemeStyles = [];
+    try {
+      for (const st of document.querySelectorAll('style')) {
+        if (st.id && st.id.startsWith('agy-beautify')) continue;
+        if (st.hasAttribute('data-vite-dev-id')) continue;
+        const txt = st.textContent || '';
+        if (!txt || txt.length > 140000) continue;
+        const hitsTheme = /(agy-shell|conversation-view|--background)[\s\S]{0,600}(backdrop-filter|background-image|url\(|wallpaper|glass)/i.test(txt)
+          || /(backdrop-filter|wallpaper|motion-theme)[\s\S]{0,600}(agy-shell|conversation-view|--background)/i.test(txt);
+        if (hitsTheme) {
+          foreignThemeStyles.push(st.id || `inline-style(${txt.length}B)`);
+          if (foreignThemeStyles.length >= 5) break;
+        }
+      }
+    } catch {}
+
+    const foreignGlobals = [];
+    try {
+      for (const k of Object.keys(globalThis)) {
+        if (!/^__(agy|antigravity)/i.test(k)) continue;
+        if (k === '__agyBeautifyRuntime' || k === '__agyBeautifyInvoke' || k === bindingName) continue;
+        foreignGlobals.push(k);
+        if (foreignGlobals.length >= 8) break;
+      }
+    } catch {}
+
+    const foreignWidgets = [];
+    try {
+      for (const el of document.querySelectorAll('[id]')) {
+        const id = el.id || '';
+        if (!id || id.startsWith('agy-beautify')) continue;
+        if (/^(agy-|antigravity-)(capsule|reveal|hans|theme|wallpaper|effort|picker|beautify|compact|thought)/i.test(id)) {
+          foreignWidgets.push('#' + id);
+          if (foreignWidgets.length >= 8) break;
+        }
+      }
+    } catch {}
+
+    const domAnchors = [
+      ['.agy-shell', Boolean(document.querySelector('.agy-shell, .agy-inset-shell'))],
+      ['title-menu-bar', Boolean(document.querySelector('[data-testid="title-menu-bar"]'))],
+    ];
+    const missingAnchors = domAnchors.filter(([, ok]) => !ok).map(([name]) => name);
+
+    return {
+      foreignThemeStyles,
+      foreignGlobals,
+      foreignWidgets,
+      domHealth: { missingAnchors, checkedAt: Date.now() },
+      probedAt: Date.now(),
+    };
+  };
+
+  const getFallbackModules = () => (modulesCatalog.length ? modulesCatalog : [
+    { id: 'appearance', settingKey: 'appearanceEnabled', name: '液态玻璃、主题与壁纸美化', shortName: '外观美化', icon: '🎨', category: '视觉美化', desc: '深浅色切换、液态玻璃/磨砂材质、壁纸与宽表格防溢出' },
+    { id: 'chinese', settingKey: 'autoChinese', name: '全界面自动汉化 (zh-CN)', shortName: '界面汉化', icon: '🔤', category: '视觉美化', desc: '自动汉化 Antigravity 菜单与按钮，关闭即时还原英文' },
+    { id: 'modelPicker', settingKey: 'geminiModelPicker', name: 'Gemini 星尘模型与推理滑条', shortName: '星尘滑条', icon: '✦', category: '对话增强', desc: '悬浮于对话框上方的液态玻璃模型家族切换与推理滑条' },
+    { id: 'liveThought', settingKey: 'showLiveThoughtChain', name: '运行中实时思维链与心跳提示', shortName: '实时思维链', icon: '🧠', category: '对话增强', desc: '长任务执行期间实时显示思考摘要、当前调用工具与心跳' },
+    { id: 'contextCompact', settingKey: 'contextCompactEnabled', name: '上下文压缩与自动阈值 (/compact)', shortName: '上下文压缩', icon: '⚡', category: '效率工具', desc: '一键立即压缩或拖动阈值进度条，超限自动执行 /compact' },
+    { id: 'sidebarDock', settingKey: 'showSidebarDock', name: '左下角配额重置、速率与状态卡', shortName: '左下角状态卡', icon: '📊', category: '监控配额', desc: '常驻显示 5h/周配额重置倒计时、高亮 tok/s 速率与状态' },
+    { id: 'sidebarMonitor', settingKey: 'showSidebarMonitor', name: '左侧导航栏「监控台」与 Token/美元分析', shortName: '全屏监控台', icon: '📈', category: '监控配额', desc: '全屏展示今日/7天/30天 Token、美元费用与模型统计' },
+    { id: 'contextCapsule', settingKey: 'showContextCapsule', name: '底栏快捷胶囊与浮窗控制中心', shortName: '底栏胶囊', icon: '💊', category: '监控配额', desc: '底栏上下文占比、生成速率胶囊与液态玻璃快捷浮窗' },
+    { id: 'officePreview', settingKey: 'officePreviewEnabled', name: '侧边栏 Office 文档实时预览', shortName: 'Office 预览', icon: '📄', category: '文档文件', desc: '侧边栏直接渲染 Word / Excel / PowerPoint / CSV 文档' },
+    { id: 'revealFile', settingKey: 'revealEnabled', name: '文件右键定位 (打开文件夹 / 终端)', shortName: '右键定位', icon: '📂', category: '文档文件', desc: '右键文件链接或代码路径打开所在文件夹、复制路径或终端' },
+    { id: 'noTunProxy', settingKey: 'noTunModuleEnabled', name: '免 TUN 代理助手 (跨平台快捷方式)', shortName: '免 TUN 代理', icon: '🌐', category: '网络系统', desc: '跨平台桌面/应用菜单免 TUN 启动入口与代理测速' },
+    { id: 'autoUpdate', settingKey: 'autoCheckUpdate', name: 'GitHub Release 自动检查更新', shortName: '自动更新', icon: '🔄', category: '网络系统', desc: '自动检查新版并支持 SHA-256 校验一键无损热更新' },
+  ]);
+
+  const buildDraftFromSettings = () => {
+    const draft = {};
+    for (const m of getFallbackModules()) {
+      draft[m.settingKey] = settings[m.settingKey] !== false;
+    }
+    return draft;
+  };
+
+  const closeWizardModal = () => {
+    wizardHost?.remove();
+    wizardHost = null;
+    wizardDraft = null;
+    wizardIsOnboarding = false;
+    window.removeEventListener('keydown', onWizardKeyDown, true);
+  };
+
+  const onWizardKeyDown = ev => {
+    if (ev.key === 'Escape' && wizardHost && !wizardIsOnboarding) {
+      ev.preventDefault();
+      closeWizardModal();
+    }
+  };
+
+  const evaluateDraftConflicts = () => {
+    const report = telemetry?.conflicts;
+    const rawList = Array.isArray(report?.conflicts) ? report.conflicts : [];
+    const draft = wizardDraft || buildDraftFromSettings();
+    const list = rawList.map(c => {
+      const modOn = draft[c.settingKey] !== false;
+      return {
+        ...c,
+        moduleEnabled: modOn,
+        active: Boolean(c.sourceEnabled) && modOn,
+        avoided: Boolean(c.sourceEnabled) && !modOn,
+      };
+    });
+    const byMod = {};
+    for (const m of getFallbackModules()) byMod[m.id] = [];
+    for (const c of list) {
+      if (!byMod[c.moduleId]) byMod[c.moduleId] = [];
+      byMod[c.moduleId].push(c);
+    }
+    const active = list.filter(c => c.active);
+    const avoided = list.filter(c => c.avoided);
+    const inactive = list.filter(c => !c.sourceEnabled);
+    return {
+      report,
+      list,
+      byMod,
+      active,
+      activeHigh: active.filter(c => c.severity === 'high'),
+      avoided,
+      inactive,
+      plugins: Array.isArray(report?.plugins) ? report.plugins : [],
+      scannedPlugins: report?.summary?.scannedPlugins ?? 0,
+    };
+  };
+
+  const commitWizardSelection = ({ skipDefaults = false } = {}) => {
+    const patch = skipDefaults ? {} : { ...(wizardDraft || buildDraftFromSettings()) };
+    const rev = ++localRev;
+    const prevZh = settings.autoChinese;
+    settings = {
+      ...settings,
+      ...patch,
+      onboardingCompleted: true,
+      onboardingVersion: targetOnboardingVersion,
+    };
+    if (settings.autoChinese === false && prevZh !== false) restoreLocalization();
+    else if (settings.autoChinese !== false) runLocalization(document.body);
+    if (settings.geminiModelPicker === false && modelPopoverHost) closeModelPopover();
+    applyWallpaperAndTheme();
+    syncContextCapsule();
+    syncMonitorNav();
+    syncSidebarDock(true);
+    syncOfficePreviews();
+    syncLiveThoughtChain();
+    syncNoTunNoticeBanner();
+    if (studioPopoverHost) { renderStudioContent(); repositionStudio(); }
+    if (monitorOpen) renderMonitorOverlay(true);
+    const wasOnboarding = wizardIsOnboarding;
+    closeWizardModal();
+    if (wasOnboarding) {
+      invokeSidecar({ action: 'completeOnboarding', patch, clientRev: rev });
+    } else {
+      const enabledCount = getFallbackModules().filter(m => settings[m.settingKey] !== false).length;
+      invokeSidecar({
+        action: 'applyModules',
+        patch,
+        clientRev: rev,
+        toast: `✓ 已更新 DIY 模块组合（当前启用 ${enabledCount}/${getFallbackModules().length} 项）`,
+      });
+    }
+  };
+
+  const triggerWizardConflictRescan = () => {
+    if (wizardScanning) return;
+    wizardScanning = true;
+    renderWizardModal();
+    const signals = probeLiveDomConflicts();
+    invokeSidecarAsync({ action: 'scanConflicts', signals }, 8000)
+      .then(rep => {
+        if (rep && typeof rep === 'object') {
+          telemetry = { ...(telemetry || {}), conflicts: rep };
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        wizardScanning = false;
+        if (wizardHost) renderWizardModal();
+      });
+  };
+
+  const renderWizardModal = () => {
+    if (disposed || !wizardHost) return;
+    const shadow = wizardHost.shadowRoot;
+    const dark = isDarkTheme();
+    const mods = getFallbackModules();
+    if (!wizardDraft) wizardDraft = buildDraftFromSettings();
+    const cInfo = evaluateDraftConflicts();
+    const selectedCount = mods.filter(m => wizardDraft[m.settingKey] !== false).length;
+    const curVer = telemetry?.update?.currentVersion ? `v${telemetry.update.currentVersion}` : '';
+
+    const bgCard = dark
+      ? 'linear-gradient(155deg, rgba(16,23,42,0.95), rgba(11,16,30,0.94))'
+      : 'linear-gradient(155deg, rgba(255,255,255,0.97), rgba(243,247,255,0.96))';
+    const subBg = dark ? 'rgba(255,255,255,0.045)' : 'rgba(15,23,42,0.038)';
+    const borderCol = dark ? 'rgba(148,163,184,0.22)' : 'rgba(15,23,42,0.12)';
+    const textMain = dark ? '#f8fafc' : '#0f172a';
+    const textSub = dark ? '#cbd5e1' : '#334155';
+    const textMuted = dark ? '#94a3b8' : '#64748b';
+
+    const prevBodyScroll = shadow.getElementById('wzBody')?.scrollTop || 0;
+
+    let bodyHtml = '';
+    if (wizardStep === 1) {
+      const scanBanner = cInfo.active.length > 0
+        ? `<div class="scan-banner warn">
+            <div class="sb-l">
+              <span class="sb-ico">⚠️</span>
+              <div>
+                <div class="sb-t">实时冲突预检：扫描了 ${cInfo.scannedPlugins} 个已安装插件，发现 <b>${cInfo.active.length} 处活跃模块冲突</b></div>
+                <div class="sb-s">冲突来源：${escHtml([...new Set(cInfo.active.map(x => x.sourceName))].join('、'))}。下一步将精准标出冲突模块，支持一键智能避让。</div>
+              </div>
+            </div>
+            <button type="button" class="btn-sm warn" id="wzJumpConflict">查看报告 →</button>
+          </div>`
+        : `<div class="scan-banner ok">
+            <div class="sb-l">
+              <span class="sb-ico">✅</span>
+              <div>
+                <div class="sb-t">实时冲突预检完成：已扫描 ${cInfo.scannedPlugins} 个已安装插件，当前无活跃冲突</div>
+                <div class="sb-s">${cInfo.inactive.length > 0 ? `检测到 ${cInfo.inactive.length} 处来自已停用插件的潜在重叠（当前安全），` : ''}你可以安心自由 DIY 需要的功能模块。</div>
+              </div>
+            </div>
+            <button type="button" class="btn-sm" id="wzJumpConflict">冲突详情</button>
+          </div>`;
+
+      bodyHtml = `
+        <div class="hero">
+          <div class="hero-emblem">✦</div>
+          <div class="hero-copy">
+            <div class="hero-title">欢迎使用 AGY Beautify <span class="ver-chip">${escHtml(curVer || '模块化套件')}</span></div>
+            <div class="hero-sub">专为 Google Antigravity 打造的模块化全能美化与效率增强插件</div>
+          </div>
+        </div>
+        <div class="intro-box">
+          <p>你好！感谢安装 <b>AGY Beautify</b>。它为你带来液态玻璃壁纸美化、全界面自动汉化、Gemini 星尘模型滑条、运行中实时思维链心跳、上下文自动压缩、Token 与美元费用监控台、侧边栏 Office 文档预览、文件右键定位与跨平台免 TUN 代理等 <b>${mods.length} 项实用能力</b>。</p>
+          <p style="margin-top:7px;">如果你<b>已经安装了自己喜欢的美化、汉化或效率插件</b>，不用担心两个插件打架！下一步你可以像搭积木一样<b>自由勾选需要的模块</b>；被取消勾选的模块会彻底停止样式注入与事件监听，实现真正的零冲突和平共存。</p>
+        </div>
+        <div class="feat-grid">
+          <div class="feat-card">
+            <div class="feat-ico">🧩</div>
+            <div class="feat-t">12 项功能完全独立</div>
+            <div class="feat-d">美化、汉化、压缩、监控、思维链、右键定位、免 TUN 全部可单独开关</div>
+          </div>
+          <div class="feat-card">
+            <div class="feat-ico">🛡️</div>
+            <div class="feat-t">智能插件冲突检测</div>
+            <div class="feat-d">自动扫描已安装插件与页面 DOM 注入，精准定位哪个模块与哪个插件冲突</div>
+          </div>
+          <div class="feat-card">
+            <div class="feat-ico">✨</div>
+            <div class="feat-t">零入侵 · 随时可改</div>
+            <div class="feat-d">不改 app.asar，禁用即刻无痕还原，随时可通过侧边栏或底栏胶囊重新调整</div>
+          </div>
+        </div>
+        ${scanBanner}
+      `;
+    } else if (wizardStep === 2) {
+      const smartDisabledCount = new Set(cInfo.list.filter(c => c.sourceEnabled && (c.severity === 'high' || c.severity === 'medium')).map(c => c.settingKey)).size;
+      const cardsHtml = mods.map(m => {
+        const on = wizardDraft[m.settingKey] !== false;
+        const mConflicts = cInfo.byMod[m.id] || [];
+        const activeHit = mConflicts.find(c => c.sourceEnabled && on);
+        const avoidedHit = mConflicts.find(c => c.sourceEnabled && !on);
+        const inactiveHit = !activeHit && !avoidedHit ? mConflicts.find(c => !c.sourceEnabled) : null;
+        let badgeHtml = '';
+        if (activeHit) {
+          badgeHtml = `<div class="mc-tag err" data-go-conflict="1" title="${escHtml(activeHit.reason)}">⚠ 与「${escHtml(activeHit.sourceName)}」冲突 · 点击查看</div>`;
+        } else if (avoidedHit) {
+          badgeHtml = `<div class="mc-tag ok" data-go-conflict="1">✓ 已取消勾选，安全避让「${escHtml(avoidedHit.sourceName)}」</div>`;
+        } else if (inactiveHit) {
+          badgeHtml = `<div class="mc-tag muted" data-go-conflict="1">ℹ 与已停用插件「${escHtml(inactiveHit.sourceName)}」重叠</div>`;
+        }
+        return `
+          <label class="mod-card${on ? ' checked' : ''}${activeHit ? ' has-conflict' : ''}" data-mkey="${escHtml(m.settingKey)}">
+            <div class="mc-top">
+              <input type="checkbox" class="mc-chk" data-mkey="${escHtml(m.settingKey)}" ${on ? 'checked' : ''} />
+              <span class="mc-ico">${m.icon}</span>
+              <span class="mc-name">${escHtml(m.name)}</span>
+              <span class="mc-cat">${escHtml(m.category)}</span>
+            </div>
+            <div class="mc-desc">${escHtml(m.desc)}</div>
+            ${badgeHtml}
+          </label>
+        `;
+      }).join('');
+
+      bodyHtml = `
+        <div class="diy-bar">
+          <div class="diy-presets">
+            <button type="button" class="pill-btn" data-prof="full">✨ 全能满血</button>
+            <button type="button" class="pill-btn${smartDisabledCount > 0 ? ' smart' : ''}" data-prof="smart-avoid">🛡️ 智能防冲突${smartDisabledCount > 0 ? ` (避让${smartDisabledCount}项)` : ''}</button>
+            <button type="button" class="pill-btn" data-prof="efficiency">⚡ 纯效率 (关美化)</button>
+            <button type="button" class="pill-btn" data-prof="visual">🎨 纯美学轻享</button>
+            <button type="button" class="pill-btn" data-prof="none">清空</button>
+          </div>
+          <div class="diy-count">已选 <b>${selectedCount}</b> / ${mods.length}</div>
+        </div>
+        <div class="mod-grid">${cardsHtml}</div>
+      `;
+    } else {
+      // Step 3: Conflict Detection Report
+      const hasAnyConflict = cInfo.list.length > 0;
+      const conflictCardsHtml = !hasAnyConflict
+        ? `<div class="empty-ok">
+            <div style="font-size:26px;margin-bottom:6px;">🛡️</div>
+            <div style="font-size:13.5px;font-weight:700;margin-bottom:4px;">未检测到任何插件冲突</div>
+            <div style="font-size:11.5px;color:${textMuted};line-height:1.5;">已扫描 ${cInfo.scannedPlugins} 个已安装插件与当前页面 DOM 注入节点，全部模块均可安全共存。</div>
+          </div>`
+        : cInfo.list.map(c => {
+            const sevLbl = c.severity === 'high' ? '高风险冲突' : c.severity === 'medium' ? '功能重叠' : '共存提示';
+            const stateTag = c.active
+              ? `<span class="c-pill err">🔴 活跃冲突 · 建议处理</span>`
+              : c.avoided
+                ? `<span class="c-pill ok">✓ 已禁用我方模块 (安全避让)</span>`
+                : `<span class="c-pill muted">对方插件已停用 · 暂无冲突</span>`;
+            const srcTag = c.sourceType === 'plugin'
+              ? `<span class="c-src">${escHtml(c.sourceName)}${c.sourceVersion ? ` v${escHtml(c.sourceVersion)}` : ''} · ${c.sourceEnabled ? '已启用' : '已停用'}</span>`
+              : `<span class="c-src">${escHtml(c.sourceName)}</span>`;
+            const evHtml = (c.evidence || []).map(e => `<span class="ev-chip">${escHtml(e)}</span>`).join('');
+            const actBtn = c.sourceEnabled
+              ? (c.moduleEnabled
+                ? `<button type="button" class="btn-sm err" data-toggle-mod="${escHtml(c.settingKey)}" data-val="0">禁用我方「${escHtml(c.moduleShortName || c.moduleName)}」</button>`
+                : `<button type="button" class="btn-sm" data-toggle-mod="${escHtml(c.settingKey)}" data-val="1">恢复启用该模块</button>`)
+              : '';
+            return `
+              <div class="cf-card${c.active ? ' active' : c.avoided ? ' avoided' : ''}">
+                <div class="cf-head">
+                  <div class="cf-pair">
+                    <span class="cf-mod">${c.moduleIcon} ${escHtml(c.moduleName)}</span>
+                    <span class="cf-vs">⚡</span>
+                    ${srcTag}
+                  </div>
+                  <div class="cf-badges">
+                    <span class="c-pill ${c.severity === 'high' ? 'err' : 'warn'}">${sevLbl}</span>
+                    ${stateTag}
+                  </div>
+                </div>
+                <div class="cf-reason">${escHtml(c.reason)}</div>
+                <div class="cf-foot">
+                  <div class="cf-ev">${evHtml}</div>
+                  ${actBtn}
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      const pluginRowsHtml = cInfo.plugins.length
+        ? cInfo.plugins.map(p => `
+            <div class="pl-row">
+              <div class="pl-l">
+                <span class="pl-dot ${p.enabled ? 'on' : 'off'}"></span>
+                <b>${escHtml(p.displayName)}</b>
+                ${p.version ? `<span class="pl-v">v${escHtml(p.version)}</span>` : ''}
+                <span class="pl-st">${p.enabled ? '已启用' : '已停用'}</span>
+                ${p.usesCdp ? '<span class="ev-chip">CDP 注入</span>' : ''}
+              </div>
+              <div class="pl-r">
+                ${p.activeConflictCount > 0
+                  ? `<span style="color:#f87171;font-weight:700;">${p.activeConflictCount} 项活跃冲突</span>`
+                  : p.conflictCount > 0
+                    ? `<span style="color:${textMuted};">${p.conflictCount} 项潜在重叠</span>`
+                    : `<span style="color:${dark ? '#4ade80' : '#16a34a'};">✓ 无冲突</span>`}
+              </div>
+            </div>
+          `).join('')
+        : `<div style="font-size:11px;color:${textMuted};padding:6px 0;">未检测到其他第三方插件。</div>`;
+
+      const offSt = cInfo.report?.officialStatus;
+      const offTone = offSt?.status === 'dom-changed' ? 'err' : offSt?.status === 'updated' ? 'warn' : 'ok';
+      const officialCardHtml = offSt ? `
+        <div class="cf-card${offTone === 'err' ? ' active' : offTone === 'ok' ? ' avoided' : ''}" style="margin-bottom:10px;">
+          <div class="cf-head">
+            <div class="cf-pair">
+              <span class="cf-mod">🏛️ Antigravity 官方版本状态</span>
+              <span class="cf-src">${escHtml(offSt.installedVersion ? 'v' + offSt.installedVersion : '未知版本')}</span>
+            </div>
+            <div class="cf-badges">
+              <span class="c-pill ${offTone}">${escHtml(offSt.label || '检测中')}</span>
+            </div>
+          </div>
+          <div class="cf-reason">${escHtml(offSt.detail || '')}</div>
+          <div class="cf-foot">
+            <div class="cf-ev">
+              <span class="ev-chip">插件已验证: v${escHtml(offSt.testedVersion || '44.9.1')}</span>
+              <span class="ev-chip">${offSt.domHealth?.ok !== false ? '✓ 页面锚点正常' : '⚠ 页面锚点异常'}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn-sm" id="wzSafeMode">🛡️ 一键安全模式 (全静音)</button>
+              <button type="button" class="btn-sm err" id="wzUninstallBtn">🗑️ 一键卸载本插件</button>
+            </div>
+          </div>
+        </div>
+      ` : '';
+
+      bodyHtml = `
+        ${officialCardHtml}
+        <div class="kpi-row">
+          <div class="kpi"><div class="kpi-n">${cInfo.scannedPlugins}</div><div class="kpi-l">已扫描插件</div></div>
+          <div class="kpi ${cInfo.active.length > 0 ? 'err' : 'ok'}"><div class="kpi-n">${cInfo.active.length}</div><div class="kpi-l">活跃冲突</div></div>
+          <div class="kpi ok"><div class="kpi-n">${cInfo.avoided.length}</div><div class="kpi-l">已安全避让</div></div>
+          <div class="kpi"><div class="kpi-n">${cInfo.inactive.length}</div><div class="kpi-l">已停用插件重叠</div></div>
+        </div>
+        <div class="cf-toolbar">
+          <div class="cf-tb-txt">精准对照「本插件模块 ↔ 其他已安装插件 / DOM 注入 / 代理 DLL」，点击右侧即可一键避让</div>
+          <div class="cf-tb-acts">
+            <button type="button" class="btn-sm" id="wzRescan" ${wizardScanning ? 'disabled' : ''}>${wizardScanning ? '扫描中...' : '↻ 重新扫描'}</button>
+            ${cInfo.active.length > 0 ? `<button type="button" class="btn-sm pri" id="wzAvoidAll">🛡️ 一键避让全部 (${cInfo.active.length})</button>` : ''}
+          </div>
+        </div>
+        <div class="cf-list">${conflictCardsHtml}</div>
+        <details class="pl-details">
+          <summary>查看已扫描的全部插件明细 (${cInfo.plugins.length} 个)</summary>
+          <div class="pl-list">${pluginRowsHtml}</div>
+        </details>
+      `;
+    }
+
+    let footLeft = '';
+    let footRight = '';
+    if (wizardStep === 1) {
+      footLeft = `<button type="button" class="btn" id="wzSkip">${wizardIsOnboarding ? '跳过（使用默认全部功能）' : '关闭'}</button>`;
+      footRight = `<button type="button" class="btn pri" id="wzNext1">下一步：DIY 选择模块 →</button>`;
+    } else if (wizardStep === 2) {
+      footLeft = `<button type="button" class="btn" id="wzPrev2">← 上一步</button>
+        <button type="button" class="btn${cInfo.active.length > 0 ? ' warn-btn' : ''}" id="wzToStep3">🛡️ 冲突检测报告${cInfo.active.length > 0 ? ` (${cInfo.active.length})` : ''}</button>`;
+      footRight = `<button type="button" class="btn pri" id="wzFinish">✓ 完成配置并立即生效 (${selectedCount}/${mods.length})</button>`;
+    } else {
+      footLeft = `<button type="button" class="btn" id="wzBack2">← 返回 DIY 模块选择</button>`;
+      footRight = `<button type="button" class="btn pri" id="wzFinish">✓ 保存当前方案并生效 (${selectedCount}/${mods.length})</button>`;
+    }
+
+    shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; }
+        @keyframes wzFadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes wzPop { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+        .backdrop {
+          position: fixed; inset: 0;
+          background: ${dark ? 'rgba(3, 7, 18, 0.62)' : 'rgba(15, 23, 42, 0.34)'};
+          backdrop-filter: blur(10px);
+          display: flex; align-items: center; justify-content: center;
+          padding: 18px;
+          animation: wzFadeIn 150ms ease;
+        }
+        .modal {
+          width: min(780px, 100%);
+          max-height: min(690px, calc(100vh - 36px));
+          display: flex; flex-direction: column;
+          border-radius: 20px; overflow: hidden;
+          font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+          color: ${textMain};
+          background: ${bgCard};
+          border: 1px solid ${dark ? 'rgba(148,163,184,0.28)' : 'rgba(15,23,42,0.14)'};
+          box-shadow: ${dark
+            ? '0 28px 80px rgba(0,0,0,0.68), inset 0 1px 0 rgba(255,255,255,0.15)'
+            : '0 24px 64px rgba(15,23,42,0.22), inset 0 1px 0 rgba(255,255,255,0.95)'};
+          animation: wzPop 200ms cubic-bezier(.16,1,.3,1);
+        }
+        .top-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 13px 18px;
+          border-bottom: 1px solid ${borderCol};
+          background: ${dark ? 'rgba(255,255,255,0.03)' : 'rgba(15,23,42,0.02)'};
+          flex-shrink: 0;
+        }
+        .steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .step-tab {
+          display: inline-flex; align-items: center; gap: 5px;
+          border: 1px solid transparent; background: transparent; color: ${textMuted};
+          padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+          cursor: pointer; transition: all .14s ease;
+        }
+        .step-tab:hover { color: ${textMain}; background: ${subBg}; }
+        .step-tab.on {
+          color: #ffffff;
+          background: linear-gradient(135deg, #2563eb, #7c3aed);
+          box-shadow: 0 2px 10px rgba(79,70,229,0.32);
+        }
+        .step-badge {
+          background: #ef4444; color: #fff; font-size: 10px; font-weight: 800;
+          padding: 1px 5px; border-radius: 999px; line-height: 1.25;
+        }
+        .x-btn {
+          border: 0; background: transparent; color: ${textMuted};
+          width: 28px; height: 28px; border-radius: 8px; cursor: pointer;
+          font-size: 15px; display: grid; place-items: center;
+        }
+        .x-btn:hover { background: ${subBg}; color: ${textMain}; }
+        .body {
+          flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px;
+        }
+        .body::-webkit-scrollbar { width: 6px; }
+        .body::-webkit-scrollbar-thumb { background: ${dark ? 'rgba(148,163,184,0.28)' : 'rgba(15,23,42,0.18)'}; border-radius: 999px; }
+        .hero { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+        .hero-emblem {
+          width: 50px; height: 50px; border-radius: 15px; flex-shrink: 0;
+          background: linear-gradient(135deg, #2563eb, #7c3aed, #06b6d4);
+          display: grid; place-items: center; color: #fff; font-size: 24px; font-weight: 700;
+          box-shadow: 0 10px 26px rgba(79,70,229,0.42);
+        }
+        .hero-title { font-size: 18px; font-weight: 800; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .ver-chip {
+          font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+          background: rgba(56,189,248,0.16); color: ${dark ? '#7dd3fc' : '#0369a1'};
+          border: 1px solid rgba(56,189,248,0.34);
+        }
+        .hero-sub { font-size: 12.5px; color: ${textMuted}; margin-top: 3px; }
+        .intro-box {
+          padding: 13px 15px; border-radius: 14px;
+          background: ${subBg}; border: 1px solid ${borderCol};
+          font-size: 12.5px; line-height: 1.65; color: ${textSub}; margin-bottom: 13px;
+        }
+        .intro-box p { margin: 0; }
+        .intro-box b { color: ${textMain}; }
+        .feat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 13px; }
+        .feat-card {
+          padding: 11px 12px; border-radius: 13px;
+          background: ${subBg}; border: 1px solid ${borderCol};
+        }
+        .feat-ico { font-size: 18px; margin-bottom: 5px; }
+        .feat-t { font-size: 12px; font-weight: 700; color: ${textMain}; margin-bottom: 3px; }
+        .feat-d { font-size: 11px; color: ${textMuted}; line-height: 1.45; }
+        .scan-banner {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 11px 13px; border-radius: 13px; border: 1px solid;
+        }
+        .scan-banner.ok {
+          background: ${dark ? 'rgba(16,185,129,0.12)' : 'rgba(16,185,129,0.09)'};
+          border-color: ${dark ? 'rgba(52,211,153,0.38)' : 'rgba(5,150,105,0.30)'};
+        }
+        .scan-banner.warn {
+          background: ${dark ? 'rgba(245,158,11,0.13)' : 'rgba(245,158,11,0.10)'};
+          border-color: ${dark ? 'rgba(251,191,36,0.46)' : 'rgba(217,119,6,0.36)'};
+        }
+        .sb-l { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+        .sb-ico { font-size: 16px; flex-shrink: 0; margin-top: 1px; }
+        .sb-t { font-size: 12px; font-weight: 700; color: ${textMain}; }
+        .sb-s { font-size: 11px; color: ${textSub}; margin-top: 2px; line-height: 1.45; }
+        .diy-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          flex-wrap: wrap; margin-bottom: 11px;
+        }
+        .diy-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .diy-count { font-size: 11.5px; color: ${textMuted}; white-space: nowrap; }
+        .diy-count b { color: ${dark ? '#7dd3fc' : '#2563eb'}; }
+        .pill-btn {
+          border: 1px solid ${borderCol}; background: ${subBg}; color: ${textSub};
+          border-radius: 999px; padding: 5px 10px; font-size: 11px; font-weight: 600;
+          cursor: pointer; transition: all .14s ease;
+        }
+        .pill-btn:hover { color: ${textMain}; border-color: rgba(99,102,241,0.55); }
+        .pill-btn.smart {
+          background: ${dark ? 'rgba(245,158,11,0.18)' : 'rgba(245,158,11,0.13)'};
+          border-color: ${dark ? 'rgba(251,191,36,0.52)' : 'rgba(217,119,6,0.4)'};
+          color: ${dark ? '#fde68a' : '#92400e'};
+        }
+        .mod-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+        .mod-card {
+          display: flex; flex-direction: column; gap: 5px;
+          padding: 10px 12px; border-radius: 13px; cursor: pointer;
+          border: 1.5px solid ${borderCol}; background: ${subBg};
+          transition: all .14s ease; user-select: none;
+        }
+        .mod-card:hover { border-color: rgba(99,102,241,0.5); }
+        .mod-card.checked {
+          border-color: ${dark ? 'rgba(99,102,241,0.68)' : 'rgba(79,70,229,0.55)'};
+          background: ${dark ? 'linear-gradient(145deg, rgba(37,99,235,0.15), rgba(124,58,237,0.13))' : 'linear-gradient(145deg, rgba(37,99,235,0.08), rgba(124,58,237,0.07))'};
+        }
+        .mod-card.has-conflict {
+          border-color: ${dark ? 'rgba(248,113,113,0.72)' : 'rgba(220,38,38,0.55)'};
+          background: ${dark ? 'rgba(239,68,68,0.12)' : 'rgba(239,68,68,0.06)'};
+        }
+        .mc-top { display: flex; align-items: center; gap: 7px; }
+        .mc-chk { width: 15px; height: 15px; accent-color: #6366f1; margin: 0; cursor: pointer; flex-shrink: 0; }
+        .mc-ico { font-size: 14px; flex-shrink: 0; }
+        .mc-name { font-size: 12px; font-weight: 700; color: ${textMain}; flex: 1; min-width: 0; }
+        .mc-cat {
+          font-size: 9.5px; font-weight: 600; padding: 1.5px 6px; border-radius: 999px;
+          background: ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)'};
+          color: ${textMuted}; flex-shrink: 0;
+        }
+        .mc-desc { font-size: 11px; color: ${textMuted}; line-height: 1.42; padding-left: 22px; }
+        .mc-tag {
+          margin-left: 22px; margin-top: 2px; font-size: 10.5px; font-weight: 600;
+          padding: 3px 8px; border-radius: 7px; align-self: flex-start; cursor: pointer;
+        }
+        .mc-tag.err { background: rgba(239,68,68,0.2); color: ${dark ? '#fca5a5' : '#b91c1c'}; border: 1px solid rgba(248,113,113,0.42); }
+        .mc-tag.ok { background: rgba(16,185,129,0.16); color: ${dark ? '#6ee7b7' : '#047857'}; border: 1px solid rgba(52,211,153,0.36); }
+        .mc-tag.muted { background: ${dark ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.06)'}; color: ${textMuted}; }
+        .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 11px; }
+        .kpi {
+          padding: 9px 11px; border-radius: 12px; text-align: center;
+          background: ${subBg}; border: 1px solid ${borderCol};
+        }
+        .kpi.err { border-color: rgba(248,113,113,0.45); background: rgba(239,68,68,0.11); }
+        .kpi.ok { border-color: rgba(52,211,153,0.38); background: rgba(16,185,129,0.09); }
+        .kpi-n { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; }
+        .kpi.err .kpi-n { color: ${dark ? '#fca5a5' : '#dc2626'}; }
+        .kpi.ok .kpi-n { color: ${dark ? '#4ade80' : '#16a34a'}; }
+        .kpi-l { font-size: 10.5px; color: ${textMuted}; margin-top: 1px; }
+        .cf-toolbar {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          flex-wrap: wrap; margin-bottom: 10px;
+        }
+        .cf-tb-txt { font-size: 11.5px; color: ${textMuted}; }
+        .cf-tb-acts { display: flex; align-items: center; gap: 6px; }
+        .cf-list { display: flex; flex-direction: column; gap: 9px; }
+        .cf-card {
+          padding: 11px 13px; border-radius: 13px;
+          background: ${subBg}; border: 1px solid ${borderCol};
+        }
+        .cf-card.active {
+          border-color: rgba(248,113,113,0.52);
+          background: ${dark ? 'rgba(239,68,68,0.09)' : 'rgba(239,68,68,0.05)'};
+        }
+        .cf-card.avoided {
+          border-color: rgba(52,211,153,0.42);
+          background: ${dark ? 'rgba(16,185,129,0.08)' : 'rgba(16,185,129,0.05)'};
+        }
+        .cf-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+        .cf-pair { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; font-weight: 700; }
+        .cf-vs { color: #f59e0b; font-size: 12px; }
+        .cf-src {
+          font-size: 11.5px; padding: 2px 8px; border-radius: 7px;
+          background: ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.07)'};
+          color: ${textMain};
+        }
+        .cf-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .c-pill { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; }
+        .c-pill.err { background: rgba(239,68,68,0.2); color: ${dark ? '#fca5a5' : '#b91c1c'}; }
+        .c-pill.warn { background: rgba(245,158,11,0.2); color: ${dark ? '#fcd34d' : '#b45309'}; }
+        .c-pill.ok { background: rgba(16,185,129,0.2); color: ${dark ? '#6ee7b7' : '#047857'}; }
+        .c-pill.muted { background: ${dark ? 'rgba(148,163,184,0.14)' : 'rgba(15,23,42,0.07)'}; color: ${textMuted}; }
+        .cf-reason { font-size: 11.5px; color: ${textSub}; line-height: 1.5; margin-bottom: 8px; }
+        .cf-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+        .cf-ev { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .ev-chip {
+          font-size: 10px; padding: 2px 6px; border-radius: 6px;
+          background: ${dark ? 'rgba(15,23,42,0.6)' : 'rgba(15,23,42,0.06)'};
+          border: 1px solid ${borderCol}; color: ${textMuted};
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
+        .empty-ok {
+          padding: 24px 16px; text-align: center; border-radius: 14px;
+          background: ${dark ? 'rgba(16,185,129,0.09)' : 'rgba(16,185,129,0.06)'};
+          border: 1px solid rgba(52,211,153,0.32);
+        }
+        .pl-details { margin-top: 12px; border-top: 1px solid ${borderCol}; padding-top: 10px; }
+        .pl-details summary { cursor: pointer; font-size: 11.5px; font-weight: 600; color: ${textSub}; }
+        .pl-list { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+        .pl-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          padding: 6px 9px; border-radius: 9px; background: ${subBg}; font-size: 11px;
+        }
+        .pl-l { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .pl-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+        .pl-dot.on { background: #22c55e; }
+        .pl-dot.off { background: #64748b; }
+        .pl-v { color: ${textMuted}; font-size: 10.5px; }
+        .pl-st { font-size: 10px; color: ${textMuted}; }
+        .foot-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 12px 18px; border-top: 1px solid ${borderCol};
+          background: ${dark ? 'rgba(255,255,255,0.025)' : 'rgba(15,23,42,0.02)'};
+          flex-shrink: 0; flex-wrap: wrap;
+        }
+        .foot-grp { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .btn {
+          border: 1px solid ${borderCol}; background: ${subBg}; color: ${textMain};
+          border-radius: 10px; padding: 8px 14px; font-size: 12px; font-weight: 600;
+          cursor: pointer; transition: all .14s ease;
+        }
+        .btn:hover { border-color: rgba(99,102,241,0.55); filter: brightness(1.06); }
+        .btn.pri {
+          border-color: transparent; color: #ffffff;
+          background: linear-gradient(135deg, #2563eb, #7c3aed);
+          box-shadow: 0 4px 16px rgba(79,70,229,0.36);
+        }
+        .btn.warn-btn {
+          border-color: rgba(248,113,113,0.45);
+          background: rgba(239,68,68,0.14);
+          color: ${dark ? '#fca5a5' : '#b91c1c'};
+        }
+        .btn-sm {
+          border: 1px solid ${borderCol}; background: ${subBg}; color: ${textMain};
+          border-radius: 8px; padding: 5px 10px; font-size: 11px; font-weight: 600;
+          cursor: pointer; white-space: nowrap;
+        }
+        .btn-sm:hover { border-color: rgba(99,102,241,0.55); }
+        .btn-sm.pri { border-color: transparent; color: #fff; background: linear-gradient(135deg, #2563eb, #7c3aed); }
+        .btn-sm.warn { border-color: rgba(251,191,36,0.5); color: ${dark ? '#fde68a' : '#92400e'}; background: rgba(245,158,11,0.16); }
+        .btn-sm.err { border-color: rgba(248,113,113,0.5); color: ${dark ? '#fecaca' : '#b91c1c'}; background: rgba(239,68,68,0.18); }
+        @media (max-width: 640px) {
+          .feat-grid { grid-template-columns: 1fr; }
+          .mod-grid { grid-template-columns: 1fr; }
+          .kpi-row { grid-template-columns: 1fr 1fr; }
+        }
+      </style>
+      <div class="backdrop" id="wzBackdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-label="AGY Beautify 模块 DIY 与冲突检测">
+          <div class="top-bar">
+            <div class="steps">
+              <button type="button" class="step-tab${wizardStep === 1 ? ' on' : ''}" data-step="1">① 欢迎介绍</button>
+              <button type="button" class="step-tab${wizardStep === 2 ? ' on' : ''}" data-step="2">② DIY 模块 (${selectedCount}/${mods.length})</button>
+              <button type="button" class="step-tab${wizardStep === 3 ? ' on' : ''}" data-step="3">③ 冲突检测${cInfo.active.length > 0 ? `<span class="step-badge">${cInfo.active.length}</span>` : ''}</button>
+            </div>
+            <button type="button" class="x-btn" id="wzClose" title="关闭窗口">✕</button>
+          </div>
+          <div class="body" id="wzBody">${bodyHtml}</div>
+          <div class="foot-bar">
+            <div class="foot-grp">${footLeft}</div>
+            <div class="foot-grp">${footRight}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const bodyEl = shadow.getElementById('wzBody');
+    if (bodyEl && prevBodyScroll) bodyEl.scrollTop = prevBodyScroll;
+
+    // Step header tabs
+    for (const tab of shadow.querySelectorAll('.step-tab[data-step]')) {
+      tab.onclick = () => {
+        wizardStep = Number(tab.dataset.step) || 1;
+        renderWizardModal();
+      };
+    }
+
+    shadow.getElementById('wzClose')?.addEventListener('click', () => {
+      if (wizardIsOnboarding) commitWizardSelection({ skipDefaults: true });
+      else closeWizardModal();
+    });
+    shadow.getElementById('wzBackdrop')?.addEventListener('click', ev => {
+      if (ev.target?.id === 'wzBackdrop' && !wizardIsOnboarding) closeWizardModal();
+    });
+
+    // Step 1 bindings
+    shadow.getElementById('wzSkip')?.addEventListener('click', () => {
+      if (wizardIsOnboarding) commitWizardSelection({ skipDefaults: true });
+      else closeWizardModal();
+    });
+    shadow.getElementById('wzNext1')?.addEventListener('click', () => {
+      wizardStep = 2;
+      renderWizardModal();
+    });
+    shadow.getElementById('wzJumpConflict')?.addEventListener('click', () => {
+      wizardStep = 3;
+      renderWizardModal();
+    });
+
+    // Step 2 bindings
+    for (const chk of shadow.querySelectorAll('.mc-chk[data-mkey]')) {
+      chk.onchange = () => {
+        wizardDraft[chk.dataset.mkey] = chk.checked;
+        renderWizardModal();
+      };
+    }
+    for (const tag of shadow.querySelectorAll('[data-go-conflict="1"]')) {
+      tag.onclick = ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        wizardStep = 3;
+        renderWizardModal();
+      };
+    }
+    for (const pb of shadow.querySelectorAll('.pill-btn[data-prof]')) {
+      pb.onclick = () => {
+        const pid = pb.dataset.prof;
+        if (pid === 'none') {
+          for (const m of mods) wizardDraft[m.settingKey] = false;
+        } else if (pid === 'smart-avoid') {
+          for (const m of mods) wizardDraft[m.settingKey] = true;
+          for (const c of cInfo.list) {
+            if (c.sourceEnabled && (c.severity === 'high' || c.severity === 'medium')) {
+              wizardDraft[c.settingKey] = false;
+            }
+          }
+          showToast('已自动取消与当前已启用插件冲突的模块');
+        } else {
+          const found = moduleProfiles.find(p => p.id === pid);
+          if (found?.patch) {
+            wizardDraft = { ...wizardDraft, ...found.patch };
+          } else if (pid === 'full') {
+            for (const m of mods) wizardDraft[m.settingKey] = true;
+          } else if (pid === 'efficiency') {
+            for (const m of mods) wizardDraft[m.settingKey] = m.id !== 'appearance';
+          } else if (pid === 'visual') {
+            for (const m of mods) wizardDraft[m.settingKey] = ['appearance', 'chinese', 'modelPicker', 'contextCapsule', 'autoUpdate'].includes(m.id);
+          }
+        }
+        renderWizardModal();
+      };
+    }
+    shadow.getElementById('wzPrev2')?.addEventListener('click', () => { wizardStep = 1; renderWizardModal(); });
+    shadow.getElementById('wzToStep3')?.addEventListener('click', () => { wizardStep = 3; renderWizardModal(); });
+
+    // Step 3 bindings
+    shadow.getElementById('wzBack2')?.addEventListener('click', () => { wizardStep = 2; renderWizardModal(); });
+    shadow.getElementById('wzRescan')?.addEventListener('click', () => triggerWizardConflictRescan());
+    shadow.getElementById('wzSafeMode')?.addEventListener('click', () => {
+      for (const m of mods) wizardDraft[m.settingKey] = false;
+      commitWizardSelection({ skipDefaults: false });
+      showToast('🛡️ 已进入安全模式（全部 12 项模块已关闭），Antigravity 已恢复原生外观');
+    });
+    const uninstBtn = shadow.getElementById('wzUninstallBtn');
+    if (uninstBtn) {
+      let armedUninstall = false;
+      uninstBtn.onclick = () => {
+        if (!armedUninstall) {
+          armedUninstall = true;
+          uninstBtn.textContent = '⚠ 再次点击确认彻底卸载 (还原快捷方式)';
+          showToast('将自动还原官方快捷方式/环境变量并删除 AGY Beautify 插件目录（保留个人壁纸），再次点击确认');
+          return;
+        }
+        uninstBtn.disabled = true;
+        uninstBtn.textContent = '正在安全卸载...';
+        invokeSidecar({ action: 'uninstallPlugin', removeUserData: false });
+      };
+    }
+    shadow.getElementById('wzAvoidAll')?.addEventListener('click', () => {
+      let n = 0;
+      for (const c of cInfo.active) {
+        if (wizardDraft[c.settingKey] !== false) {
+          wizardDraft[c.settingKey] = false;
+          n++;
+        }
+      }
+      if (n > 0) showToast(`已勾选避让 ${n} 项冲突模块，点击右下角「保存」即生效`);
+      renderWizardModal();
+    });
+    for (const btn of shadow.querySelectorAll('[data-toggle-mod]')) {
+      btn.onclick = () => {
+        const key = btn.dataset.toggleMod;
+        const val = btn.dataset.val === '1';
+        wizardDraft[key] = val;
+        renderWizardModal();
+      };
+    }
+
+    // Finish / Save button
+    shadow.getElementById('wzFinish')?.addEventListener('click', () => commitWizardSelection({ skipDefaults: false }));
+  };
+
+  const openWizardModal = (step = 1, opts = {}) => {
+    if (disposed) return false;
+    wizardStep = step === 2 || step === 3 ? step : 1;
+    wizardIsOnboarding = Boolean(opts.isOnboarding);
+    wizardDraft = buildDraftFromSettings();
+    if (!wizardHost || !wizardHost.isConnected) {
+      wizardHost = document.createElement('div');
+      wizardHost.id = 'agy-beautify-wizard-host';
+      wizardHost.style.cssText = 'position:fixed;inset:0;z-index:2147483646;';
+      wizardHost.attachShadow({ mode: 'open' });
+      document.documentElement.appendChild(wizardHost);
+      window.addEventListener('keydown', onWizardKeyDown, true);
+    }
+    renderWizardModal();
+    if (!liveDomProbeSent || wizardStep === 3) {
+      liveDomProbeSent = true;
+      triggerWizardConflictRescan();
+    }
+    return true;
+  };
+
+  const maybeAutoOpenOnboarding = () => {
+    if (disposed || wizardAutoTriggered) return;
+    if (settings.onboardingCompleted && (settings.onboardingVersion || 0) >= targetOnboardingVersion) return;
+    wizardAutoTriggered = true;
+    clearTimeout(wizardOpenTimer);
+    wizardOpenTimer = setTimeout(() => {
+      if (disposed) return;
+      if (settings.onboardingCompleted && (settings.onboardingVersion || 0) >= targetOnboardingVersion) return;
+      openWizardModal(1, { isOnboarding: true });
+    }, 650);
+  };
+
+  // Report live DOM probe once after startup so background conflict badge stays accurate
+  setTimeout(() => {
+    if (disposed || liveDomProbeSent) return;
+    liveDomProbeSent = true;
+    invokeSidecar({ action: 'reportLiveDomSignals', signals: probeLiveDomConflicts() });
+  }, 1800);
+
   const syncTimer = setInterval(() => {
-    if (disposed) return;
+    if (disposed || isFreshHold()) return;
+    if (settings.autoChinese !== false) runLocalization(document.body);
     syncContextCapsule();
     syncMonitorNav();
     syncSidebarDock();
     syncOfficePreviews();
+    syncLiveThoughtChain();
     pollOfficePreviewChanges();
     syncTitleBarOverlay(false);
-    if (settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri && (!wpLayer || !wpLayer.isConnected)) {
+    if (settings.appearanceEnabled !== false && settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri && (!wpLayer || !wpLayer.isConnected)) {
       applyWallpaperAndTheme();
     }
   }, 1500);
 
-  if (settings.autoChinese !== false) runLocalization(document.body);
-  applyWallpaperAndTheme();
-  syncMonitorNav();
-  syncSidebarDock();
-  syncOfficePreviews();
+  if (!isFreshHold()) {
+    if (settings.autoChinese !== false) runLocalization(document.body);
+    applyWallpaperAndTheme();
+    syncMonitorNav();
+    syncSidebarDock();
+    syncOfficePreviews();
+    syncLiveThoughtChain();
+  }
+  maybeAutoOpenOnboarding();
 
   const api = {
     owner,
     hash,
     resolveFileFromTarget,
+    probeLiveDom: probeLiveDomConflicts,
+    openWizard(step = 1) { return openWizardModal(Number(step) || 1, { isOnboarding: false }); },
     readConversationId() {
       const view = document.querySelector('[data-testid="conversation-view"][data-cascade-id]');
       const id = view?.getAttribute('data-cascade-id') || location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1] || '';
@@ -5378,7 +7285,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       }
       if ((studioDragging || dockDragging) && !fromSidecar) return false;
       const prevZh = settings.autoChinese;
+      const prevAutoCompact = settings.autoCompactEnabled;
       settings = { ...settings, ...next };
+      if (settings.autoCompactEnabled && !prevAutoCompact) {
+        lastCompactByConv.clear();
+      }
       if ('wallpaperId' in next) {
         if (!next.wallpaperId || next.wallpaperId === 'none') {
           wallpaperDataUri = '';
@@ -5388,17 +7299,23 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       }
       if (settings.autoChinese === false && prevZh !== false) restoreLocalization();
       else if (settings.autoChinese !== false) runLocalization(document.body);
+      if (settings.geminiModelPicker === false && modelPopoverHost) closeModelPopover();
       applyWallpaperAndTheme();
       syncContextCapsule();
       syncMonitorNav();
       syncSidebarDock();
       syncOfficePreviews();
+      syncLiveThoughtChain();
       syncNoTunNoticeBanner();
       if (studioPopoverHost) { renderStudioContent(); repositionStudio(); }
       if (monitorOpen) renderMonitorOverlay();
+      if (wizardHost && fromSidecar) {
+        wizardDraft = buildDraftFromSettings();
+        renderWizardModal();
+      }
       return true;
     },
-    setCatalogs(wps, presets) {
+    setCatalogs(wps, presets, modMeta) {
       if (Array.isArray(wps)) {
         wallpaperCatalog = wps;
         for (const w of wps) {
@@ -5406,6 +7323,15 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
         }
       }
       if (Array.isArray(presets)) presetsCatalog = presets;
+      if (modMeta && typeof modMeta === 'object') {
+        if (Array.isArray(modMeta.modules)) modulesCatalog = modMeta.modules;
+        if (Array.isArray(modMeta.profiles)) moduleProfiles = modMeta.profiles;
+        if (Number.isFinite(Number(modMeta.onboardingVersion))) {
+          targetOnboardingVersion = Number(modMeta.onboardingVersion);
+        }
+        maybeAutoOpenOnboarding();
+        if (wizardHost) renderWizardModal();
+      }
       if (studioPopoverHost && !studioDragging) { renderStudioContent(); repositionStudio(); }
       return true;
     },
@@ -5415,17 +7341,27 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       if (targetId && uri) wpUriCache.set(targetId, uri);
       if (wpId && wpId !== settings.wallpaperId) return false;
       wallpaperDataUri = uri;
-      applyWallpaperAndTheme();
+      if (!isFreshHold()) applyWallpaperAndTheme();
       return true;
     },
     updateTelemetry(next) {
+      const prevCfAt = telemetry?.conflicts?.scannedAt || 0;
+      const nextCfAt = next?.conflicts?.scannedAt || 0;
+      const prevCfSig = JSON.stringify(telemetry?.conflicts?.summary || null);
+      const nextCfSig = JSON.stringify(next?.conflicts?.summary || null);
       telemetry = next;
-      syncContextCapsule();
-      updateMonitorNavVisual();
-      syncSidebarDock();
-      syncNoTunNoticeBanner();
-      if (studioPopoverHost) updateStudioTelemetryInPlace();
-      if (monitorOpen) renderMonitorOverlay();
+      if (!isFreshHold()) {
+        syncContextCapsule();
+        updateMonitorNavVisual();
+        syncSidebarDock();
+        syncLiveThoughtChain();
+        syncNoTunNoticeBanner();
+        if (studioPopoverHost) updateStudioTelemetryInPlace();
+        if (monitorOpen) renderMonitorOverlay();
+      }
+      if (wizardHost && !wizardScanning && (prevCfAt !== nextCfAt || prevCfSig !== nextCfSig)) {
+        renderWizardModal();
+      }
       return true;
     },
     triggerCompact: opts => triggerCompactContext(opts),
@@ -5444,6 +7380,7 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       clearInterval(compactWatchTimer);
       clearTimeout(autoCompactTimer);
       clearTimeout(toastTimer);
+      clearTimeout(wizardOpenTimer);
       if (i18nRaf) cancelAnimationFrame(i18nRaf);
       i18nObserver.disconnect();
       restoreLocalization();
@@ -5451,7 +7388,9 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       closeStudioPopover();
       closeMonitorOverlay();
       closeRevealMenu();
+      closeWizardModal();
       disposeOfficePreviews();
+      disposeThoughtStream();
       pendingInvokes.clear();
       monitorNavBtn?.remove();
       sidebarDockHost?.remove();
@@ -5462,12 +7401,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
       noTunNoticeHost = null;
       wpLayer?.remove();
       wpStyle?.remove();
+      utilStyle?.remove();
+      utilStyle = null;
       document.documentElement.removeAttribute('data-agy-beautify-popover-open');
       document.documentElement.removeAttribute('data-agy-monitor-open');
-      document.body.classList.toggle('dark', nativeBodyClasses.dark);
-      document.body.classList.toggle('dark-theme', nativeBodyClasses.darkTheme);
-      document.body.classList.toggle('theme-dark', nativeBodyClasses.themeDark);
-      document.body.classList.toggle('theme-light', nativeBodyClasses.themeLight);
+      restoreNativeThemeClasses();
       restoreNativeTitleBarOverlay();
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('click', onSidebarOtherClick, true);
@@ -5487,9 +7425,11 @@ function pageInstallBeautifyRuntime(owner, hash, bindingName, zhExact, zhPattern
 
 function buildRuntimeBundle(owner, initialSettings) {
   const fnSrc = pageInstallBeautifyRuntime.toString();
+  const qHelperSrc = inspectQueuedItemIsCompact.toString();
+  const guardHelperSrc = evaluateAutoCompactGuard.toString();
   const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS);
-  const hash = createHash('sha256').update(fnSrc + dictSrc).digest('hex').slice(0, 16);
-  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(initialSettings)})`;
+  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + dictSrc).digest('hex').slice(0, 16);
+  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}))`;
   return { code, hash };
 }
 
@@ -5500,6 +7440,8 @@ export function startBeautifyInjector({
   getWallpaperDataUri,
   getWallpaperCatalog,
   getPresets,
+  getModulesMeta,
+  isFreshInstall,
   getTelemetry,
   onInvoke,
   onStatus,
@@ -5611,7 +7553,7 @@ export function startBeautifyInjector({
     const now = Date.now();
     if (lastListAt && now - lastListAt < 4000) return cachedPages;
     let port;
-    try { port = readFileSync(PORT_FILE, 'utf8').split(/\r?\n/)[0].trim(); }
+    try { port = readFileSync(resolveDevToolsPortFile(), 'utf8').split(/\r?\n/)[0].trim(); }
     catch { cdpState = 'missing'; logOnce('DevToolsActivePort not found'); return []; }
     try {
       if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('invalid CDP port');
@@ -5644,7 +7586,9 @@ export function startBeautifyInjector({
     try {
       const pages = await listPages();
       const rawSettings = getSettings ? getSettings() : {};
-      const { recentReveals: _omit, ...pageSettings } = rawSettings;
+      const { recentReveals: _omit, ...basePageSettings } = rawSettings;
+      const freshHold = Boolean(isFreshInstall && isFreshInstall() && !basePageSettings.onboardingCompleted);
+      const pageSettings = freshHold ? { ...basePageSettings, _freshInstallHold: true } : basePageSettings;
       const revMeta = getSettingsMeta ? getSettingsMeta() : { ackClientRev: 0, sidecarRev: 0 };
       const settingsJson = JSON.stringify(pageSettings);
       const settingsSyncKey = settingsJson + ':' + revMeta.ackClientRev + ':' + revMeta.sidecarRev;
@@ -5654,7 +7598,8 @@ export function startBeautifyInjector({
       const wpKey = wpId + ':' + wpDataUri.length;
       const wpCatalog = getWallpaperCatalog ? getWallpaperCatalog() : [];
       const presets = getPresets ? getPresets() : [];
-      const catalogJson = JSON.stringify([wpCatalog, presets]);
+      const modulesMeta = getModulesMeta ? getModulesMeta() : null;
+      const catalogJson = JSON.stringify([wpCatalog, presets, modulesMeta]);
       let okPages = 0;
 
       for (const target of pages) {
@@ -5683,7 +7628,7 @@ export function startBeautifyInjector({
           }
 
           if (entry.lastCatalogJson !== catalogJson) {
-            await evaluate(entry, ctx, `globalThis.__agyBeautifyRuntime?.setCatalogs(${JSON.stringify(wpCatalog)},${JSON.stringify(presets)})`);
+            await evaluate(entry, ctx, `globalThis.__agyBeautifyRuntime?.setCatalogs(${JSON.stringify(wpCatalog)},${JSON.stringify(presets)},${JSON.stringify(modulesMeta)})`);
             entry.lastCatalogJson = catalogJson;
           }
 
@@ -5737,7 +7682,25 @@ export function startBeautifyInjector({
     return false;
   };
 
+  const openWizard = async (step = 1) => {
+    for (const entry of sockets.values()) {
+      if (!entry.context) continue;
+      const ok = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.openWizard(${Number(step) || 1})`);
+      if (ok !== undefined) return Boolean(ok);
+    }
+    return false;
+  };
+
+  const probeLiveDom = async () => {
+    for (const entry of sockets.values()) {
+      if (!entry.context) continue;
+      const res = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.probeLiveDom()`);
+      if (res && typeof res === 'object') return res;
+    }
+    return null;
+  };
+
   const timer = setInterval(tick, INTERVAL_MS);
   void tick();
-  return { stop, tick, triggerCompact, status: () => cdpState, attachedPages: () => sockets.size };
+  return { stop, tick, triggerCompact, openWizard, probeLiveDom, status: () => cdpState, attachedPages: () => sockets.size };
 }

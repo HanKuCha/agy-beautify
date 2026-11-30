@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Standalone helper to generate the Desktop "Antigravity (免 TUN).lnk" shortcut
- * right after downloading AGY Beautify from GitHub (even before launching Antigravity once).
+ * Standalone helper to generate the Desktop "Antigravity (免 TUN)" launcher
+ * (.lnk on Windows, .app on macOS, .desktop on Linux) right after downloading AGY Beautify.
  */
 import { createProxyBridge } from './proxy_bridge.mjs';
 import { createSettingsStore, getConfigDir } from './settings.mjs';

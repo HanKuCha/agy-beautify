@@ -193,6 +193,7 @@ export function parseGenMetadataRow(idx, data) {
     streaming,
     speed,
     modelDisplayName,
+    rawModelId,
   };
 }
 
@@ -200,6 +201,23 @@ export function normalizeModelFamily(rawName) {
   const s = String(rawName || '').trim();
   if (!s) return 'Unknown Model';
   return s.replace(/\s*\((?:off|low|medium|high|extra|xhigh|max|minimal|extra high)(?:\s+thinking)?\)\s*$/i, '').trim() || s;
+}
+
+export function detectModelProvider(modelName, rawModelId = '') {
+  const s = `${modelName || ''} ${rawModelId || ''}`.toLowerCase();
+  if (/gemini|gemma|google|palm/.test(s)) return 'Google';
+  if (/claude|opus|sonnet|haiku|anthropic/.test(s)) return 'Anthropic';
+  if (/gpt|codex|openai|\bo[134](?:-|\b)/.test(s)) return 'OpenAI';
+  if (/deepseek/.test(s)) return 'DeepSeek';
+  if (/qwen/.test(s)) return 'Alibaba';
+  return '会话日志';
+}
+
+function detectAppNameFromDir(convDir) {
+  const norm = String(convDir || '').replace(/\\/g, '/').toLowerCase();
+  if (norm.includes('/antigravity-cli/')) return 'AGY CLI';
+  if (norm.includes('/antigravity-ide/')) return 'AGY IDE';
+  return 'Antigravity';
 }
 
 // API rates ($ USD per 1M tokens)
@@ -252,12 +270,12 @@ export function computeAchievement(totalTokens, totalOutputTokens) {
   };
 }
 
-export function extractPrimaryCommand(cmdLine) {
+export function extractPrimaryCommand(cmdLine, platform = process.platform) {
   if (typeof cmdLine !== 'string') return '';
   const text = cmdLine.trim();
   if (!text) return '';
 
-  // Detect embedded python/node scripts in PowerShell variables/here-strings
+  // Detect embedded python/node scripts in PowerShell / bash variables or here-strings
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
   let pyVarHint = false;
   let nodeVarHint = false;
@@ -268,9 +286,19 @@ export function extractPrimaryCommand(cmdLine) {
       continue;
     }
     if (line.startsWith("@'") || line.startsWith('@"')) continue;
-    // Strip leading cd ... ; or cd ... &&
-    const cleaned = line.replace(/^(?:cd|Set-Location)\s+[^;&|]+(?:&&|;)\s*/i, '').trim();
-    if (!cleaned || cleaned.startsWith('if ') || cleaned.startsWith('foreach') || cleaned.startsWith('try') || cleaned.startsWith('{') || cleaned.startsWith('}')) {
+    // Strip leading cd / export / inline ENV=val / sudo / env prefixes
+    let cleaned = line
+      .replace(/^(?:cd|Set-Location)\s+[^;&|]+(?:&&|;)\s*/i, '')
+      .replace(/^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i, '')
+      .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+))\s+)+/, '')
+      .replace(/^(?:sudo|env)\s+(?:-[A-Za-z]+\s+)*/, '')
+      .trim();
+    if (
+      !cleaned
+      || /^(?:if|then|elif|else|fi|for|foreach|while|until|do|done|case|esac|try|catch|finally)\b/.test(cleaned)
+      || cleaned.startsWith('{')
+      || cleaned.startsWith('}')
+    ) {
       continue;
     }
     const amp = /^&\s+["']?([^"'\s]+)["']?/.exec(cleaned);
@@ -298,7 +326,7 @@ export function extractPrimaryCommand(cmdLine) {
   if (nodeVarHint || /\bnode(?:\.exe)?\b/i.test(text)) return 'node';
   if (/\bgit\b/i.test(text)) return 'git';
   if (/\bnpm\b/i.test(text)) return 'npm';
-  return 'powershell';
+  return platform === 'win32' ? 'powershell' : 'bash';
 }
 
 export function extractSkillName(pathStr) {
@@ -373,20 +401,81 @@ function extractToolCallFromMeta(sm) {
       if (!argsStr.startsWith('{')) continue;
       let command = '';
       let skillName = '';
+      let toolSummary = '';
+      let targetPath = '';
+      let query = '';
       try {
         const args = JSON.parse(argsStr);
         if (name === 'run_command' || name.includes('command') || name.includes('bash')) {
           command = extractPrimaryCommand(args.CommandLine || args.command || args.cmd || '');
         }
-        const pathArg = args.Path || args.AbsolutePath || args.TargetFile || args.FilePath || '';
-        if (typeof pathArg === 'string' && /SKILL\.md$/i.test(pathArg)) {
-          skillName = extractSkillName(pathArg);
+        if (typeof args.toolSummary === 'string' && args.toolSummary.trim()) {
+          toolSummary = args.toolSummary.trim();
         }
+        const pathArg = args.Path || args.AbsolutePath || args.TargetFile || args.FilePath || args.DirectoryPath || '';
+        if (typeof pathArg === 'string' && pathArg.trim()) {
+          targetPath = pathArg.trim();
+          if (/SKILL\.md$/i.test(targetPath)) {
+            skillName = extractSkillName(targetPath);
+          }
+        }
+        if (typeof args.query === 'string' && args.query.trim()) query = args.query.trim();
+        else if (typeof args.Query === 'string' && args.Query.trim()) query = args.Query.trim();
+        else if (typeof args.focus === 'string' && args.focus.trim()) toolSummary = args.focus.trim();
       } catch {}
-      return { name, command, skillName };
+      return { name, command, skillName, toolSummary, targetPath, query };
     }
   }
   return null;
+}
+
+export function extractThoughtFromStepPayload(payloadBuf) {
+  if (!payloadBuf) return { thought: '', reply: '' };
+  try {
+    const top = parsePbMap(Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf));
+    const f20raw = top.get(20)?.[0];
+    if (!Buffer.isBuffer(f20raw)) return { thought: '', reply: '' };
+    const f20 = parsePbMap(f20raw);
+    const readStr = fn => {
+      const b = f20.get(fn)?.[0];
+      if (!Buffer.isBuffer(b) || !b.length) return '';
+      const txt = b.toString('utf8').trim();
+      return txt;
+    };
+    const thought = readStr(3);
+    const reply = readStr(1) || readStr(2);
+    return { thought, reply };
+  } catch {
+    return { thought: '', reply: '' };
+  }
+}
+
+export function formatToolStepLabel(tc) {
+  if (!tc || !tc.name) return { icon: '⚙', label: '调用工具', detail: '' };
+  const n = tc.name.toLowerCase();
+  const shortFile = tc.targetPath ? basename(tc.targetPath.replace(/\\/g, '/')) : '';
+  if (n === 'read_file' || n.includes('view_file') || n.includes('read')) {
+    return { icon: '📖', label: shortFile ? `读取文件 ${shortFile}` : '读取文件', detail: tc.toolSummary || shortFile };
+  }
+  if (n === 'edit_file' || n.includes('replace') || n.includes('multi_replace')) {
+    return { icon: '✎', label: shortFile ? `修改文件 ${shortFile}` : '修改文件', detail: tc.toolSummary || shortFile };
+  }
+  if (n === 'write_file' || n.includes('write_to_file')) {
+    return { icon: '📝', label: shortFile ? `写入文件 ${shortFile}` : '写入文件', detail: tc.toolSummary || shortFile };
+  }
+  if (n === 'run_command' || n.includes('command') || n.includes('bash')) {
+    return { icon: '⚡', label: tc.toolSummary || (tc.command ? `运行命令 (${tc.command})` : '运行终端命令'), detail: tc.command || '' };
+  }
+  if (n.includes('search_web') || n.includes('web_search')) {
+    return { icon: '🔍', label: tc.query ? `搜索网页：${tc.query.slice(0, 36)}` : '搜索网页', detail: tc.query || '' };
+  }
+  if (n.includes('grep') || n.includes('find') || n.includes('list_dir')) {
+    return { icon: '🔎', label: tc.toolSummary || (shortFile ? `检索目录 ${shortFile}` : '检索代码库'), detail: shortFile || tc.query || '' };
+  }
+  if (n.includes('subagent') || n.includes('browser')) {
+    return { icon: '🤖', label: tc.toolSummary || `执行子任务 (${tc.name})`, detail: '' };
+  }
+  return { icon: '⚙', label: tc.toolSummary || `调用工具 ${tc.name}`, detail: shortFile || tc.command || '' };
 }
 
 function dateKeyLocal(ms) {
@@ -521,6 +610,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       let userTurns = 0;
       let plannerStepSec = 0;
       const completedCompacts = [];
+      let pendingCompactCount = 0;
+      let lastUserStepIdx = -1;
+      let lastUserStepMs = 0;
 
       try {
         const stmt = db.prepare(
@@ -528,16 +620,26 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         );
         for (const s of stmt.all()) {
           totalSteps++;
-          if (s.step_type === 14) userTurns++;
-          if (s.step_type === 23 && s.status === 3) {
-            completedCompacts.push({
-              idx: Number(s.idx) || 0,
-              metadata: s.metadata || null,
-              payload: s.compact_payload || null,
-            });
-          }
           const { startMs, endMs, durationSec, map } = readStepTimestamps(s.metadata);
           const atMs = endMs || startMs || 0;
+          if (s.step_type === 14) {
+            userTurns++;
+            if (Number(s.idx) > lastUserStepIdx) {
+              lastUserStepIdx = Number(s.idx);
+              lastUserStepMs = atMs || lastStepMs;
+            }
+          }
+          if (s.step_type === 23) {
+            if (s.status === 3) {
+              completedCompacts.push({
+                idx: Number(s.idx) || 0,
+                metadata: s.metadata || null,
+                payload: s.compact_payload || null,
+              });
+            } else if (s.status === 1 || s.status === 2) {
+              pendingCompactCount++;
+            }
+          }
           if (atMs > 0) {
             stepTimeByIdx.set(s.idx, atMs);
             if (atMs > lastStepMs) lastStepMs = atMs;
@@ -557,6 +659,102 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
               });
             }
           }
+        }
+      } catch {}
+
+      // Extract live turn chain-of-thought & running tool activity (only scans current turn tail)
+      let activity = {
+        running: false,
+        phase: 'idle',
+        startedAtMs: 0,
+        lastActivityMs: walSt?.mtimeMs || lastStepMs || st.mtimeMs,
+        thoughtText: '',
+        thoughtCount: 0,
+        activeTool: null,
+        recentSteps: [],
+        turnStepCount: 0,
+      };
+      try {
+        if (lastUserStepIdx >= 0) {
+          const turnRows = db.prepare(
+            'SELECT idx, step_type, status, metadata, CASE WHEN step_type = 15 THEN step_payload ELSE NULL END AS thought_payload FROM steps WHERE idx > ? ORDER BY idx ASC',
+          ).all(lastUserStepIdx);
+          let hasRunning = false;
+          let runningStep = null;
+          let latestThought = '';
+          let thoughtCount = 0;
+          let latestReply = '';
+          let turnStartMs = lastUserStepMs || 0;
+          let latestActMs = walSt?.mtimeMs || st.mtimeMs;
+          const stepItems = [];
+
+          for (const tr of turnRows) {
+            const ts = readStepTimestamps(tr.metadata);
+            const tMs = ts.endMs || ts.startMs || 0;
+            if (!turnStartMs && ts.startMs) turnStartMs = ts.startMs;
+            if (tMs > latestActMs) latestActMs = tMs;
+            const isRun = tr.status === 2 || tr.status === 1;
+            if (isRun) {
+              hasRunning = true;
+              runningStep = tr;
+            }
+            if (tr.step_type === 15) {
+              const { thought, reply } = extractThoughtFromStepPayload(tr.thought_payload);
+              if (thought) {
+                thoughtCount++;
+                latestThought = thought;
+              }
+              if (reply) latestReply = reply;
+            } else if (tr.step_type === 132) {
+              const tc = extractToolCallFromMeta(ts.map);
+              if (tc && tc.name !== 'update_focus' && tc.name !== 'update_steps') {
+                const fmt = formatToolStepLabel(tc);
+                stepItems.push({
+                  idx: tr.idx,
+                  kind: 'tool',
+                  name: tc.name,
+                  icon: fmt.icon,
+                  label: fmt.label,
+                  detail: fmt.detail,
+                  status: isRun ? 'running' : 'done',
+                });
+              }
+            }
+          }
+
+          let phase = 'idle';
+          let activeTool = null;
+          if (hasRunning && runningStep) {
+            if (runningStep.step_type === 132) {
+              phase = 'tool';
+              const ts = readStepTimestamps(runningStep.metadata);
+              const tc = extractToolCallFromMeta(ts.map);
+              const fmt = formatToolStepLabel(tc);
+              activeTool = { name: tc?.name || 'tool', icon: fmt.icon, label: fmt.label, detail: fmt.detail };
+            } else if (runningStep.step_type === 15) {
+              const { reply } = extractThoughtFromStepPayload(runningStep.thought_payload);
+              phase = reply ? 'responding' : 'thinking';
+            } else {
+              phase = 'thinking';
+            }
+          } else if (turnRows.length === 0 && lastUserStepMs > 0 && Date.now() - lastUserStepMs < 120_000) {
+            // User just submitted a turn and language_server hasn't persisted step 15 yet
+            hasRunning = true;
+            phase = 'connecting';
+          }
+
+          activity = {
+            running: hasRunning,
+            phase,
+            startedAtMs: turnStartMs || lastStepMs || st.mtimeMs,
+            lastActivityMs: latestActMs,
+            thoughtText: latestThought ? latestThought.replace(/\r\n/g, '\n').trim().slice(0, 600) : '',
+            thoughtCount,
+            hasReply: Boolean(latestReply),
+            activeTool,
+            recentSteps: stepItems.slice(-5),
+            turnStepCount: turnRows.length,
+          };
         }
       } catch {}
 
@@ -640,12 +838,16 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         maxContext,
         contextPct: maxContext > 0 ? Math.min(100, Math.round((usedContext / maxContext) * 1000) / 10) : 0,
         compacted,
+        completedCompactCount: completedCompacts.length,
+        hasPendingCompact: pendingCompactCount > 0,
+        lastCompactStepIdx: latestCompact?.idx ?? -1,
         uncachedIn,
         cachedIn,
         replyTokens,
         thinkTokens,
         cacheHitPct,
         speedTokPerSec: lastWithSpeed?.speed ?? null,
+        activity,
         requests: parsed,
         toolEvents,
       };
@@ -668,6 +870,10 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         usedContext: 0,
         maxContext: 200_000,
         contextPct: 0,
+        compacted: false,
+        completedCompactCount: 0,
+        hasPendingCompact: false,
+        lastCompactStepIdx: -1,
         uncachedIn: 0,
         cachedIn: 0,
         replyTokens: 0,
@@ -688,6 +894,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     toolCalls: 0, turns: 0,
     waitSec: 0, thinkSec: 0, replySec: 0, toolSec: 0,
     _speedSum: 0, _speedCount: 0,
+    _ttftSum: 0, _ttftCount: 0, _ttftValues: [],
     _sessions: new Set(),
     _byModel: new Map(),
     _byTool: new Map(),
@@ -697,6 +904,13 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
   const finalizeBucket = b => {
     const avgSpeed = b._speedCount > 0 ? Math.round((b._speedSum / b._speedCount) * 10) / 10 : null;
+    const avgTtft = b._ttftCount > 0 ? Math.round((b._ttftSum / b._ttftCount) * 10) / 10 : null;
+    let p95Ttft = null;
+    if (b._ttftValues.length > 0) {
+      const sorted = [...b._ttftValues].sort((a, c) => a - c);
+      const pIdx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+      p95Ttft = Math.round(sorted[pIdx] * 10) / 10;
+    }
     const totalSec = b.waitSec + b.thinkSec + b.replySec + b.toolSec;
     return {
       tokens: b.tokens,
@@ -712,6 +926,8 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       cachedUsd: roundUsd(b.cachedUsd),
       outputUsd: roundUsd(b.outputUsd),
       avgSpeed,
+      avgTtft,
+      p95Ttft,
       toolCalls: b.toolCalls,
       turns: b.turns,
       sessions: b._sessions.size,
@@ -754,6 +970,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     const byDay84 = new Map();
     const byWorkspace = new Map();
     const allConversations = [];
+    const allRequestLogs = [];
     const metaMap = readConversationMeta();
 
     // Build 140-day (20-week) calendar map ending today
@@ -787,7 +1004,12 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       bucket._sessions.add(convId);
 
       // Timing breakdown: ttft -> waitSec; streaming -> split between thinkSec & replySec by token share
-      if (typeof req.ttft === 'number' && req.ttft > 0) bucket.waitSec += req.ttft;
+      if (typeof req.ttft === 'number' && req.ttft > 0) {
+        bucket.waitSec += req.ttft;
+        bucket._ttftSum += req.ttft;
+        bucket._ttftCount += 1;
+        bucket._ttftValues.push(req.ttft);
+      }
       if (typeof req.streaming === 'number' && req.streaming > 0) {
         const outSum = req.thinkTokens + req.replyTokens;
         const thinkShare = outSum > 0 ? req.thinkTokens / outSum : 0;
@@ -840,6 +1062,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
     let scannedConversations = 0;
     for (const dir of conversationDirs) {
+      const appName = detectAppNameFromDir(dir);
       let entries;
       try { entries = readdirSync(dir); } catch { continue; }
       for (const file of entries) {
@@ -872,6 +1095,30 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
           if (dk === todayKey) addRequestToBucket(rawTotals.today, req, cost, snap.conversationId);
           if (req.atMs >= day7Cutoff) addRequestToBucket(rawTotals.week, req, cost, snap.conversationId);
           if (req.atMs >= day30Cutoff) addRequestToBucket(rawTotals.month, req, cost, snap.conversationId);
+
+          allRequestLogs.push({
+            idx: req.idx,
+            atMs: req.atMs,
+            dateKey: dk,
+            app: appName,
+            provider: detectModelProvider(req.modelDisplayName, req.rawModelId),
+            model: req.modelDisplayName || normalizeModelFamily(req.rawModelId) || 'Unknown',
+            modelFamily: normalizeModelFamily(req.modelDisplayName || req.rawModelId),
+            modelId: req.rawModelId || '',
+            convId: snap.conversationId,
+            convTitle: title.slice(0, 48),
+            workspace,
+            costUsd: roundUsd(cost.totalUsd),
+            savedUsd: roundUsd(cost.savedUsd),
+            uncachedIn: req.uncachedIn || 0,
+            cachedIn: req.cachedIn || 0,
+            totalOut: req.totalOut || 0,
+            thinkTokens: req.thinkTokens || 0,
+            replyTokens: req.replyTokens || 0,
+            ttft: typeof req.ttft === 'number' ? Math.round(req.ttft * 10) / 10 : null,
+            streaming: typeof req.streaming === 'number' ? Math.round(req.streaming * 10) / 10 : null,
+            speed: typeof req.speed === 'number' ? req.speed : null,
+          });
 
           if (byDay84.has(dk)) {
             const d = byDay84.get(dk);
@@ -948,6 +1195,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     }));
     const daily14 = heatmap.slice(-14);
     const sortedConvs = allConversations.sort((a, b) => b.costUsd - a.costUsd);
+    const recentRequests = allRequestLogs
+      .sort((a, b) => (b.atMs - a.atMs) || (b.idx - a.idx))
+      .slice(0, 300);
 
     return {
       scannedConversations,
@@ -963,12 +1213,13 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         .slice(0, 12),
       conversations: sortedConvs,
       topConversations: sortedConvs.slice(0, 6),
+      recentRequests,
     };
   };
 
   const fetchQuota = async () => {
     const now = Date.now();
-    if (now - quotaCache.fetchedAt < 12_000 && quotaCache.groups.length) return quotaCache.groups;
+    if (now - quotaCache.fetchedAt < 30_000 && quotaCache.groups.length) return quotaCache.groups;
     const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
     const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
     if (!addr || !csrf) return quotaCache.groups;

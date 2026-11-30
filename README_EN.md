@@ -1,14 +1,15 @@
 ﻿<div align="center">
   <img src="assets/logo.svg" width="76" height="76" alt="AGY Beautify Logo" />
   <h1>AGY Beautify</h1>
-  <p><strong>All-in-One Liquid Glass Theme, Auto-Compact Context & Token/USD Monitor Plugin for Google Antigravity 2.0</strong></p>
+  <p><strong>Modular Liquid Glass Theme, Plugin Conflict Detector, Cross-Platform No-TUN/CLI Proxy & Token/TTFT Monitor for Google Antigravity 2.0</strong></p>
   <p>
     <a href="README.md">简体中文</a> ·
     <a href="README_EN.md">English</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-1.7.0-10b981?style=flat-square" alt="Version 1.7.0" />
+    <img src="https://img.shields.io/badge/Version-2.0.0-10b981?style=flat-square" alt="Version 2.0.0" />
+    <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
   </p>
@@ -16,30 +17,22 @@
 
 ---
 
-**AGY Beautify** is a zero-dependency, non-invasive native plugin for **Google Antigravity 2.0**. It never modifies `app.asar` or your Antigravity installation — disable or remove the folder anytime for a 100% clean revert.
+**AGY Beautify v2.0.0** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its 12 modules with zero CSS/event residue.
 
-## Key Features
+## What's New in v2.0.0
 
-- **Liquid Glass Engine & Native Titlebar Sync**: Instant `Auto / Light / Dark` switch with automatic Windows `titleBarOverlay` & opposite-tone wallpaper pairing, `Liquid Glass / Frosted / Solid` surface materials, curated light & dark wallpapers, custom image upload (picker, drag-drop, `Ctrl+V`, or local path), and a Reading Glass backdrop.
-- **Bottom-Left Sidebar Dock, Quick Studio, Quota Reset Countdown & Auto-Compact (`/compact`)**: Pinned right above `Settings` in the left sidebar (collapsible to a slim single-row bar), showing live context %, a draggable **auto-compact threshold bar (`40%–95%`, default `80%`)**, one-click `⚡ Compact Now`, and real-time **5h / Weekly Quota & Reset Countdowns** (`Gemini / Claude` pool switcher) with instant post-`/compact` refresh; plus the bottom-bar `✦ xx% · ↻ XhXXm` Quick Studio pill for `<20ms` theme/glass/wallpaper switching.
-- **Gemini Starlight Model & Effort Slider**: Replaces the tall native dropdown with a sleek Liquid Glass stardust effort slider directly above the composer (`Shift+Click` opens the native menu anytime).
-- **Full-Pane Token & USD Monitor (`监控台`)**: Native sidebar entry opening a 3-tab analytics dashboard:
-  - **Overview**: 6 KPI cards (Tokens, USD + RMB, Cache Savings, Tool Calls, Active Time, Sessions), 14-day trend bar chart, SVG Token/Timing donut chart, 20-week interactive activity heatmap, per-model cost breakdown, and live **5h / Weekly Quota & Reset Time** cards.
-  - **Tools & Timings**: Side-by-side Token & Latency donuts, Top 10 Tool Calls (with duration), Top 10 Shell Commands, and Skills / Workspace breakdown.
-  - **All Sessions**: Live search, workspace filters, 4 sort modes, circular SVG context gauges, and click-to-jump navigation.
-- **Full-UI Auto Chinese (`zh-CN`) & Right-Click Reveal File**: `v1.6.1` expands localization across the top menu bar, all Settings tabs, Customizations, Automations, and tooltip attributes (cleanly skipping chat responses/code blocks and restoring on toggle off), alongside right-click `Open in Folder`, `Open`, `Copy Path`, and `Open in Terminal` on any file reference.
-- **Built-in One-Click GitHub Release Updater**: Automatically checks `hongyanmo/agy-beautify` Releases, verifies SHA-256, atomically swaps plugin files with rollback protection, and hot-reloads in place without touching user settings or custom wallpapers.
-- **Zero-Dependency Side-Panel Office Preview (`v1.7.0`)**: Clicking `.docx`, `.xlsx`, `.pptx`, `.csv`, or `.tsv` links in chat or the file tree renders them directly inside Antigravity's right-hand File Viewer (instead of *"Preview is not available"*) — supports Word headings/outline/three-line tables/embedded images with White Paper & Dark Reader modes, multi-sheet Excel/CSV grids with search & copy, responsive PowerPoint slide decks with speaker notes, **automatic live refresh when files change on disk**, and one-click launch in native Office/WPS.
-- **No-TUN Proxy Bridge (`Win & macOS`)**: Automatically creates a dedicated **`Antigravity (免 TUN)`** desktop launcher (`.lnk` on Windows, native `.app` on macOS) with an **optional Start Menu / `~/Applications` shortcut toggle (`v1.7.0`)** for instant Start/Spotlight search, live HTTP CONNECT latency testing, and one-click clean revert.
-
-## No-TUN Proxy Bridge (Windows & macOS — No TUN / Enhanced Mode Required)
-
-1. **Auto-Generated Desktop Launcher**: After installing and enabling AGY Beautify, it automatically creates **`Antigravity (免 TUN).lnk`** (Windows) or a native zero-terminal **`Antigravity (免 TUN).app`** bundle (macOS, using `scutil --proxy` and native `.icns` icon) on your Desktop with a one-time onboarding banner.
-2. **Everyday Usage**: Turn **OFF** TUN / Enhanced mode in Clash / Mihomo / Surge / v2rayN (keep only normal **System Proxy** enabled), then launch via the Desktop **`Antigravity (免 TUN)`** icon or click **Restart in No-TUN Mode** in Quick Studio / Sidecar.
-3. **Need No-TUN Before First Launch?**:
-   - Windows (PowerShell): `node "$env:USERPROFILE\.gemini\config\plugins\agy-beautify\sidecars\beautify_hub\setup_notun.mjs"`
-   - macOS (Terminal): `node ~/.gemini/config/plugins/agy-beautify/sidecars/beautify_hub/setup_notun.mjs`
-4. **Clean Revert Anytime**: Click **Restore** in `AGY Beautify → Proxy` to remove the desktop launcher and restore backed-up shortcuts or user/session env vars (`HKCU\Environment` on Windows, `launchctl` on macOS).
+- **12-Module DIY & 3-Step First-Run Welcome Wizard**: Brand-new installations pause cleanly with zero interference until you pick your modules in a Liquid Glass wizard (Welcome & conflict pre-scan → 12 independent checkboxes + 1-click profiles → Conflict report & 1-click avoid). Disabling Appearance removes 100% of styles/wallpapers/titlebar overrides so you can freely coexist with other theme plugins.
+- **Dual-Layer Plugin Conflict Detection Center**: Combines static inspection of `~/.gemini/config/plugins` (respecting `config.json` enabled/disabled state), environment proxy library checks (Windows `version.dll` / `winhttp.dll`, macOS `DYLD_INSERT_LIBRARIES` / `.dylib`, Linux `LD_PRELOAD`), and a live DOM injection probe with 1-click conflict avoidance.
+- **Official Antigravity Version Status, Safe Mode & 1-Click Safe Uninstall**: Detects installed official client version across Windows/macOS/Linux plus live DOM anchor health; includes 1-click **Safe Mode** (silences all 12 modules) and **1-Click Safe Uninstall** (restores shortcuts/env vars and removes plugin files cleanly).
+- **Monitor Per-Request Call Logs (`调用明细`)**: New 10-column observability table (`Time | App | Provider | Model | Cost | New Input | Output | Cache Hit | Speed tok/s | TTFT`) with Avg Speed, Avg TTFT & P95 TTFT KPI cards, model/search filters, 4 sort modes, pagination, click-to-jump to conversation, plus a 6-row preview card on Overview.
+- **Live Chain-of-Thought & Running Tool Heartbeat**: Streams current thinking summary, active tool call, and heartbeat indicator during long-running turns so you never wonder whether the agent stalled.
+- **Zero-VBS Cross-Platform No-TUN & CLI Proxy (Windows / macOS / Linux)**:
+  - Eliminated all VBScript (`.vbs` / `wscript.exe`) for full Windows 11 24H2+ compatibility;
+  - Fixed Cloud Conversations sync under System Proxy via native WinINet / CFNetwork / GNOME / KDE passthrough and `[::1]` loopback bypass;
+  - Smart restore preserves `--remote-debugging-port=0` by default (preventing translation/dashboard loss), paired with an auto-shown CDP Repair banner (Windows `.lnk`, Linux `~/.local/share/applications/antigravity.desktop` override, macOS signed-app restart & command copy);
+  - Built-in CLI proxy support via user/session env sync, 1-click terminal commands, and zero-pollution `agy-proxy.cmd` / `agy-proxy.sh` wrappers.
+- **Subagent-Safe Auto-Compact Deduplication (Fixes #4)**: 4-layer protection inspecting `[data-testid="queued-messages-card"]` (`queuedUserInputs` / `pendingUserInputs`), active background subagent/task spinners, SQLite `hasPendingCompact`, and `completedCompactCount` prevents duplicate `/compact` submissions even when background subagents run for several minutes.
+- **macOS Edge-to-Edge Immersion, Table Overflow Containment, Light Mode Fixes & Prominent `tok/s` Dock**: Fixes wide Markdown table overflow and Light Mode contrast on macOS/Windows/Linux, and highlights live output speed (`tok/s`) inside the bottom-left sidebar dock.
 
 ## Installation
 
@@ -57,10 +50,9 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### Option 2: Release ZIP
 
-1. Download the latest `agy-beautify-v1.7.0.zip` from **Releases**.
-2. Extract it into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
-3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel.
-4. From `v1.5.0` onward, click **Check Updates / One-Click Update** in Quick Studio, Monitor, or the Sidecar panel whenever a new GitHub Release is published.
+1. Download **`agy-beautify-v2.0.0.zip`** from **Releases**.
+2. Extract into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
+3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 
 ## Tests
 
@@ -68,9 +60,10 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 node --test sidecars/beautify_hub/beautify.test.mjs
 ```
 
-## Privacy
+## Privacy & Safety
 
-100% local and offline. All token, USD, tool, and session analytics are read strictly in read-only mode from your local Antigravity SQLite files — nothing is ever sent to any external server.
+- **100% Local & Read-Only**: All Token, USD, TTFT, speed, tool, and session analytics are read locally from Antigravity's SQLite files — nothing is ever sent to any external server.
+- **Zero-Invasion & Reversible**: Never modifies Antigravity binaries, `app.asar`, or credentials; supports 1-click Safe Mode and 1-click clean uninstall.
 
 ## License
 

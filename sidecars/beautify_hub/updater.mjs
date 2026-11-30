@@ -15,8 +15,19 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { readOsSystemProxy } from './proxy_bridge.mjs';
 
 const execFileAsync = promisify(execFile);
+
+async function buildCurlProxyArgs() {
+  try {
+    const osProxy = await readOsSystemProxy();
+    if (osProxy?.enabled && osProxy?.url) {
+      return ['--proxy', osProxy.url];
+    }
+  } catch {}
+  return [];
+}
 
 export const DEFAULT_REPO_OWNER = 'hongyanmo';
 export const DEFAULT_REPO_NAME = 'agy-beautify';
@@ -119,9 +130,10 @@ async function fetchJsonWithProxyFallback(url, timeoutMs = 10_000) {
       );
       return JSON.parse(stdout);
     }
+    const proxyArgs = await buildCurlProxyArgs();
     const { stdout } = await execFileAsync(
       'curl',
-      ['-fsSL', '--max-time', '12', '-H', 'User-Agent: agy-beautify-updater', '-H', 'Accept: application/vnd.github+json', url],
+      ['-fsSL', '--max-time', '12', ...proxyArgs, '-H', 'User-Agent: agy-beautify-updater', '-H', 'Accept: application/vnd.github+json', url],
       { maxBuffer: 4 * 1024 * 1024, timeout: timeoutMs + 4000 },
     );
     return JSON.parse(stdout);
@@ -154,9 +166,10 @@ async function resolveLatestViaRedirect(owner, repo, timeoutMs = 10_000) {
       );
       finalUrl = stdout.trim();
     } else {
+      const proxyArgs = await buildCurlProxyArgs();
       const { stdout } = await execFileAsync(
         'curl',
-        ['-fsSL', '-o', '/dev/null', '-w', '%{url_effective}', '--max-time', '12', '-H', 'User-Agent: agy-beautify-updater', latestWebUrl],
+        ['-fsSL', '-o', '/dev/null', '-w', '%{url_effective}', '--max-time', '12', ...proxyArgs, '-H', 'User-Agent: agy-beautify-updater', latestWebUrl],
         { timeout: timeoutMs + 4000 },
       );
       finalUrl = stdout.trim();
@@ -216,9 +229,10 @@ async function downloadFileWithProxyFallback(url, destPath, timeoutMs = 45_000) 
       );
       return destPath;
     }
+    const proxyArgs = await buildCurlProxyArgs();
     await execFileAsync(
       'curl',
-      ['-fsSL', '--max-time', '45', '-H', 'User-Agent: agy-beautify-updater', '-o', destPath, url],
+      ['-fsSL', '--max-time', '45', ...proxyArgs, '-H', 'User-Agent: agy-beautify-updater', '-o', destPath, url],
       { timeout: timeoutMs + 5000 },
     );
     return destPath;
@@ -244,11 +258,27 @@ export async function extractZipArchive(zipPath, destDir) {
     );
     return;
   }
-  try {
-    await execFileAsync('unzip', ['-oq', zipPath, '-d', destDir], { timeout: 30_000 });
-  } catch {
-    await execFileAsync('python3', ['-m', 'zipfile', '-e', zipPath, destDir], { timeout: 30_000 });
+  const attempts = process.platform === 'darwin'
+    ? [
+        ['unzip', ['-oq', zipPath, '-d', destDir]],
+        ['ditto', ['-xk', zipPath, destDir]],
+        ['python3', ['-m', 'zipfile', '-e', zipPath, destDir]],
+      ]
+    : [
+        ['unzip', ['-oq', zipPath, '-d', destDir]],
+        ['bsdtar', ['-xf', zipPath, '-C', destDir]],
+        ['python3', ['-m', 'zipfile', '-e', zipPath, destDir]],
+      ];
+  let lastErr = null;
+  for (const [cmd, args] of attempts) {
+    try {
+      await execFileAsync(cmd, args, { timeout: 30_000 });
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
   }
+  throw lastErr || new Error('无法解压 ZIP 更新包，请确认系统安装了 unzip 或 python3');
 }
 
 function locateExtractedPluginRoot(extractDir) {
