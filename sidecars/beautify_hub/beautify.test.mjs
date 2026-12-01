@@ -5,13 +5,46 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { deflateRawSync } from 'node:zlib';
 import { detectOfficialAntigravityVersion, readPackageVersionFromAsar, scanPluginConflicts } from './conflict_detector.mjs';
+import {
+  AUTO_FINALIZE_PROMPT,
+  bridgeHttpRequest,
+  buildDshOverlayYaml,
+  buildDshSpawnSpec,
+  buildProviderProxyEnv,
+  buildSubagentPrompt,
+  buildTaskMonitorSnapshot,
+  capPermissionMode,
+  computeCacheHitPct,
+  computePromptTokens,
+  computeTimeoutPlan,
+  createExtSubagentManager,
+  DEFAULT_EXT_SUBAGENT_STATE,
+  isExtSubagentEffective,
+  isRiskOrRateLimitError,
+  makeStickySessionKey,
+  MCP_SAFE_SYNC_WAIT_MS,
+  parseDesktopModelCatalog,
+  parseDshJsonLine,
+  pickDefaultModelTarget,
+  readExtSubagentState,
+  redactSecrets,
+  resolveEffectiveModelTarget,
+  sanitizeDshModel,
+  setConversationOverride,
+  updateExtSubagentState,
+} from './ext_subagent.mjs';
+import { processExtSubagentHook } from '../../hooks/ext_subagent_hook.mjs';
+import { handleMcpJsonRpc } from '../../mcp/dsh_mcp_server.mjs';
 import { translateUiText } from './i18n_dict.mjs';
 import {
+  discoverLinuxProcCdpHints,
   evaluateAutoCompactGuard,
   inspectQueuedItemIsCompact,
   isForeignThemeStyle,
+  resolveDevToolsPortCandidates,
   resolveDevToolsPortFile,
 } from './injector.mjs';
+import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
 import { isOfficePreviewable, previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import {
   buildExplorerSelectArgs,
@@ -35,6 +68,7 @@ import {
   readLinuxUserEnvState,
   repairLinuxCdpDesktopEntry,
   repairWindowsCdpShortcuts,
+  resolveAntigravityExecutable,
   restoreLinuxCdpDesktopEntry,
   syncLinuxDesktopEntries,
   syncLinuxUserEnv,
@@ -47,6 +81,7 @@ import {
   createSettingsStore,
   DEFAULT_SETTINGS,
   deleteCustomWallpaper,
+  FONT_PRESETS,
   getPresetPatch,
   importWallpaperFromLocalPath,
   listWallpapers,
@@ -54,10 +89,14 @@ import {
   MODULES_CATALOG,
   ONBOARDING_VERSION,
   PRESETS,
+  resolveEffectiveFontKey,
   resolveWallpaperDataUri,
+  sanitizeCustomFontFamily,
   saveCustomWallpaper,
 } from './settings.mjs';
 import {
+  classifyToolCategory,
+  computeDecodeSpeed,
   createTelemetryEngine,
   detectModelProvider,
   estimatePostCompactContext,
@@ -68,7 +107,8 @@ import {
   normalizeModelFamily,
   parseQuotaGroups,
 } from './telemetry.mjs';
-import { applyUpdateFromZip, compareSemver, pickReleaseZipAsset } from './updater.mjs';
+import { applyUpdateFromZip, compareSemver, extractZipPureNode, pickReleaseZipAsset } from './updater.mjs';
+import { createSidebarHtml } from './ui_html.mjs';
 import { createSidebarScript } from './ui_script.mjs';
 
 test('i18n dictionary translates exact and patterned Antigravity UI strings', () => {
@@ -980,10 +1020,10 @@ test('telemetry live chain-of-thought extraction parses running thoughts & tool 
   }
 });
 
-test('modular catalog covers all 12 independent feature toggles and onboarding persistence', () => {
-  assert.equal(MODULES_CATALOG.length, 12);
+test('modular catalog covers all 13 independent feature toggles and onboarding persistence', () => {
+  assert.equal(MODULES_CATALOG.length, 13);
   const keys = new Set(MODULES_CATALOG.map(m => m.settingKey));
-  assert.equal(keys.size, 12);
+  assert.equal(keys.size, 13);
   for (const m of MODULES_CATALOG) {
     assert.ok(m.settingKey in DEFAULT_SETTINGS, `DEFAULT_SETTINGS should include ${m.settingKey}`);
   }
@@ -1561,7 +1601,8 @@ test('telemetry exposes per-request recentRequests with timestamps, TTFT, speed,
     assert.equal(r0.app, 'Antigravity');
     assert.equal(r0.provider, 'Anthropic');
     assert.equal(r0.ttft, 4.2);
-    assert.equal(r0.speed, 80);
+    assert.equal(r0.speed, 137.9);
+    assert.equal(r0.e2eSpeed, 80);
     assert.equal(r1.idx, 1);
     assert.equal(r1.provider, 'Google');
     assert.equal(r1.ttft, 20.4);
@@ -1715,6 +1756,974 @@ test('Issue #6 regression: live DOM style probe ignores Antigravity native home-
     assert.equal(revHit.canCleanupResidue, true);
     assert.equal(revHit.cleanupTarget, 'reveal');
     assert.match(revHit.sourceName, /残留/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('atmosphere presets include Cyberpunk (#41) and Organic Biophilic (#42), remove Pixel Art / Minimal Frost, and migrate legacy settings', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-themes-'));
+  try {
+    const ids = new Set(PRESETS.map(p => p.id));
+    assert.equal(ids.has('cyberpunk-night'), true);
+    assert.equal(ids.has('organic-biophilic'), true);
+    assert.equal(ids.has('pixel-art-retro'), false);
+    assert.equal(ids.has('focus-minimal'), false);
+
+    const wps = listWallpapers(join(root, 'empty-wps'));
+    assert.equal(wps.some(w => w.id === 'pixel-art-gameboy'), false);
+    for (const [presetId, expectedSkin, expectedWp, expectedMode, expectedPrefix] of [
+      ['cyberpunk-night', 'cyberpunk', 'cyberpunk-neon-city', 'dark', 'data:image/jpeg;base64,'],
+      ['organic-biophilic', 'organic-biophilic', 'organic-biophilic-grove', 'light', 'data:image/svg+xml;base64,'],
+    ]) {
+      const patch = getPresetPatch(presetId);
+      assert.ok(patch, `missing preset patch for ${presetId}`);
+      assert.equal(patch.themeSkin, expectedSkin);
+      assert.equal(patch.wallpaperId, expectedWp);
+      assert.equal(patch.themeMode, expectedMode);
+      assert.equal(wps.some(w => w.id === expectedWp && w.builtin), true);
+      assert.ok(resolveWallpaperDataUri(expectedWp, join(root, 'empty-wps')).startsWith(expectedPrefix));
+    }
+
+    // Classic presets cleanly reset themeSkin to default
+    assert.equal(getPresetPatch('liquid-dark')?.themeSkin, 'default');
+    assert.equal(getPresetPatch('clean-native')?.themeSkin, 'default');
+
+    // Settings store persists valid themeSkin and gracefully migrates removed presets/wallpapers
+    const store = createSettingsStore(join(root, 'settings.json'));
+    store.update(getPresetPatch('cyberpunk-night'));
+    assert.equal(store.read().themeSkin, 'cyberpunk');
+    assert.equal(store.read().activePreset, 'cyberpunk-night');
+    store.update({ activePreset: 'pixel-art-retro', themeSkin: 'pixel-art', wallpaperId: 'pixel-art-gameboy', themeFont: 'pixel-art' });
+    assert.equal(store.read().activePreset, DEFAULT_SETTINGS.activePreset);
+    assert.equal(store.read().themeSkin, 'default');
+    assert.equal(store.read().wallpaperId, DEFAULT_SETTINGS.wallpaperId);
+    assert.equal(store.read().themeFont, 'auto');
+    store.update({ activePreset: 'focus-minimal' });
+    assert.equal(store.read().activePreset, DEFAULT_SETTINGS.activePreset);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('theme font presets, auto-matching per atmosphere skin, custom font sanitization & UI script syntax', () => {
+  assert.ok(FONT_PRESETS.length >= 8);
+  for (const id of ['auto', 'native', 'cyberpunk', 'organic-biophilic', 'wenkai', 'editorial', 'mono', 'custom']) {
+    assert.ok(FONT_PRESETS.some(f => f.id === id), `missing font preset: ${id}`);
+  }
+  assert.equal(FONT_PRESETS.some(f => f.id === 'pixel-art'), false);
+  assert.equal(DEFAULT_SETTINGS.themeFont, 'auto');
+  assert.equal(resolveEffectiveFontKey({ themeFont: 'auto', themeSkin: 'cyberpunk' }), 'cyberpunk');
+  assert.equal(resolveEffectiveFontKey({ themeFont: 'auto', themeSkin: 'organic-biophilic' }), 'organic-biophilic');
+  assert.equal(resolveEffectiveFontKey({ themeFont: 'auto', themeSkin: 'default' }), 'native');
+  assert.equal(resolveEffectiveFontKey({ themeFont: 'wenkai', themeSkin: 'cyberpunk' }), 'wenkai');
+  assert.equal(resolveEffectiveFontKey({ themeFont: 'native', themeSkin: 'cyberpunk' }), 'native');
+
+  assert.equal(sanitizeCustomFontFamily('Maple Mono; body { display:none }'), 'Maple Mono body display:none');
+  assert.equal(sanitizeCustomFontFamily('  霞鹜文楷  '), '霞鹜文楷');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-font-test-'));
+  try {
+    const store = createSettingsStore(join(dir, 'settings.json'));
+    assert.equal(store.read().themeFont, 'auto');
+    const u1 = store.update({ themeFont: 'wenkai', customFontFamily: 'Maple Mono' });
+    assert.equal(u1.themeFont, 'wenkai');
+    assert.equal(u1.customFontFamily, 'Maple Mono');
+    const u2 = store.update({ themeFont: 'invalid-font-id' });
+    assert.equal(u2.themeFont, 'auto');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const scriptSrc = createSidebarScript();
+  assert.doesNotThrow(() => new Function(scriptSrc));
+});
+
+test('Linux hardening: LF-only POSIX scripts/.desktop, loopbackFetch proxy bypass, /proc CDP discovery, AppImage/Flatpak, $TERMINAL, and pure-Node ZIP extract', async () => {
+  // 1. Generated POSIX shell scripts MUST contain zero CR (\r) bytes
+  const launchSh = buildPosixLauncherSh();
+  const cliSh = buildPosixCliProxySh();
+  assert.equal(launchSh.includes('\r'), false, 'launch_antigravity_notun.sh must be LF-only');
+  assert.equal(cliSh.includes('\r'), false, 'agy-proxy.sh must be LF-only');
+  assert.ok(launchSh.startsWith('#!/usr/bin/env bash\n'));
+  assert.ok(cliSh.startsWith('#!/usr/bin/env bash\n'));
+
+  // 2. loopbackFetch bypasses broken HTTP_PROXY + NODE_USE_ENV_PROXY=1
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => { res.end('LOOPBACK_OK'); });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const prevProxy = process.env.HTTP_PROXY;
+  const prevUse = process.env.NODE_USE_ENV_PROXY;
+  const prevNoProxy = process.env.NO_PROXY;
+  try {
+    const port = srv.address().port;
+    process.env.HTTP_PROXY = 'http://127.0.0.1:19999';
+    process.env.NODE_USE_ENV_PROXY = '1';
+    process.env.NO_PROXY = '';
+    const r = await loopbackFetch(`http://127.0.0.1:${port}/ping`);
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), 'LOOPBACK_OK');
+    const np = ensureLoopbackNoProxy({});
+    assert.ok(np.includes('127.0.0.1') && np.includes('localhost') && np.includes('[::1]'));
+  } finally {
+    srv.close();
+    if (prevProxy === undefined) delete process.env.HTTP_PROXY; else process.env.HTTP_PROXY = prevProxy;
+    if (prevUse === undefined) delete process.env.NODE_USE_ENV_PROXY; else process.env.NODE_USE_ENV_PROXY = prevUse;
+    if (prevNoProxy === undefined) delete process.env.NO_PROXY; else process.env.NO_PROXY = prevNoProxy;
+  }
+
+  // 3. Linux /proc CDP discovery + multi-candidate newest-mtime sorting + AppImage/Flatpak resolution
+  const root = mkdtempSync(join(tmpdir(), 'agy-linux-hardening-'));
+  try {
+    const procDir = join(root, 'proc');
+    const p1 = join(procDir, '1234');
+    mkdirSync(p1, { recursive: true });
+    const customProfile = join(root, 'custom-agy-profile');
+    mkdirSync(customProfile, { recursive: true });
+    writeFileSync(join(customProfile, 'DevToolsActivePort'), '41234\n/devtools/browser/abc\n', 'utf8');
+    writeFileSync(
+      join(p1, 'cmdline'),
+      ['/opt/google/antigravity/antigravity', `--user-data-dir=${customProfile}`, '--remote-debugging-port=42222'].join('\0'),
+      'utf8',
+    );
+    const hints = discoverLinuxProcCdpHints({ procDir });
+    assert.deepEqual(hints.userDataDirs, [customProfile]);
+    assert.deepEqual(hints.directPorts, ['42222']);
+
+    const cands = resolveDevToolsPortCandidates({
+      platform: 'linux',
+      home: join(root, 'fakehome'),
+      env: { XDG_CONFIG_HOME: join(root, 'fakehome', '.config') },
+      procDir,
+    });
+    assert.equal(cands.files[0], join(customProfile, 'DevToolsActivePort'));
+    assert.deepEqual(cands.directPorts, ['42222']);
+
+    // AppImage & AUR binary detection
+    const appImg = join(root, 'Antigravity-2.36.0.AppImage');
+    writeFileSync(appImg, '', 'utf8');
+    assert.equal(
+      resolveAntigravityExecutable('/usr/bin/node', { platform: 'linux', env: { APPIMAGE: appImg }, home: root }),
+      appImg,
+    );
+
+    // Desktop override preserves matched filename (google-antigravity.desktop) and stays LF-only
+    const sysApps = join(root, 'sys-apps');
+    const userApps = join(root, 'user-apps');
+    mkdirSync(sysApps, { recursive: true });
+    writeFileSync(join(sysApps, 'google-antigravity.desktop'), '[Desktop Entry]\r\nName=Antigravity\r\nExec=/opt/google/antigravity/antigravity %U\r\n', 'utf8');
+    const rep = repairLinuxCdpDesktopEntry({
+      configDir: join(root, 'cfg'),
+      appsDir: userApps,
+      sysAppsDirs: [sysApps],
+    });
+    assert.equal(rep.ok, true);
+    assert.equal(rep.patched[0], join(userApps, 'google-antigravity.desktop'));
+    const patchedTxt = readFileSync(rep.patched[0], 'utf8');
+    assert.equal(patchedTxt.includes('\r'), false, 'patched .desktop must be LF-only');
+    assert.ok(patchedTxt.includes('--remote-debugging-port=0'));
+
+    // Desktop launcher uses /usr/bin/env bash and LF-only
+    const deskDir = join(root, 'Desktop');
+    const deskRes = syncLinuxDesktopEntries({
+      enable: true,
+      shPath: '/home/demo/launch.sh',
+      desktopDir: deskDir,
+      appsDir: userApps,
+      includeStartMenu: false,
+    });
+    assert.equal(deskRes.ok, true);
+    const deskTxt = readFileSync(deskRes.desktopShortcut, 'utf8');
+    assert.equal(deskTxt.includes('\r'), false);
+    assert.ok(deskTxt.includes('Exec=/usr/bin/env bash'));
+
+    // $TERMINAL preference in buildLinuxTerminalCommand
+    const termCmd = buildLinuxTerminalCommand('/srv/demo', {
+      hasCommand: cmd => cmd === 'kitty' || cmd === 'gnome-terminal',
+      env: { TERMINAL: 'kitty' },
+    });
+    assert.equal(termCmd.command, 'kitty');
+
+    // Pure-Node ZIP extraction works without unzip/bsdtar/python3 and blocks path traversal
+    const zipFile = join(root, 'pkg.zip');
+    writeFileSync(zipFile, buildTestZip({ 'agy-beautify/plugin.json': '{"name":"agy-beautify","version":"2.1.0"}' }));
+    const extDir = join(root, 'extracted');
+    extractZipPureNode(zipFile, extDir);
+    assert.equal(JSON.parse(readFileSync(join(extDir, 'agy-beautify', 'plugin.json'), 'utf8')).version, '2.1.0');
+
+    const evilZip = join(root, 'evil.zip');
+    writeFileSync(evilZip, buildTestZip({ '../escape.txt': 'bad' }));
+    assert.throws(() => extractZipPureNode(evilZip, join(root, 'safe-out')), /非法路径/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent (DeepSeek Harness): state gating, permission ceiling, overlay YAML, hooks, MCP & bridge', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-subagent-'));
+  try {
+    const statePath = join(root, 'ext-subagent-state.json');
+
+    // 1. Default OFF state & module/global/per-session override precedence
+    const st0 = readExtSubagentState(statePath);
+    assert.equal(st0.moduleEnabled, false);
+    assert.equal(isExtSubagentEffective(st0, 'conv-a'), false);
+
+    // Module enabled + global disabled + per-session override ON/OFF
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: false }, statePath);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-a'), false);
+    setConversationOverride('conv-a', 'on', statePath);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-a'), true);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-b'), false);
+
+    // Global ON, but conv-a explicitly OFF
+    updateExtSubagentState({ globalEnabled: true }, statePath);
+    setConversationOverride('conv-a', 'off', statePath);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-a'), false);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-b'), true);
+
+    // Module disabled overrides everything
+    updateExtSubagentState({ moduleEnabled: false }, statePath);
+    assert.equal(isExtSubagentEffective(readExtSubagentState(statePath), 'conv-b'), false);
+
+    // 2. Permission ceiling never allows MCP caller to escalate past user lock
+    assert.equal(capPermissionMode('workspace-write', 'read-only'), 'read-only');
+    assert.equal(capPermissionMode('danger-full-access', 'read-only'), 'read-only');
+    assert.equal(capPermissionMode('read-only', 'workspace-write'), 'read-only');
+    assert.equal(capPermissionMode('danger-full-access', 'workspace-write'), 'workspace-write');
+    assert.equal(capPermissionMode('', 'workspace-write'), 'workspace-write');
+
+    // 3. Overlay YAML generation (LF-only, model injection guard)
+    assert.equal(sanitizeDshModel('deepseek-reasoner'), 'deepseek-reasoner');
+    assert.equal(sanitizeDshModel('bad\nmodel: hacked'), 'deepseek-chat');
+    const ymlAcc = buildDshOverlayYaml({ authMode: 'auto', model: 'deepseek-reasoner', hasAccountHint: true, platform: 'win32' });
+    assert.equal(ymlAcc.includes('\r'), false);
+    assert.ok(ymlAcc.includes('provider: deepseek-account'));
+    assert.ok(ymlAcc.includes('model: deepseek-reasoner'));
+    assert.ok(ymlAcc.includes('id: authorization'));
+
+    const ymlKey = buildDshOverlayYaml({ authMode: 'deepseek-official', model: 'deepseek-chat', hasAccountHint: true });
+    assert.ok(ymlKey.includes('provider: deepseek-official'));
+    assert.equal(ymlKey.includes('deepseek-account'), false);
+
+    // 4. Direct Electron spawn spec uses ELECTRON_RUN_AS_NODE=1, stdin '-', shell=false, windowsHide=true
+    const spec = buildDshSpawnSpec({
+      detected: {
+        installed: true,
+        mode: 'electron-direct',
+        exePath: 'E:\\dsh\\DeepSeek Harness.exe',
+        cliJsPath: 'E:\\dsh\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js',
+        displayPath: 'E:\\dsh\\resources\\runtime\\cli\\bin\\dsh.cmd',
+      },
+      overlayPath: join(root, 'overlay.yml'),
+      permissionMode: 'read-only',
+      sessionId: 'session-abc-123',
+    });
+    assert.equal(spec.shell, false);
+    assert.equal(spec.windowsHide, true);
+    assert.equal(spec.env.ELECTRON_RUN_AS_NODE, '1');
+    assert.equal(spec.args[0], '--expose-internals');
+    assert.ok(spec.args.includes('--session-id'));
+    assert.equal(spec.args[spec.args.length - 1], '-');
+
+    // 5. Secret redaction & NDJSON parsing
+    assert.equal(redactSecrets('key sk-1234567890abcdef1234 Bearer abcdefghijklmnopqrst', ['my-secret-val']).includes('1234567890'), false);
+    assert.equal(redactSecrets('leak my-secret-val here', ['my-secret-val']).includes('my-secret-val'), false);
+    assert.equal(parseDshJsonLine('{"type":"final","text":"PONG"}')?.text, 'PONG');
+    assert.equal(parseDshJsonLine('not-json'), null);
+
+    // 6. Lifecycle Hooks: zero-bloat prefix-cache-safe injection + PreToolUse hard gate
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: false, sessionOverrides: {}, conversations: {} }, statePath);
+    const hOff1 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-hook', cwd: root }, { statePath });
+    assert.deepEqual(hOff1, {}, 'OFF conversation injects nothing (zero cache impact)');
+
+    const hDeny = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-hook', toolCall: { name: 'mcp_agy-dsh-subagent_dsh_run' } }, { statePath });
+    assert.equal(hDeny.decision, 'deny');
+
+    const hStopAllow = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-hook', toolCall: { name: 'dsh_stop' } }, { statePath });
+    assert.equal(hStopAllow.decision, 'allow');
+
+    // Flip ON -> injects once, second turn injects nothing
+    setConversationOverride('conv-hook', 'on', statePath);
+    const hOn1 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-hook', cwd: root }, { statePath });
+    assert.equal(hOn1.injectSteps?.length, 1);
+    assert.match(hOn1.injectSteps[0].systemMessage.systemMessage, /External Subagent ON/);
+
+    const hOn2 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-hook', cwd: root }, { statePath });
+    assert.deepEqual(hOn2, {}, 'Repeat turn while unchanged injects nothing');
+
+    const hAllow = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-hook', toolCall: { name: 'dsh_run' } }, { statePath });
+    assert.equal(hAllow.decision, 'allow');
+
+    // Flip OFF -> injects one-time OFF notice, next turn injects nothing
+    setConversationOverride('conv-hook', 'off', statePath);
+    const hOffNotice = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-hook', cwd: root }, { statePath });
+    assert.equal(hOffNotice.injectSteps?.length, 1);
+    assert.match(hOffNotice.injectSteps[0].systemMessage.systemMessage, /External Subagent OFF/);
+    const hOffSteady = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-hook', cwd: root }, { statePath });
+    assert.deepEqual(hOffSteady, {});
+
+    // 7. MCP JSON-RPC 2.0 handler + hard refusal when OFF
+    const initRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }, { configDir: root });
+    assert.equal(initRes.result.serverInfo.name, 'agy-dsh-subagent');
+    const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { configDir: root });
+    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_status', 'dsh_stop', 'dsh_info']);
+
+    const callBlocked = await handleMcpJsonRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'dsh_run', arguments: { task: 'hello', conversation_id: 'conv-hook' } },
+    }, { configDir: root });
+    assert.equal(callBlocked.result.isError, true);
+    assert.match(callBlocked.result.content[0].text, /DISABLED/);
+
+    // 8. Loopback bridge auth guard & health check
+    const mgr = createExtSubagentManager({ configDir: root });
+    const bridge = await mgr.startBridge();
+    try {
+      assert.ok(bridge && bridge.port > 0);
+      await assert.rejects(
+        () => bridgeHttpRequest({ port: bridge.port, token: 'wrong-token', method: 'GET', path: '/bridge/health' }),
+        /Forbidden/,
+      );
+      const health = await bridgeHttpRequest({ port: bridge.port, token: bridge.token, method: 'GET', path: '/bridge/health' });
+      assert.equal(health.ok, true);
+      const infoRes = await handleMcpJsonRpc({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'dsh_info', arguments: { conversation_id: 'conv-hook' } },
+      }, { configDir: root });
+      assert.equal(infoRes.result.isError, false);
+      assert.equal(JSON.parse(infoRes.result.content[0].text).enabledForConversation, false);
+    } finally {
+      await mgr.stopBridge();
+    }
+
+    // 9. Sidecar HTML & JS integrity
+    const html = createSidebarHtml();
+    assert.ok(html.includes('id="tab-subagent"'));
+    assert.ok(html.includes('id="chkExtSessionEnabled"'));
+    assert.ok(html.includes('id="btnExtPing"'));
+    assert.ok(html.includes('id="selExtDefaultModel"'));
+    assert.ok(html.includes('id="segExtRouting"'));
+    assert.doesNotThrow(() => new Function(createSidebarScript()));
+    assert.ok(MODULES_CATALOG.some(m => m.id === 'extSubagent' && m.defaultEnabled === false));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent v2: Desktop free model catalog, dual-orchestration routing, proxy isolation & anti-ban guards', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-catalog-'));
+  try {
+    const fakeDshHome = join(root, '.dsh');
+    const deskDir = join(fakeDshHome, 'profiles', 'desktop');
+    const wbDir = join(deskDir, 'node_modules', 'dsh-connect-workbuddy', 'lib');
+    mkdirSync(wbDir, { recursive: true });
+    writeFileSync(join(wbDir, 'index.js'), 'export default {};\n', 'utf8');
+    writeFileSync(join(deskDir, 'cordis.patch.yml'), [
+      '- id: agent-default-model',
+      '  config:',
+      '    provider: magpie',
+      '    model: qoder/fast',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config:',
+      '    providers:',
+      '      magpie:',
+      '        displayName: Magpie',
+      '        baseURL: http://127.0.0.1:3425/v1',
+      '        models:',
+      '          - id: qoder/fast',
+      '            name: Fast · Qoder',
+      '- id: dsh-connect-workbuddy',
+      '  name: dsh-connect-workbuddy',
+      '  config:',
+      '    regions:',
+      '      global:',
+      '        lastCatalog:',
+      '          - id: deepseek-v4.1-flash',
+      '            name: Deepseek-V4.1-Flash',
+      '            creditMultiplier: 0',
+      '          - id: gpt-6-astra',
+      '            name: GPT-6-Astra',
+      '            creditMultiplier: 6.67',
+      '      cn:',
+      '        lastCatalog:',
+      '          - id: hy4flash-free',
+      '            name: Hy4 flash',
+      '            creditMultiplier: 0',
+    ].join('\n') + '\n', 'utf8');
+
+    // 1. Desktop model catalog parses 0x free models and prioritizes them first
+    const cat = parseDesktopModelCatalog(fakeDshHome);
+    assert.equal(cat.freeModels.length, 2);
+    assert.equal(cat.models[0].provider, 'workbuddy-global');
+    assert.equal(cat.models[0].id, 'deepseek-v4.1-flash');
+    assert.equal(cat.models[0].free, true);
+    assert.ok(cat.models.some(m => m.provider === 'magpie' && m.id === 'qoder/fast'));
+
+    // 2. Default target auto-picks 0x free Desktop model (never paid DeepSeek API!)
+    const state = readExtSubagentState(join(root, 'state.json'));
+    const def = pickDefaultModelTarget(state, cat);
+    assert.equal(def.provider, 'workbuddy-global');
+    assert.equal(def.model, 'deepseek-v4.1-flash');
+
+    // 3. Dual-orchestration routing policies
+    // (a) orchestrator-free allows free models, blocks expensive 6.67x model & falls back safely
+    const rFreeOk = resolveEffectiveModelTarget({
+      state: { ...state, modelRoutingPolicy: 'orchestrator-free' },
+      catalog: cat,
+      requestedModelKey: 'workbuddy::hy4flash-free',
+      fromPanel: false,
+    });
+    assert.equal(rFreeOk.provider, 'workbuddy');
+    assert.equal(rFreeOk.model, 'hy4flash-free');
+    assert.equal(rFreeOk.enforcedFallback, false);
+
+    const rExpBlocked = resolveEffectiveModelTarget({
+      state: { ...state, modelRoutingPolicy: 'orchestrator-free' },
+      catalog: cat,
+      requestedModelKey: 'workbuddy-global::gpt-6-astra',
+      fromPanel: false,
+    });
+    assert.equal(rExpBlocked.enforcedFallback, true);
+    assert.equal(rExpBlocked.model, 'deepseek-v4.1-flash');
+
+    // (b) user-locked strictly enforces user's default model even when main model asks for another free model
+    const rLocked = resolveEffectiveModelTarget({
+      state: { ...state, modelRoutingPolicy: 'user-locked' },
+      catalog: cat,
+      requestedModelKey: 'workbuddy::hy4flash-free',
+      fromPanel: false,
+    });
+    assert.equal(rLocked.enforcedFallback, true);
+    assert.equal(rLocked.model, 'deepseek-v4.1-flash');
+
+    // (c) User panel manual orchestration ALWAYS honors user's explicit model choice
+    const rUser = resolveEffectiveModelTarget({
+      state: { ...state, modelRoutingPolicy: 'user-locked' },
+      catalog: cat,
+      requestedModelKey: 'magpie::qoder/fast',
+      fromPanel: true,
+    });
+    assert.equal(rUser.provider, 'magpie');
+    assert.equal(rUser.model, 'qoder/fast');
+    assert.equal(rUser.enforcedFallback, false);
+
+    // (d) Role preset routing
+    const rRole = resolveEffectiveModelTarget({
+      state: {
+        ...state,
+        rolePresets: [{ id: 'debugger', name: '排错架构师', icon: '🧠', permissionMode: 'read-only', modelKey: 'magpie::qoder/fast' }],
+      },
+      catalog: cat,
+      roleId: 'debugger',
+      fromPanel: false,
+    });
+    assert.equal(rRole.provider, 'magpie');
+    assert.equal(rRole.model, 'qoder/fast');
+
+    // 4. Overlay YAML injects WorkBuddy plugin file:// URL or llm-pi-ai provider cleanly
+    const wbYml = buildDshOverlayYaml({ provider: 'workbuddy-global', model: 'deepseek-v4.1-flash', dshHome: fakeDshHome });
+    assert.equal(wbYml.includes('\r'), false);
+    assert.ok(wbYml.includes('- insert:'));
+    assert.ok(wbYml.includes('file://'));
+    assert.ok(wbYml.includes('provider: workbuddy-global'));
+
+    const piYml = buildDshOverlayYaml({ provider: 'magpie', model: 'qoder/fast', dshHome: fakeDshHome });
+    assert.ok(piYml.includes('- id: llm-pi-ai'));
+    assert.ok(piYml.includes('provider: magpie'));
+
+    // 5. Proxy isolation: CN workbuddy drops inherited foreign proxy; loopback always in NO_PROXY
+    const baseEnv = { HTTP_PROXY: 'http://127.0.0.1:7897', HTTPS_PROXY: 'http://127.0.0.1:7897', NODE_USE_ENV_PROXY: '1' };
+    const cnEnv = buildProviderProxyEnv('workbuddy', baseEnv);
+    assert.equal(cnEnv.HTTP_PROXY, undefined);
+    assert.equal(cnEnv.NODE_USE_ENV_PROXY, undefined);
+    assert.ok(cnEnv.NO_PROXY.includes('127.0.0.1'));
+
+    const glEnv = buildProviderProxyEnv('workbuddy-global', baseEnv);
+    assert.equal(glEnv.HTTP_PROXY, 'http://127.0.0.1:7897');
+    assert.ok(glEnv.NO_PROXY.includes('127.0.0.1'));
+
+    // 6. Anti-ban circuit breaker error detector & default staggered 2-way concurrency
+    assert.equal(state.maxConcurrent, 2);
+    assert.equal(state.cooldownSec, 2);
+    assert.equal(isRiskOrRateLimitError('http 429 Too Many Requests'), true);
+    assert.equal(isRiskOrRateLimitError('401 Authorization Required'), true);
+    assert.equal(isRiskOrRateLimitError('ENOENT file not found'), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent v3: accurate input cache hit math, Ping exclusion, prefix-stable prompt & orchestration modes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-cache-'));
+  try {
+    // 1. Prompt KV cache hit formula MUST exclude outputTokens from denominator
+    const usage = { inputTokens: 975, outputTokens: 1162, cacheReadTokens: 6400, cacheWriteTokens: 0, totalTokens: 8537 };
+    assert.equal(computePromptTokens(usage), 7375);
+    assert.equal(computeCacheHitPct(usage), 87); // 6400 / 7375 = 86.78% -> 87% (NOT 6400/8537 = 75%!)
+    assert.equal(computeCacheHitPct({ inputTokens: 6270, outputTokens: 24, cacheReadTokens: 0 }), 0);
+
+    // 2. Prefix-stable prompt builder: zero overhead when no extras; deterministic order when structured
+    assert.equal(buildSubagentPrompt({ task: 'plain task' }), 'plain task');
+    const structuredFresh = buildSubagentPrompt({
+      task: 'Find cache bug',
+      roleName: '排错架构师',
+      contextFiles: ['a.mjs', 'b.mjs'],
+      acceptanceCriteria: 'Return root cause + line numbers',
+      outputFormat: 'bullets',
+      maxOutputChars: 1500,
+      isResumedSession: false,
+    });
+    assert.ok(structuredFresh.startsWith('[Role] 排错架构师'));
+    assert.ok(structuredFresh.indexOf('[Output Contract]') < structuredFresh.indexOf('[Task]'));
+    assert.ok(structuredFresh.includes('- a.mjs'));
+    assert.ok(structuredFresh.includes('under 1500 chars'));
+
+    const structuredResumed = buildSubagentPrompt({
+      task: 'Follow up',
+      roleName: '排错架构师',
+      outputFormat: 'concise',
+      isResumedSession: true,
+    });
+    assert.equal(structuredResumed.includes('[Role]'), false);
+
+    // 3. Sticky session key & Ping exclusion in getSnapshot()
+    assert.equal(
+      makeStickySessionKey('workbuddy-global', 'deepseek-v4.1-flash', 'read-only', 'research'),
+      'workbuddy-global::deepseek-v4.1-flash|read-only|research',
+    );
+    const histPath = join(root, 'dsh-jobs-history.json');
+    const statePath = join(root, 'ext-subagent-state.json');
+    writeFileSync(histPath, JSON.stringify([
+      {
+        jobId: 'dsh-ping-cold',
+        conversationId: 'conv-1',
+        role: '连通性测试',
+        provider: 'workbuddy',
+        model: 'deepseek-v4.1-flash',
+        status: 'completed',
+        startedAt: Date.now() - 20_000,
+        endedAt: Date.now() - 15_000,
+        usage: { inputTokens: 6447, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 6450 },
+      },
+      {
+        jobId: 'dsh-real-warm',
+        conversationId: 'conv-1',
+        role: '调研员',
+        provider: 'workbuddy',
+        model: 'deepseek-v4.1-flash',
+        status: 'completed',
+        startedAt: Date.now() - 10_000,
+        endedAt: Date.now() - 2_000,
+        usage,
+      },
+    ]), 'utf8');
+    updateExtSubagentState({
+      moduleEnabled: true,
+      globalEnabled: true,
+      orchestrationMode: 'aggressive',
+      autoSessionReuse: true,
+      customDirective: '先调研后改动',
+      conversations: {
+        'conv-1': {
+          cwd: root,
+          lastSeenAt: Date.now(),
+          stickySessions: {
+            'workbuddy::deepseek-v4.1-flash|read-only|research': {
+              sessionId: 'sess-warm-1',
+              updatedAt: Date.now() - 5000,
+              totalTokens: 8537,
+              turns: 2,
+              cwd: root,
+              modelKey: 'workbuddy::deepseek-v4.1-flash',
+              roleId: 'research',
+              permissionMode: 'read-only',
+            },
+          },
+        },
+      },
+    }, statePath);
+
+    const mgr = createExtSubagentManager({ configDir: root });
+    const snap = mgr.getSnapshot('conv-1');
+    assert.equal(snap.convStats.runs, 1); // Ping excluded!
+    assert.equal(snap.convStats.pingRuns, 1);
+    assert.equal(snap.convStats.cacheHitPct, 87); // Accurate input cache hit, not dragged down by cold Ping!
+    assert.equal(snap.convStats.lastCacheHitPct, 87);
+    assert.equal(snap.warmSessions.length, 1);
+    assert.equal(snap.warmSessions[0].sessionId, 'sess-warm-1');
+
+    mgr.resetStickySessions('conv-1');
+    assert.equal(mgr.getSnapshot('conv-1').warmSessions.length, 0);
+
+    // 4. PreInvocation hook injects orchestration mode + custom directive ONCE and re-injects on change
+    const h1 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-orch', cwd: root }, { statePath });
+    assert.equal(h1.injectSteps.length, 1);
+    assert.match(h1.injectSteps[0].systemMessage.systemMessage, /AGGRESSIVE TOKEN-SAVER/);
+    assert.match(h1.injectSteps[0].systemMessage.systemMessage, /AUTO-STICKY WARM SESSIONS ON/);
+    assert.match(h1.injectSteps[0].systemMessage.systemMessage, /先调研后改动/);
+    const h2 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-orch', cwd: root }, { statePath });
+    assert.deepEqual(h2, {}); // Zero injection on steady turn!
+    updateExtSubagentState({ orchestrationMode: 'balanced' }, statePath);
+    const h3 = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-orch', cwd: root }, { statePath });
+    assert.equal(h3.injectSteps.length, 1);
+    assert.match(h3.injectSteps[0].systemMessage.systemMessage, /BALANCED ORCHESTRATOR/);
+
+    // 5. Sidecar HTML & JS still compile cleanly with new orchestration controls
+    const html = createSidebarHtml();
+    assert.ok(html.includes('id="segExtOrchMode"'));
+    assert.ok(html.includes('id="chkExtAutoReuse"'));
+    assert.ok(html.includes('id="txtExtDirective"'));
+    assert.doesNotThrow(() => new Function(createSidebarScript()));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #8 output speed fix: pure decode speed excludes TTFT, filters short steps & buffered bursts, and computes weighted per-model speed', async () => {
+  // 1. High-TTFT moderate step MUST report pure streaming decode speed, NOT single-digit e2e speed!
+  const s1 = computeDecodeSpeed({ totalOut: 107, ttft: 13.34, streaming: 0.74 });
+  assert.equal(s1.speed, 144.6); // 107 / 0.74 = 144.59 (previously 107 / 14.08 = 7.6 tok/s!)
+  assert.equal(s1.e2eSpeed, 7.6);
+  assert.equal(s1.speedSkipReason, '');
+
+  // 2. Short steps (<50 tok or <0.35s streaming) are excluded from speed measurement
+  const shortTok = computeDecodeSpeed({ totalOut: 32, ttft: 8.5, streaming: 0.4 });
+  assert.equal(shortTok.speed, null);
+  assert.equal(shortTok.speedSkipReason, 'short_step');
+
+  const shortStream = computeDecodeSpeed({ totalOut: 120, ttft: 6.0, streaming: 0.12 });
+  assert.equal(shortStream.speed, null);
+  assert.equal(shortStream.speedSkipReason, 'short_step');
+
+  // 3. Server-buffered burst anomalies (>800 tok/s) are excluded instead of producing fake 1400 tok/s spikes
+  const burst = computeDecodeSpeed({ totalOut: 1317, ttft: 17.2, streaming: 0.94 });
+  assert.equal(burst.speed, null);
+  assert.equal(burst.speedSkipReason, 'buffered_burst');
+
+  // 4. End-to-end SQLite DB verification: weighted avgSpeed, per-model speed comparison, and live speedTokPerSec skipping trailing short steps
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(join(tmpdir(), 'agy-speed-issue8-'));
+  const encodeVarint = n => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const pbVarint = (fn, val) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(val)]);
+  const pbBytes = (fn, buf) => {
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
+    return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]);
+  };
+  const pbDur = sec => {
+    const whole = Math.floor(sec);
+    const nanos = Math.round((sec - whole) * 1e9);
+    return Buffer.concat([pbVarint(1, whole), pbVarint(2, nanos)]);
+  };
+  const makeGenRow = ({ model, out, ttft, stream }) => {
+    const usage = Buffer.concat([pbVarint(2, 1000), pbVarint(3, out), pbVarint(5, 8000), pbVarint(10, out)]);
+    const m1 = Buffer.concat([
+      pbBytes(4, usage),
+      pbBytes(11, pbDur(ttft)),
+      pbBytes(12, pbDur(stream)),
+      pbBytes(21, model),
+    ]);
+    return pbBytes(1, m1);
+  };
+
+  try {
+    const convDir = join(root, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const db = new DatabaseSync(join(convDir, 'conv-speed-test.db'));
+    db.exec(`
+      CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob, step_payload blob);
+      CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    `);
+    // Row 1: Gemini 4 Neon substantial step -> 1500 tok / 10.0s = 150.0 tok/s (ttft 8s)
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(makeGenRow({ model: 'Gemini 4 Neon (XHigh)', out: 1500, ttft: 8.0, stream: 10.0 }));
+    // Row 2: Gemini 3.8 Flash substantial step -> 1000 tok / 3.0s = 333.3 tok/s (ttft 10s; old formula gave 76.9 tok/s!)
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (2, ?)').run(makeGenRow({ model: 'Gemini 3.8 Flash', out: 1000, ttft: 10.0, stream: 3.0 }));
+    // Row 3: Trailing tiny short tool-call step (35 tok, 0.2s stream, 12s ttft) -> MUST NOT overwrite live speedTokPerSec with 2.9 tok/s!
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (3, ?)').run(makeGenRow({ model: 'Gemini 4 Neon (XHigh)', out: 35, ttft: 12.0, stream: 0.2 }));
+    db.close();
+
+    const engine = createTelemetryEngine({ conversationDirs: [convDir] });
+    const metrics = engine.getConversationMetrics('conv-speed-test');
+    assert.equal(metrics.speedTokPerSec, 333.3); // Skipped row 3 short step!
+
+    const dash = engine.getUsageDashboard();
+    // Token-weighted decode speed across qualified rows (1500 + 1000) / (10.0 + 3.0) = 192.3 tok/s
+    assert.equal(dash.totals.all.avgSpeed, 192.3);
+    const neon = dash.totals.all.byModel.find(m => m.model === 'Gemini 4 Neon');
+    const flash = dash.totals.all.byModel.find(m => m.model === 'Gemini 3.8 Flash');
+    assert.equal(neon?.avgSpeed, 150);
+    assert.equal(flash?.avgSpeed, 333.3);
+    assert.ok(flash.avgSpeed > neon.avgSpeed, 'Flash must clearly rank faster than Neon horizontally');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent v4: proactive 4-scenario trigger hook, lazy call_mcp_tool gating, main-vs-DSH attribution & A/B benchmark comparator', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-monitor-'));
+  try {
+    const statePath = join(root, 'ext-subagent-state.json');
+
+    // 1. PreToolUse lazy call_mcp_tool gating: blocks dsh_run when OFF, allows non-DSH MCP, allows dsh_run when ON
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: false }, statePath);
+    const denyLazy = processExtSubagentHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-off',
+      toolCall: {
+        name: 'call_mcp_tool',
+        arguments: { ServerName: 'agy-beautify_agy-dsh-subagent', ToolName: 'dsh_run', Arguments: { task: 'audit' } },
+      },
+    }, { statePath });
+    assert.equal(denyLazy.decision, 'deny');
+
+    const allowOtherMcp = processExtSubagentHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-off',
+      toolCall: {
+        name: 'call_mcp_tool',
+        arguments: { ServerName: 'other-server', ToolName: 'list_items', Arguments: {} },
+      },
+    }, { statePath });
+    assert.equal(allowOtherMcp.decision, 'allow');
+
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: true, orchestrationMode: 'balanced' }, statePath);
+    const allowLazy = processExtSubagentHook({
+      hookEventName: 'PreToolUse',
+      conversationId: 'conv-on',
+      toolCall: {
+        name: 'call_mcp_tool',
+        arguments: { ServerName: 'agy-beautify_agy-dsh-subagent', ToolName: 'dsh_run', Arguments: { task: 'audit' } },
+      },
+    }, { statePath });
+    assert.equal(allowLazy.decision, 'allow');
+
+    // 2. PreInvocation proactive trigger instruction includes exact lazy MCP call syntax & all 4 workflow roles
+    const h = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-on', cwd: root }, { statePath });
+    const sys = h.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sys, /agy-beautify_agy-dsh-subagent/);
+    assert.match(sys, /call_mcp_tool/);
+    assert.match(sys, /research.*coder.*debugger.*tester/s);
+    assert.match(sys, /does NOT mention subagents/i);
+
+    // 3. Tool classification & labeling recognizes unwrapped DSH MCP dispatches vs main-model direct actions
+    assert.equal(classifyToolCategory({ name: 'call_mcp_tool', mcpTool: 'dsh_run', isDshSubagent: true }), 'dshSubagent');
+    assert.equal(classifyToolCategory({ name: 'read_file' }), 'read');
+    assert.equal(classifyToolCategory({ name: 'edit_file' }), 'edit');
+    assert.equal(classifyToolCategory({ name: 'run_command' }), 'command');
+    assert.equal(classifyToolCategory({ name: 'update_focus' }), 'housekeeping');
+    const lbl = formatToolStepLabel({ name: 'call_mcp_tool', mcpTool: 'dsh_run', isDshSubagent: true, dshRole: '代码调研员', dshTask: 'Analyze telemetry' });
+    assert.equal(lbl.icon, '🤖');
+    assert.match(lbl.label, /代码调研员/);
+
+    // 4. Unified Main-vs-DSH task monitor snapshot & A/B benchmark comparator
+    const monA = buildTaskMonitorSnapshot({
+      mainAttr: {
+        conversationId: 'conv-A',
+        title: '代码调研-对照组A',
+        modelName: 'Gemini 4 Neon',
+        requests: 8,
+        turns: 1,
+        totalTokens: 120_000,
+        uncachedIn: 45_000,
+        cachedIn: 65_000,
+        totalOut: 10_000,
+        cacheHitPct: 59,
+        costUsd: 0.2788,
+        directToolCount: 14,
+        dshDispatchCount: 0,
+        categoryCounts: { read: 10, edit: 0, command: 4, search: 0, builtinSubagent: 0, dshSubagent: 0, other: 0 },
+        actions: [{ idx: 1, atMs: 1000, category: 'read', icon: '📖', label: '读取文件 telemetry.mjs', detail: 'telemetry.mjs', durationSec: 0.2 }],
+      },
+      dshSnapshot: { effective: false, conversationId: 'conv-A', strictConvJobs: [], convStats: { runs: 0 } },
+    });
+    assert.equal(monA.dsh.triggeredProactively, false);
+    assert.equal(monA.summary.offloadTokenPct, 0);
+
+    const monB = buildTaskMonitorSnapshot({
+      mainAttr: {
+        conversationId: 'conv-B',
+        title: '代码调研-实验组B',
+        modelName: 'Gemini 4 Neon',
+        requests: 3,
+        turns: 1,
+        totalTokens: 48_000,
+        uncachedIn: 14_000,
+        cachedIn: 30_000,
+        totalOut: 4_000,
+        cacheHitPct: 68,
+        costUsd: 0.1025,
+        directToolCount: 2,
+        dshDispatchCount: 1,
+        categoryCounts: { read: 1, edit: 0, command: 1, search: 0, builtinSubagent: 0, dshSubagent: 1, other: 0 },
+        actions: [
+          { idx: 1, atMs: 1000, category: 'dshSubagent', isDshRun: true, icon: '🤖', label: '派发 DSH 子代理', detail: '调研', durationSec: 12.1 },
+          { idx: 2, atMs: 2000, category: 'read', icon: '📖', label: '读取文件 settings.mjs', detail: 'settings.mjs', durationSec: 0.1 },
+        ],
+      },
+      dshSnapshot: {
+        effective: true,
+        conversationId: 'conv-B',
+        strictConvJobs: [
+          {
+            jobId: 'dsh-b1',
+            conversationId: 'conv-B',
+            role: '代码调研员',
+            provider: 'workbuddy-global',
+            model: 'deepseek-v4.1-flash',
+            isFreeModel: true,
+            fromPanel: false,
+            status: 'completed',
+            sessionReuseMode: 'auto-sticky',
+            startedAt: 1500,
+            durationMs: 11_400,
+            taskPreview: 'Survey telemetry and injector architecture',
+            usage: { inputTokens: 1200, outputTokens: 1800, cacheReadTokens: 8800, cacheWriteTokens: 0, totalTokens: 11_800 },
+            events: [
+              { kind: 'tool_call', title: '调用工具 read_file' },
+              { kind: 'tool_call', title: '调用工具 read_file' },
+              { kind: 'tool_call', title: '调用工具 grep' },
+            ],
+          },
+        ],
+        convStats: { runs: 1, tokens: 11_800, promptTokens: 10_000, cacheReadTokens: 8800, cacheHitPct: 88 },
+      },
+    });
+    assert.equal(monB.dsh.triggeredProactively, true);
+    assert.equal(monB.dsh.autoTriggeredRuns, 1);
+    assert.equal(monB.dsh.cacheHitPct, 88);
+    assert.equal(monB.dsh.internalToolCalls, 3);
+    assert.equal(monB.timeline.length, 2); // Enriched DSH job replaced raw SQLite dsh_run duplicate + 1 main read
+    assert.match(monB.timeline.find(x => x.actor === 'main->dsh')?.internalToolsSummary || '', /read_file×2/);
+
+    // 5. Sidecar UI renders attribution monitor cleanly
+    const html = createSidebarHtml();
+    assert.ok(html.includes('id="dshAttrCard"'));
+    assert.ok(html.includes('id="dshAttrTimeline"'));
+    assert.doesNotThrow(() => new Function(createSidebarScript()));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout auto-finalize budget & 360s default timeout', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-timeout-'));
+  try {
+    // 1. Default timeout raised to 360s across both state & settings
+    assert.equal(DEFAULT_EXT_SUBAGENT_STATE.timeoutSec, 360);
+    assert.equal(DEFAULT_SETTINGS.extSubagentTimeoutSec, 360);
+
+    // 2. Soft-timeout plan reserves finalization window inside total budget & caps runaway exploration steps
+    const roPlan = computeTimeoutPlan(360, 'read-only');
+    assert.equal(roPlan.totalMs, 360_000);
+    assert.equal(roPlan.canAutoFinalize, true);
+    assert.equal(roPlan.finalizeReserveMs, 65_000);
+    assert.equal(roPlan.softTimeoutMs, 295_000);
+    assert.equal(roPlan.maxExplorationSteps, 14);
+
+    const wwPlan = computeTimeoutPlan(360, 'workspace-write');
+    assert.equal(wwPlan.maxExplorationSteps, 22);
+
+    const shortPlan = computeTimeoutPlan(45, 'read-only');
+    assert.equal(shortPlan.canAutoFinalize, false);
+    assert.equal(shortPlan.softTimeoutMs, 45_000);
+
+    // 3. Execution discipline injected prefix-first on fresh sessions & omitted on resumed sessions to protect KV cache
+    const freshPrompt = buildSubagentPrompt({
+      task: 'Survey proxy_bridge.mjs and updater.mjs',
+      roleName: '代码调研员',
+      enforceDiscipline: true,
+      permissionMode: 'read-only',
+      isResumedSession: false,
+    });
+    assert.match(freshPrompt, /\[Execution Discipline\]/);
+    assert.match(freshPrompt, /NEVER full-read huge unrelated files/);
+    assert.match(freshPrompt, /Target <= 10 tool steps/);
+    assert.ok(freshPrompt.indexOf('[Execution Discipline]') < freshPrompt.indexOf('[Task]'));
+
+    const resumedPrompt = buildSubagentPrompt({
+      task: 'Now compare error handling',
+      roleName: '代码调研员',
+      enforceDiscipline: true,
+      permissionMode: 'read-only',
+      isResumedSession: true,
+    });
+    assert.equal(resumedPrompt, 'Now compare error handling'); // Zero prefix churn on resumed warm sessions!
+    assert.match(AUTO_FINALIZE_PROMPT, /STOP calling tools immediately/);
+
+    // 4. PreInvocation hook teaches main model NO DOUBLE-READING, 2-way parallel fan-out, strict scoping & timeout recovery
+    const statePath = join(root, 'ext-subagent-state.json');
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: true }, statePath);
+    const h = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-scope', cwd: root }, { statePath });
+    const sys = h.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sys, /NO DOUBLE-READING/);
+    assert.match(sys, /2-WAY PARALLEL FAN-OUT/);
+    assert.match(sys, /NEVER full-read those same files again/);
+    assert.match(sys, /STOP calling tools; synthesize final answer/);
+    assert.match(freshPrompt, /Self-Verifying Compact Return/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-out, permission-aware coding guard & anti-false-positive verification', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-v43-'));
+  try {
+    // 1. Safe sync-wait cap stays strictly below Antigravity host 180s MCP timeout
+    assert.equal(MCP_SAFE_SYNC_WAIT_MS, 140_000);
+    assert.ok(MCP_SAFE_SYNC_WAIT_MS < 180_000);
+
+    // 2. Execution discipline includes anti-false-positive guard check & write-mode disk-first contract
+    const roPrompt = buildSubagentPrompt({
+      task: 'Audit conflict_detector.mjs',
+      roleName: '代码调研员',
+      enforceDiscipline: true,
+      permissionMode: 'read-only',
+    });
+    assert.match(roPrompt, /Anti-False-Positive Guard Check/);
+    assert.match(roPrompt, /20 lines BEFORE/);
+    assert.match(roPrompt, /Self-Verifying Compact Return/);
+
+    const wwPrompt = buildSubagentPrompt({
+      task: 'Implement log-vault CLI',
+      roleName: '编码实现员',
+      enforceDiscipline: true,
+      permissionMode: 'workspace-write',
+    });
+    assert.match(wwPrompt, /Write-Mode Disk-First Rule/);
+    assert.match(wwPrompt, /NEVER paste complete file contents back/);
+
+    // 3. Permission-aware hook rules: read-only forbids text-dump coding; write-enabled mandates direct disk writes + async parallel + verify-every-claim
+    const statePath = join(root, 'ext-subagent-state.json');
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: true, permissionMode: 'read-only', maxConcurrent: 2 }, statePath);
+    const hRo = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-v43', cwd: root }, { statePath });
+    const sysRo = hRo.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sysRo, /NEVER ask `dsh_run` to draft\/return full source files as text/);
+    assert.match(sysRo, /"async": true/);
+    assert.match(sysRo, /VERIFY EVERY CLAIM/);
+    assert.match(sysRo, />=20 lines BEFORE/);
+
+    updateExtSubagentState({ permissionMode: 'danger-full-access' }, statePath);
+    const hFull = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-v43', cwd: root }, { statePath });
+    const sysFull = hFull.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sysFull, /FULL-AUTO sandbox/);
+    assert.match(sysFull, /CREATE\/EDIT all target files directly on disk/);
+
+    // 4. Disabling after on43: signature still injects the OFF system message cleanly
+    updateExtSubagentState({ globalEnabled: false }, statePath);
+    const hOff = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-v43', cwd: root }, { statePath });
+    const sysOff = hOff.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sysOff, /External Subagent OFF/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

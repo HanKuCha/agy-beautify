@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.0.1-10b981?style=flat-square" alt="Version 2.0.1" />
+    <img src="https://img.shields.io/badge/Version-2.1.0-10b981?style=flat-square" alt="Version 2.1.0" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,42 @@
 
 ---
 
-**AGY Beautify v2.0.1** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its 12 modules with zero CSS/event residue.
+**AGY Beautify v2.1.0** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **13 modules** with zero CSS/event residue.
+
+## What's New in v2.1.0 (Full Diff vs v2.0.1)
+
+| Area | v2.0.1 | v2.1.0 |
+| --- | --- | --- |
+| **DIY Modules** | 12 independent modules | **13 independent modules**: adds **Module #13 — Embedded DeepSeek Harness CLI External Subagent Orchestrator (`dsh`)** |
+| **External Subagent Orchestration** | Antigravity built-in subagents only | Adds `hooks.json` / `hooks/ext_subagent_hook.mjs`, `mcp_config.json` / `mcp/dsh_mcp_server.mjs`, `sidecars/beautify_hub/ext_subagent.mjs`, and chat-dock `🤖 DSH` drawer: Desktop bundled CLI direct spawn, 0x free model catalog, 4 role presets, true 2-way `async: true` parallelism, 140s safe sync return, soft-timeout auto-finalization, anti-false-positive guard checks, and live Main-vs-DSH attribution monitor |
+| **Atmosphere Presets & Wallpapers** | Included Pixel Art & Minimal Frost | Curated to **6 high-polish presets**: adds **⚡ Cyberpunk Neon · Night City** (custom HD neon rain-city wallpaper `assets/wallpapers/cyberpunk-neon-city.jpg`) and **🌿 Organic Biophilic · Light**; removes Pixel Art & Minimal Frost with seamless legacy migration |
+| **Typography Packs** | System default font only | Adds **8 theme font packs** (`auto` skin-matched, Native, Cyberpunk, Organic Biophilic, LXGW WenKai, Editorial Serif, Geek Mono, and sanitized Custom local font) |
+| **Output Speed Telemetry (ref #8)** | Short tool-call steps & TTFT pulled speed down | Rewrites `computeDecodeSpeed()` to exclude TTFT, filter `<50 tok` / `<0.35s` bursts and `>800 tok/s` spikes, and compute output-weighted per-model decode `tok/s` & TTFT |
+| **Linux Hardening (9 Fixes)** | Basic `.desktop` & env sync | Adds `loopback_fetch.mjs` (bypassing `HTTP_PROXY` + `NODE_USE_ENV_PROXY=1` & Undici `BAD_PORTS`), `/proc` CDP port discovery, AppImage/Flatpak/AUR/`/opt/google/antigravity`/`/usr/lib64/antigravity` paths, `fs.accessSync(X_OK)` + `$TERMINAL` support, zero-dependency pure-Node `extractZipPureNode()` fallback, and strict LF line endings |
+| **Self-Updater Payload** | 7 payload items | Expands `updater.mjs` `PAYLOAD_ITEMS` to include `hooks.json`, `hooks`, `mcp_config.json`, `mcp` |
+| **Unit Tests** | 18 native Node tests | Expands to **29 zero-dependency native Node tests** covering themes/fonts, Linux hardening, Issue #8 decode speed, and Module #13 orchestration |
+
+## How DeepSeek Harness CLI Integration & Multi-Role Subagent Orchestration Work
+
+> [!WARNING]
+> **Advanced Experimental Feature (Early Preview) — Beginners Should Keep This OFF!**
+> - **Not for beginners (disabled by default)**: Connecting external CLI subagents involves local Desktop login sessions, model routing, sandbox write permissions, and multi-agent decomposition — misconfiguration can easily cause bugs or wasted turns. Keep it OFF unless you are comfortable with AI agents and CLI workflows.
+> - **Who it is for**: Power users who already use **DeepSeek Harness (DSH) alongside Antigravity**, or users looking to **save main-model tokens/cost** (including leveraging **WorkBuddy reverse-proxied free/low-cost models** already configured inside DeepSeek Harness Desktop).
+> - **Latency & Early-Preview Disclaimer**: Currently in an **early initial stage** focused on reliably opening the non-invasive Antigravity ↔ `dsh` bridge and hard gating. Depending on model speed, network latency, and decomposition, **some tasks may run slower and take longer** than using the main model alone.
+> - **Prompt-Driven Orchestration Strongly Recommended**: Rather than relying solely on auto-triggering, **explicitly specify subagent roles and boundaries in your own prompt** (e.g., tell the main model to design the contract first, spawn `coder` and `tester` in parallel with `async: true`, then verify) to prevent silent non-triggers or mis-orchestrated tasks.
+
+### 1. Zero-Invasion `dsh` CLI Integration
+- **Bundled Desktop CLI Auto-Discovery (Zero Global Install, Zero Popups)**: Automatically locates DeepSeek Harness Desktop across Windows (processes, `.lnk` shortcuts, common drives), macOS (`/Applications`, `~/Applications`), and Linux (`/opt`, `PATH`), spawning its bundled `resources/app.asar/.../cli.js` directly via `ELECTRON_RUN_AS_NODE=1 --expose-internals` (`shell: false`, `windowsHide: true`).
+- **Reuse WorkBuddy Reverse-Proxied Models & Desktop Login (Zero Credential Copying)**: Reads `~/.dsh/profiles/desktop/config.yaml` to discover all providers/models configured in DeepSeek Harness Desktop — including **WorkBuddy reverse-proxied 0x free / Flash model pools** (`workbuddy` direct CN & `workbuddy-global`), Qoder, DeepSeek account, or custom OpenAI-compatible gateways — and generates a dynamic LF `--patch` overlay (`dsh-headless-overlay.yml`) per run without ever reading or exfiltrating `~/.dsh/.credentials.yaml` secrets (optional local `DEEPSEEK_API_KEY` fallback supported).
+- **Proxy Isolation & 120s Anti-Ban Circuit Breaker**: Strips external proxies for direct domestic connectors (`workbuddy`), adds loopback bypasses for local gateways, and trips a 120s per-provider circuit breaker on `401 / 403 / 429` errors.
+
+### 2. Multi-Role Subagent Orchestration (e.g. Parallel `coder` + `tester` Workflow)
+- **3-Layer Control Loop**: `hooks/ext_subagent_hook.mjs` (`PreInvocation` injects direct lazy MCP syntax, role routing & permission rules; `PreToolUse` + MCP hard-block when OFF) → `mcp/dsh_mcp_server.mjs` (`dsh_run`, `dsh_status`, `dsh_stop`, `dsh_info`, auto-archiving >5.5KB output) → `sidecars/beautify_hub/ext_subagent.mjs` (atomic concurrency slots + 2s stagger, warm sticky sessions for 75%–95% KV cache hit, 140s safe sync return ahead of host 180s MCP timeout, and soft-timeout auto-finalization).
+- **Parallel Coding + Testing Example (Write-Enabled Mode)**:
+  1. **Contract Design (Main Model)**: Main model defines the folder layout, module boundaries, exported function signatures, and CLI contract once.
+  2. **True 2-Way Async Fan-Out**: Because Antigravity serializes synchronous calls to the same MCP server, the main model launches **Subagent #1 (`coder`)** to write core source modules directly on disk and **Subagent #2 (`tester`)** in the same turn with `"async": true` to write the unit-test suite against the same contract — both run simultaneously in the Sidecar.
+  3. **Disk-First Compact Return**: Subagents write files directly on disk and return only a `<2,500`-char summary via `dsh_status(job_id, wait_seconds=60)` (never pasting full source files back into the main context).
+  4. **Final Verification & Anti-False-Positive Guard**: Main model runs `node --test` to verify end-to-end correctness (and for codebase research/audits, performs one parallel turn of 45–60 line spot-checks starting ≥20 lines before every reported risk line to rule out earlier `if/continue/return` guards).
 
 ## What's New in v2.0.1
 
@@ -41,6 +76,46 @@
 - **Subagent-Safe Auto-Compact Deduplication (Fixes #4)**: 4-layer protection inspecting `[data-testid="queued-messages-card"]` (`queuedUserInputs` / `pendingUserInputs`), active background subagent/task spinners, SQLite `hasPendingCompact`, and `completedCompactCount` prevents duplicate `/compact` submissions even when background subagents run for several minutes.
 - **macOS Edge-to-Edge Immersion, Table Overflow Containment, Light Mode Fixes & Prominent `tok/s` Dock**: Fixes wide Markdown table overflow and Light Mode contrast on macOS/Windows/Linux, and highlights live output speed (`tok/s`) inside the bottom-left sidebar dock.
 
+## Real-World Dual-Session A/B Benchmarks & DeepSeek Harness CLI Setup
+
+### 1. Real A/B Benchmarks (Zero Subagent Hints in User Prompts)
+
+Both benchmarks were run across two fresh conversations with identical prompts (Control A: DSH OFF / pure main model vs Experiment B: DSH ON / main model proactively orchestrating DeepSeek Harness `deepseek-v4.1-flash`):
+
+#### Benchmark 1 — Deep Multi-File Codebase Research (Read-only survey of 4 core modules, 4,240+ LOC)
+
+| Metric | Control A (Pure Main Model) | Experiment B (Main + DSH) | Delta |
+| --- | ---: | ---: | ---: |
+| Main Model Total Tokens | `1.05M` | **`129.0K`** | **Saved `921.7K` (`-87.7%`)** |
+| Main Model Uncached Input | `150.0K` | **`40.4K`** | **Saved `109.6K` (`-73.0%`)** |
+| Main Model Output Tokens | `39.6K` | **`22.4K`** | **Saved `17.2K` (`-43.4%`)** |
+| Main Model Estimated Cost | `$1.1839` | **`$0.4539`** | **Saved `$0.7300` (`-61.7%`)** |
+| End-to-End Active Time | `465.8s` | **`377.2s`** | **Faster by `88.6s` (`-19.0%`)** |
+| Main Requests / Direct Tools | `10 / 24` | **`3 / 2`** | `-7 reqs / -22 tools` |
+| DSH Offloaded Work | `0` | `2 jobs · 282.8K tok · 11 internal tools` | Input cache hit **`75%`** |
+
+#### Benchmark 2 — Zero-Dependency CLI Implementation + Unit Tests (4 new files + `node --test`, write-enabled)
+
+| Metric | Control A (Pure Main Model) | Experiment B (Main + DSH) | Delta |
+| --- | ---: | ---: | ---: |
+| Main Model Total Tokens | `751.9K` | **`584.7K`** | **Saved `167.3K` (`-22.2%`)** |
+| Main Model Output Tokens | `49.7K` | **`24.3K`** | **Saved `25.4K` (`-51.1%`)** |
+| Main Model Estimated Cost | `$1.0640` | **`$0.6639`** | **Saved `$0.4001` (`-37.6%`)** |
+| End-to-End Active Time | `917.1s` | **`701.5s`** | **Faster by `215.6s` (`-23.5%`)** |
+| Main Requests / Direct Tools | `11 / 13` | **`11 / 8`** | `-5 direct tools` |
+| DSH Offloaded Work | `0` | `2 jobs · 223.1K tok · 10 internal tools` | Input cache hit **`86%`** |
+
+### 2. How to Connect DeepSeek Harness CLI (4-Step Guide)
+
+> **Why does it connect automatically on machines with DeepSeek Harness Desktop?**  
+> If you have already installed and signed into **DeepSeek Harness Desktop**, AGY Beautify automatically discovers its bundled CLI (zero global install, zero terminal popups) and reuses your local `~/.dsh/` login session and Desktop model catalog (including **WorkBuddy reverse-proxied models**) without copying credentials.
+
+For first-time setup:
+1. **Install, sign in & verify DeepSeek Harness Desktop**: Install DeepSeek Harness Desktop (Windows / macOS / Linux), sign in, configure at least one working model (such as **WorkBuddy reverse-proxied 0x free/Flash models**, DeepSeek account, or a custom gateway), and **send a quick test message inside DeepSeek Harness Desktop first** to confirm the model responds. *(Alternatively, install standalone `dsh` CLI and save a local `DEEPSEEK_API_KEY` in AGY Beautify's `Subagent` tab.)*
+2. **Verify CLI detection & select a model**: Open **AGY Beautify → `Subagent` tab** in Antigravity's side panel. If installed in a non-default directory, paste the install folder or `resources/runtime/cli/bin/dsh.cmd` (`dsh` on macOS/Linux) into **CLI Path** and refresh; then pick your target model (e.g., a WorkBuddy 0x free or Flash model).
+3. **Toggle ON & Ping**: Enable the switch (side panel or chat dock `🤖 DSH` drawer) and click **Ping** — once it returns **`PONG`**, the bridge is live! *(If Ping hits 401/429, refresh your login in DeepSeek Harness Desktop or switch models; reset the 120s circuit breaker in the panel if needed.)*
+4. **Match sandbox permission & guide via Prompt**: Keep **`read-only`** for research/audits; switch to **`workspace-write`** or **`danger-full-access`** when delegating coding/test writing so DSH writes directly on disk instead of returning full source code as text. Explicitly describe subagent roles in your prompt for the most reliable orchestration.
+
 ## Installation
 
 ### Option 1: Git Clone
@@ -57,7 +132,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### Option 2: Release ZIP
 
-1. Download **`agy-beautify-v2.0.1.zip`** from **Releases**.
+1. Download **`agy-beautify-v2.1.0.zip`** from **Releases**.
 2. Extract into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 

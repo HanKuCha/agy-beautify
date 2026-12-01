@@ -1,8 +1,18 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { loopbackFetch } from './loopback_fetch.mjs';
+
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
+
+export function isSqliteAvailable() {
+  return typeof DatabaseSync === 'function';
+}
 
 function readVarint(buf, offset) {
   let val = 0n;
@@ -132,6 +142,44 @@ export function estimatePostCompactContext({
   return est;
 }
 
+export const MIN_DECODE_SPEED_TOKENS = 50;
+export const MIN_DECODE_SPEED_STREAM_SEC = 0.35;
+export const MAX_SANE_DECODE_TOK_PER_SEC = 800;
+
+/**
+ * Compute real streaming decode speed (tok/s) for a single LLM generation step.
+ * - Excludes TTFT (prefill / server queue latency) from the denominator so output speed reflects
+ *   true token generation rate and allows fair horizontal comparison across models.
+ * - Filters out short steps (<50 output tokens or <0.35s streaming) and server-buffered burst
+ *   anomalies (>800 tok/s, e.g. large tool-call payloads flushed in a single final chunk).
+ */
+export function computeDecodeSpeed({ totalOut = 0, ttft = null, streaming = null } = {}) {
+  const out = Number(totalOut) || 0;
+  const wait = typeof ttft === 'number' && Number.isFinite(ttft) && ttft >= 0 ? ttft : 0;
+  const stream = typeof streaming === 'number' && Number.isFinite(streaming) && streaming >= 0 ? streaming : null;
+  const totalSec = wait + (stream || 0);
+  const e2eSpeed = totalSec > 0 && out > 0 ? Math.round((out / totalSec) * 10) / 10 : null;
+
+  if (out <= 0 || stream === null || stream <= 0) {
+    return { speed: null, e2eSpeed, speedSkipReason: 'no_stream' };
+  }
+  if (out < MIN_DECODE_SPEED_TOKENS || stream < MIN_DECODE_SPEED_STREAM_SEC) {
+    return { speed: null, e2eSpeed, speedSkipReason: 'short_step' };
+  }
+  const rawDecode = out / stream;
+  if (!Number.isFinite(rawDecode) || rawDecode <= 0) {
+    return { speed: null, e2eSpeed, speedSkipReason: 'no_stream' };
+  }
+  if (rawDecode > MAX_SANE_DECODE_TOK_PER_SEC) {
+    return { speed: null, e2eSpeed, speedSkipReason: 'buffered_burst' };
+  }
+  return {
+    speed: Math.round(rawDecode * 10) / 10,
+    e2eSpeed,
+    speedSkipReason: '',
+  };
+}
+
 export function parseGenMetadataRow(idx, data) {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
   const top = parsePbMap(buf);
@@ -167,8 +215,7 @@ export function parseGenMetadataRow(idx, data) {
   };
   const ttft = readDuration(11);
   const streaming = readDuration(12);
-  const totalSec = (ttft || 0) + (streaming || 0);
-  const speed = totalSec > 0 && totalOut > 0 ? Math.round((totalOut / totalSec) * 10) / 10 : null;
+  const { speed, e2eSpeed, speedSkipReason } = computeDecodeSpeed({ totalOut, ttft, streaming });
 
   let maxContextTokens = 0;
   const m9 = m1.get(9)?.[0] ? parsePbMap(m1.get(9)[0]) : null;
@@ -192,6 +239,8 @@ export function parseGenMetadataRow(idx, data) {
     ttft,
     streaming,
     speed,
+    e2eSpeed,
+    speedSkipReason,
     modelDisplayName,
     rawModelId,
   };
@@ -404,8 +453,27 @@ function extractToolCallFromMeta(sm) {
       let toolSummary = '';
       let targetPath = '';
       let query = '';
+      let mcpServer = '';
+      let mcpTool = '';
+      let isDshSubagent = /^dsh_(run|status|stop|info)$/i.test(name);
+      let dshRole = '';
+      let dshTask = '';
       try {
         const args = JSON.parse(argsStr);
+        if (name === 'call_mcp_tool') {
+          mcpServer = String(args.ServerName || args.serverName || '').trim();
+          mcpTool = String(args.ToolName || args.toolName || '').trim();
+          const innerArgs = args.Arguments && typeof args.Arguments === 'object' ? args.Arguments : {};
+          if (/dsh-subagent/i.test(mcpServer) || /^dsh_(run|status|stop|info)$/i.test(mcpTool)) {
+            isDshSubagent = true;
+            dshRole = String(innerArgs.role || innerArgs.role_id || '').trim().slice(0, 48);
+            dshTask = String(innerArgs.task || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+          }
+        } else if (isDshSubagent) {
+          mcpTool = name;
+          dshRole = String(args.role || args.role_id || '').trim().slice(0, 48);
+          dshTask = String(args.task || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        }
         if (name === 'run_command' || name.includes('command') || name.includes('bash')) {
           command = extractPrimaryCommand(args.CommandLine || args.command || args.cmd || '');
         }
@@ -422,11 +490,40 @@ function extractToolCallFromMeta(sm) {
         if (typeof args.query === 'string' && args.query.trim()) query = args.query.trim();
         else if (typeof args.Query === 'string' && args.Query.trim()) query = args.Query.trim();
         else if (typeof args.focus === 'string' && args.focus.trim()) toolSummary = args.focus.trim();
+        else if (name === 'invoke_subagent' && typeof args.Role === 'string' && args.Role.trim()) {
+          toolSummary = `${args.Role.trim()}${args.TypeName ? ` (${args.TypeName})` : ''}`;
+        }
       } catch {}
-      return { name, command, skillName, toolSummary, targetPath, query };
+      return {
+        name,
+        command,
+        skillName,
+        toolSummary,
+        targetPath,
+        query,
+        mcpServer,
+        mcpTool,
+        isDshSubagent,
+        dshRole,
+        dshTask,
+      };
     }
   }
   return null;
+}
+
+export function classifyToolCategory(tc) {
+  if (!tc || !tc.name) return 'other';
+  if (tc.isDshSubagent) return 'dshSubagent';
+  const n = String(tc.mcpTool || tc.name).toLowerCase();
+  if (/^dsh_(run|status|stop|info)$/.test(n)) return 'dshSubagent';
+  if (['update_focus', 'update_steps', 'ask_question', 'list_plugin_accounts'].includes(n)) return 'housekeeping';
+  if (n.includes('subagent') || n === 'send_message' || n === 'swarm' || n === 'run_workflow') return 'builtinSubagent';
+  if (n === 'read_file' || n.includes('view_file') || n.includes('grep') || n.includes('find_by_name') || n.includes('list_dir') || n.includes('search_files')) return 'read';
+  if (n === 'edit_file' || n === 'write_file' || n.includes('replace_file') || n.includes('write_to_file')) return 'edit';
+  if (n === 'run_command' || n.includes('command') || n.includes('bash')) return 'command';
+  if (n.includes('search_web') || n.includes('web_search') || n.includes('read_url')) return 'search';
+  return 'other';
 }
 
 export function extractThoughtFromStepPayload(payloadBuf) {
@@ -452,6 +549,19 @@ export function extractThoughtFromStepPayload(payloadBuf) {
 
 export function formatToolStepLabel(tc) {
   if (!tc || !tc.name) return { icon: '⚙', label: '调用工具', detail: '' };
+  if (tc.isDshSubagent) {
+    const tn = String(tc.mcpTool || tc.name).toLowerCase();
+    if (tn.includes('dsh_run')) {
+      return {
+        icon: '🤖',
+        label: tc.dshRole ? `派发 DSH 子代理 (${tc.dshRole})` : '派发 DSH 外部子代理',
+        detail: tc.dshTask || '',
+      };
+    }
+    if (tn.includes('dsh_status')) return { icon: '📡', label: '查询 DSH 子代理进度', detail: '' };
+    if (tn.includes('dsh_info')) return { icon: 'ℹ️', label: '查询 DSH 子代理配置', detail: '' };
+    if (tn.includes('dsh_stop')) return { icon: '🛑', label: '中止 DSH 子代理', detail: '' };
+  }
   const n = tc.name.toLowerCase();
   const shortFile = tc.targetPath ? basename(tc.targetPath.replace(/\\/g, '/')) : '';
   if (n === 'read_file' || n.includes('view_file') || n.includes('read')) {
@@ -473,7 +583,10 @@ export function formatToolStepLabel(tc) {
     return { icon: '🔎', label: tc.toolSummary || (shortFile ? `检索目录 ${shortFile}` : '检索代码库'), detail: shortFile || tc.query || '' };
   }
   if (n.includes('subagent') || n.includes('browser')) {
-    return { icon: '🤖', label: tc.toolSummary || `执行子任务 (${tc.name})`, detail: '' };
+    return { icon: '🧩', label: tc.toolSummary || `内置子代理 (${tc.name})`, detail: '' };
+  }
+  if (n === 'call_mcp_tool' && tc.mcpTool) {
+    return { icon: '🔌', label: `MCP 工具 ${tc.mcpTool}`, detail: tc.mcpServer || '' };
   }
   return { icon: '⚙', label: tc.toolSummary || `调用工具 ${tc.name}`, detail: shortFile || tc.command || '' };
 }
@@ -544,6 +657,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
   const readConversationMeta = () => {
     const meta = new Map();
+    if (!DatabaseSync) return meta;
     for (const dir of conversationDirs) {
       const sumPath = join(dirname(dir), 'conversation_summaries.db');
       if (!existsSync(sumPath)) continue;
@@ -592,6 +706,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
   };
 
   const inspectDbFile = dbPath => {
+    if (!DatabaseSync) return null;
     const st = statSync(dbPath, { throwIfNoEntry: false });
     if (!st) return null;
     const walSt = statSync(dbPath + '-wal', { throwIfNoEntry: false });
@@ -650,10 +765,24 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
           if (s.step_type === 132 || map) {
             const tc = extractToolCallFromMeta(map);
             if (tc) {
+              const category = classifyToolCategory(tc);
+              const fmt = formatToolStepLabel(tc);
+              const effectiveName = tc.mcpTool || tc.name;
               toolEvents.push({
+                idx: Number(s.idx) || 0,
+                stepStatus: Number(s.status) || 0,
                 name: tc.name,
+                effectiveName,
+                category,
+                icon: fmt.icon,
+                label: fmt.label,
+                detail: fmt.detail,
                 command: tc.command,
                 skillName: tc.skillName,
+                isDshSubagent: Boolean(tc.isDshSubagent),
+                isDshRun: Boolean(tc.isDshSubagent && /dsh_run/i.test(effectiveName) && Number(s.status) !== 7),
+                dshRole: tc.dshRole || '',
+                dshTask: tc.dshTask || '',
                 atMs: atMs || lastStepMs || st.mtimeMs,
                 durationSec,
               });
@@ -773,7 +902,11 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
 
       const lastWithContext = [...parsed].reverse().find(r => r.contextTokens > 0) || parsed[parsed.length - 1] || null;
       const firstWithContext = parsed.find(r => r.contextTokens > 0) || null;
-      const lastWithSpeed = [...parsed].reverse().find(r => r.speed !== null) || null;
+      // Prefer the latest substantial decode step (>=80 tok & >=1.0s stream) so short tool-call steps never flash noisy speed
+      const revParsed = [...parsed].reverse();
+      const lastWithSpeed = revParsed.find(r => r.speed !== null && r.totalOut >= 80 && (r.streaming || 0) >= 1.0)
+        || revParsed.find(r => r.speed !== null)
+        || null;
       const maxContext = lastWithContext?.maxContextTokens || 200_000;
       const rawUsedContext = lastWithContext ? (lastWithContext.contextTokens + lastWithContext.replyTokens) : 0;
       const lastGenMaxStep = lastWithContext?.stepIndices?.length ? Math.max(...lastWithContext.stepIndices) : -1;
@@ -888,12 +1021,125 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     return summary;
   };
 
+  const getConversationAttribution = (conversationId, { allowLatest = false } = {}) => {
+    const cid = String(conversationId || '').trim();
+    const dbPath = resolveDb(cid, allowLatest || !cid);
+    if (!dbPath) return null;
+    const snap = inspectDbFile(dbPath);
+    if (!snap) return null;
+    const metaMap = readConversationMeta();
+    const meta = metaMap.get(snap.conversationId);
+
+    let totalTokens = 0;
+    let uncachedIn = 0;
+    let cachedIn = 0;
+    let totalOut = 0;
+    let thinkTokens = 0;
+    let replyTokens = 0;
+    let costUsd = 0;
+    let savedUsd = 0;
+    let activeSec = 0;
+    let speedOutSum = 0;
+    let speedStreamSum = 0;
+    let ttftSum = 0;
+    let ttftCnt = 0;
+
+    for (const req of snap.requests || []) {
+      const total = req.uncachedIn + req.cachedIn + req.totalOut;
+      if (total <= 0) continue;
+      const cost = estimateRequestCostUsd(req);
+      totalTokens += total;
+      uncachedIn += req.uncachedIn || 0;
+      cachedIn += req.cachedIn || 0;
+      totalOut += req.totalOut || 0;
+      thinkTokens += req.thinkTokens || 0;
+      replyTokens += req.replyTokens || 0;
+      costUsd += cost.totalUsd;
+      savedUsd += cost.savedUsd;
+      activeSec += (req.ttft || 0) + (req.streaming || 0);
+      if (typeof req.speed === 'number' && req.speed > 0 && typeof req.streaming === 'number' && req.streaming >= MIN_DECODE_SPEED_STREAM_SEC && req.totalOut >= MIN_DECODE_SPEED_TOKENS) {
+        speedOutSum += req.totalOut;
+        speedStreamSum += req.streaming;
+      }
+      if (typeof req.ttft === 'number' && req.ttft > 0) {
+        ttftSum += req.ttft;
+        ttftCnt += 1;
+      }
+    }
+
+    const categoryCounts = { read: 0, edit: 0, command: 0, search: 0, builtinSubagent: 0, dshSubagent: 0, other: 0 };
+    let directToolCount = 0;
+    let dshDispatchCount = 0;
+    let builtinSubagentCount = 0;
+    const actions = [];
+
+    for (const ev of snap.toolEvents || []) {
+      activeSec += ev.durationSec || 0;
+      const cat = ev.category || 'other';
+      if (cat === 'housekeeping') continue;
+      if (Object.prototype.hasOwnProperty.call(categoryCounts, cat)) {
+        categoryCounts[cat] += 1;
+      } else {
+        categoryCounts.other += 1;
+      }
+      if (cat === 'dshSubagent') {
+        if (ev.isDshRun) dshDispatchCount += 1;
+      } else {
+        directToolCount += 1;
+        if (cat === 'builtinSubagent') builtinSubagentCount += 1;
+      }
+      actions.push({
+        idx: ev.idx || 0,
+        atMs: ev.atMs || 0,
+        actor: cat === 'dshSubagent' ? 'main->dsh' : 'main',
+        category: cat,
+        effectiveName: ev.effectiveName || ev.name,
+        icon: ev.icon || '⚙',
+        label: ev.label || ev.name,
+        detail: ev.detail || '',
+        durationSec: roundSec(ev.durationSec || 0),
+        isDshRun: Boolean(ev.isDshRun),
+        dshRole: ev.dshRole || '',
+        dshTask: ev.dshTask || '',
+      });
+    }
+
+    const promptIn = uncachedIn + cachedIn;
+    return {
+      conversationId: snap.conversationId,
+      title: meta?.title || snap.conversationId.slice(0, 8),
+      workspace: meta?.workspace || '全局对话',
+      modelName: normalizeModelFamily(snap.modelName || ''),
+      requests: snap.requests?.length || 0,
+      turns: snap.userTurns || 0,
+      steps: snap.totalSteps || 0,
+      totalTokens,
+      uncachedIn,
+      cachedIn,
+      totalOut,
+      thinkTokens,
+      replyTokens,
+      cacheHitPct: promptIn > 0 ? Math.round((cachedIn / promptIn) * 100) : 0,
+      costUsd: roundUsd(costUsd),
+      savedUsd: roundUsd(savedUsd),
+      activeSec: roundSec(activeSec),
+      avgSpeed: speedStreamSum > 0 ? Math.round((speedOutSum / speedStreamSum) * 10) / 10 : null,
+      avgTtft: ttftCnt > 0 ? Math.round((ttftSum / ttftCnt) * 10) / 10 : null,
+      directToolCount,
+      dshDispatchCount,
+      builtinSubagentCount,
+      categoryCounts,
+      lastUpdatedMs: snap.lastUpdatedMs || 0,
+      actions: actions.slice(-60),
+    };
+  };
+
   const makeEmptyBucket = () => ({
     tokens: 0, requests: 0, cached: 0, uncached: 0, output: 0, think: 0, reply: 0,
     costUsd: 0, savedUsd: 0, inputUsd: 0, cachedUsd: 0, outputUsd: 0,
     toolCalls: 0, turns: 0,
     waitSec: 0, thinkSec: 0, replySec: 0, toolSec: 0,
-    _speedSum: 0, _speedCount: 0,
+    _speedOutSum: 0, _speedStreamSum: 0, _speedCount: 0,
     _ttftSum: 0, _ttftCount: 0, _ttftValues: [],
     _sessions: new Set(),
     _byModel: new Map(),
@@ -903,7 +1149,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
   });
 
   const finalizeBucket = b => {
-    const avgSpeed = b._speedCount > 0 ? Math.round((b._speedSum / b._speedCount) * 10) / 10 : null;
+    const avgSpeed = b._speedStreamSum > 0
+      ? Math.round((b._speedOutSum / b._speedStreamSum) * 10) / 10
+      : null;
     const avgTtft = b._ttftCount > 0 ? Math.round((b._ttftSum / b._ttftCount) * 10) / 10 : null;
     let p95Ttft = null;
     if (b._ttftValues.length > 0) {
@@ -926,6 +1174,7 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       cachedUsd: roundUsd(b.cachedUsd),
       outputUsd: roundUsd(b.outputUsd),
       avgSpeed,
+      speedSamples: b._speedCount,
       avgTtft,
       p95Ttft,
       toolCalls: b.toolCalls,
@@ -939,7 +1188,14 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         totalSec: roundSec(totalSec),
       },
       byModel: [...b._byModel.values()]
-        .map(m => ({ ...m, costUsd: roundUsd(m.costUsd), savedUsd: roundUsd(m.savedUsd) }))
+        .map(({ _speedOutSum, _speedStreamSum, _speedCount, _ttftSum, _ttftCount, ...m }) => ({
+          ...m,
+          costUsd: roundUsd(m.costUsd),
+          savedUsd: roundUsd(m.savedUsd),
+          avgSpeed: _speedStreamSum > 0 ? Math.round((_speedOutSum / _speedStreamSum) * 10) / 10 : null,
+          speedSamples: _speedCount || 0,
+          avgTtft: _ttftCount > 0 ? Math.round((_ttftSum / _ttftCount) * 10) / 10 : null,
+        }))
         .sort((a, b2) => b2.costUsd - a.costUsd)
         .slice(0, 8),
       topTools: [...b._byTool.values()]
@@ -1017,8 +1273,14 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         bucket.replySec += req.streaming * (1 - thinkShare);
       }
 
-      if (typeof req.speed === 'number' && req.speed > 0 && req.speed < 2000) {
-        bucket._speedSum += req.speed;
+      const validDecode = typeof req.speed === 'number'
+        && req.speed > 0
+        && typeof req.streaming === 'number'
+        && req.streaming >= MIN_DECODE_SPEED_STREAM_SEC
+        && req.totalOut >= MIN_DECODE_SPEED_TOKENS;
+      if (validDecode) {
+        bucket._speedOutSum += req.totalOut;
+        bucket._speedStreamSum += req.streaming;
         bucket._speedCount += 1;
       }
 
@@ -1028,6 +1290,8 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         tokens: 0, cached: 0, uncached: 0, output: 0, requests: 0,
         costUsd: 0, savedUsd: 0,
         inPerM: cost.pricing.inPerM, cachedPerM: cost.pricing.cachedPerM, outPerM: cost.pricing.outPerM,
+        _speedOutSum: 0, _speedStreamSum: 0, _speedCount: 0,
+        _ttftSum: 0, _ttftCount: 0,
       };
       m.tokens += total;
       m.cached += req.cachedIn;
@@ -1036,6 +1300,15 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       m.requests += 1;
       m.costUsd += cost.totalUsd;
       m.savedUsd += cost.savedUsd;
+      if (validDecode) {
+        m._speedOutSum += req.totalOut;
+        m._speedStreamSum += req.streaming;
+        m._speedCount += 1;
+      }
+      if (typeof req.ttft === 'number' && req.ttft > 0) {
+        m._ttftSum += req.ttft;
+        m._ttftCount += 1;
+      }
       bucket._byModel.set(fam, m);
     };
 
@@ -1075,6 +1348,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
         const workspace = meta?.workspace || '全局对话';
 
         let convTokens = 0;
+        let convUncached = 0;
+        let convCached = 0;
+        let convOutput = 0;
         let convCost = 0;
         let convSaved = 0;
         let convReqs = 0;
@@ -1085,6 +1361,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
           if (total <= 0) continue;
           const cost = estimateRequestCostUsd(req);
           convTokens += total;
+          convUncached += req.uncachedIn || 0;
+          convCached += req.cachedIn || 0;
+          convOutput += req.totalOut || 0;
           convCost += cost.totalUsd;
           convSaved += cost.savedUsd;
           convReqs += 1;
@@ -1118,6 +1397,8 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
             ttft: typeof req.ttft === 'number' ? Math.round(req.ttft * 10) / 10 : null,
             streaming: typeof req.streaming === 'number' ? Math.round(req.streaming * 10) / 10 : null,
             speed: typeof req.speed === 'number' ? req.speed : null,
+            e2eSpeed: typeof req.e2eSpeed === 'number' ? req.e2eSpeed : null,
+            speedSkipReason: req.speedSkipReason || '',
           });
 
           if (byDay84.has(dk)) {
@@ -1158,18 +1439,27 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
           ws.toolCalls += snap.toolEvents?.length || 0;
           byWorkspace.set(workspace, ws);
 
+          const convDshDispatches = (snap.toolEvents || []).filter(e => e.isDshRun).length;
+          const convDirectTools = (snap.toolEvents || []).filter(e => e.category !== 'dshSubagent' && e.category !== 'housekeeping').length;
+          const convPromptIn = convUncached + convCached;
           allConversations.push({
             id: snap.conversationId,
             title,
             workspace,
             model: normalizeModelFamily(snap.modelName),
             tokens: convTokens,
+            uncachedIn: convUncached,
+            cachedIn: convCached,
+            output: convOutput,
+            cacheHitPct: convPromptIn > 0 ? Math.round((convCached / convPromptIn) * 100) : 0,
             costUsd: roundUsd(convCost),
             savedUsd: roundUsd(convSaved),
             requests: convReqs,
             turns: snap.userTurns || 0,
             steps: snap.totalSteps || meta?.stepCount || 0,
             toolCalls: snap.toolEvents?.length || 0,
+            directToolCalls: convDirectTools,
+            dshDispatchCount: convDshDispatches,
             activeSec: roundSec(convActiveSec),
             usedContext: snap.usedContext || 0,
             maxContext: snap.maxContext || 200_000,
@@ -1240,5 +1530,5 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     }
   };
 
-  return { getConversationMetrics, getUsageDashboard, fetchQuota };
+  return { getConversationMetrics, getConversationAttribution, getUsageDashboard, fetchQuota };
 }

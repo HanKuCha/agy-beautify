@@ -4,13 +4,16 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanPluginConflicts } from './conflict_detector.mjs';
+import { buildTaskMonitorSnapshot, createExtSubagentManager } from './ext_subagent.mjs';
 import { startBeautifyInjector } from './injector.mjs';
+import { ensureLoopbackNoProxy } from './loopback_fetch.mjs';
 import { previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import { openTargetWithDefaultApp, openTerminalInFolder, revealInFileManager } from './path_utils.mjs';
 import { createProxyBridge, getProxyLauncherDir } from './proxy_bridge.mjs';
 import {
   createSettingsStore,
   deleteCustomWallpaper,
+  FONT_PRESETS,
   getConfigDir,
   getPresetPatch,
   importWallpaperFromLocalPath,
@@ -42,14 +45,18 @@ function installEpipeGuard(proc = process) {
 }
 
 function getProductRoots(dataDir) {
+  const defaults = ['antigravity', 'antigravity-ide', 'antigravity-cli'].map(p => join(homedir(), '.gemini', p));
+  const out = [];
+  const push = d => { if (d && !out.includes(d)) out.push(d); };
   if (dataDir) {
     const root = resolve(dataDir);
     for (let dir = root; dir !== dirname(dir); dir = dirname(dir)) {
-      if (basename(dir) === 'sidecar_data') return [dirname(dir)];
+      if (basename(dir) === 'sidecar_data') { push(dirname(dir)); break; }
     }
-    return [root];
+    push(root);
   }
-  return ['antigravity', 'antigravity-ide', 'antigravity-cli'].map(p => join(homedir(), '.gemini', p));
+  for (const d of defaults) push(d);
+  return out;
 }
 
 function startSelfReloadWatcher(directory, onChanged) {
@@ -123,6 +130,16 @@ const proxyBridge = createProxyBridge({
   getSettings: () => settingsStore.read(),
 });
 
+const extSubagent = createExtSubagentManager({
+  configDir: getConfigDir(),
+  getSettings: () => settingsStore.read(),
+  onChanged: () => {
+    sidecarRev++;
+    void injectorRef?.tick();
+  },
+});
+extSubagent.syncFromSettings(settingsStore.read());
+
 function bumpAckRev(payload) {
   const r = Number(payload?.clientRev);
   if (Number.isInteger(r) && r > ackClientRev) ackClientRev = r;
@@ -134,6 +151,14 @@ function readUsageCached(force = false) {
   cachedUsage = telemetryEngine.getUsageDashboard();
   cachedUsageAt = now;
   return cachedUsage;
+}
+
+function buildConvMonitor(convId, { allowLatest = true, dshSnap = null } = {}) {
+  const cid = String(convId || '').trim();
+  const mainAttr = telemetryEngine.getConversationAttribution(cid, { allowLatest });
+  const effCid = mainAttr?.conversationId || cid;
+  const snap = dshSnap || extSubagent.getSnapshot(effCid);
+  return buildTaskMonitorSnapshot({ mainAttr, dshSnapshot: snap });
 }
 
 function getPluginsDiskSignature() {
@@ -271,6 +296,8 @@ function enterSafeMode() {
   const patch = {};
   for (const m of MODULES_CATALOG) patch[m.settingKey] = false;
   const next = settingsStore.update(patch);
+  extSubagent.syncFromSettings(next);
+  extSubagent.stopAllJobs();
   invalidateConflictsCache();
   sidecarRev++;
   const rep = readConflictsCached(true);
@@ -399,6 +426,7 @@ function handleInvoke(payload = {}) {
       onboardingCompleted: true,
       onboardingVersion: ONBOARDING_VERSION,
     });
+    extSubagent.syncFromSettings(next);
     invalidateConflictsCache();
     sidecarRev++;
     maybeBootstrapNoTunShortcut(next);
@@ -415,6 +443,7 @@ function handleInvoke(payload = {}) {
     bumpAckRev(payload);
     const modPatch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
     const next = settingsStore.update(modPatch);
+    extSubagent.syncFromSettings(next);
     invalidateConflictsCache();
     sidecarRev++;
     if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
@@ -468,6 +497,175 @@ function handleInvoke(payload = {}) {
       message: res.ok ? res.message : `卸载失败：${res.error}`,
       isError: !res.ok,
     }));
+  }
+
+  // External CLI Subagent Orchestrator Actions (Conversation-Attached Drawer)
+  if (action === 'extSubagentToggleSession') {
+    bumpAckRev(payload);
+    const convId = String(payload.conversationId || '').trim();
+    const wantOn = Boolean(payload.enabled);
+    if (wantOn && !settingsStore.read().extSubagentEnabled) {
+      const nextSet = settingsStore.update({ extSubagentEnabled: true });
+      extSubagent.syncFromSettings(nextSet);
+    }
+    if (convId) {
+      extSubagent.setConversationOverride(convId, wantOn ? 'on' : 'off');
+    } else {
+      const nextSet = settingsStore.update({ extSubagentEnabled: true, extSubagentGlobalEnabled: wantOn });
+      extSubagent.syncFromSettings(nextSet);
+    }
+    sidecarRev++;
+    void injectorRef?.tick();
+    const snap = extSubagent.getSnapshot(convId);
+    return {
+      replyId,
+      data: { ok: true, extSubagent: snap, settings: settingsStore.read() },
+      message: wantOn
+        ? '🤖 当前会话已开启外部子代理（主模型现在可调度 DeepSeek Harness CLI）'
+        : '🔒 当前会话已关闭外部子代理（主模型仅可使用 Antigravity 内置子代理）',
+      isError: false,
+    };
+  }
+  if (action === 'extSubagentToggleGlobal') {
+    bumpAckRev(payload);
+    const wantOn = Boolean(payload.enabled);
+    const nextSet = settingsStore.update({
+      ...(wantOn ? { extSubagentEnabled: true } : {}),
+      extSubagentGlobalEnabled: wantOn,
+    });
+    extSubagent.syncFromSettings(nextSet);
+    sidecarRev++;
+    void injectorRef?.tick();
+    return {
+      replyId,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || ''), settings: nextSet },
+      message: wantOn ? '✓ 已开启全局默认外部子代理（所有新会话默认可调度 DeepSeek CLI）' : '✓ 已关闭全局默认外部子代理',
+      isError: false,
+    };
+  }
+  if (action === 'extSubagentSetPolicy') {
+    bumpAckRev(payload);
+    const patch = {};
+    if (typeof payload.permissionMode === 'string') patch.extSubagentPermissionMode = payload.permissionMode;
+    if (typeof payload.provider === 'string') patch.extSubagentProvider = payload.provider.trim();
+    if (typeof payload.model === 'string') patch.extSubagentModel = payload.model.trim();
+    if (typeof payload.modelKey === 'string' && payload.modelKey.includes('::')) {
+      const idx = payload.modelKey.indexOf('::');
+      patch.extSubagentProvider = payload.modelKey.slice(0, idx).trim();
+      patch.extSubagentModel = payload.modelKey.slice(idx + 2).trim();
+    }
+    if (typeof payload.routingPolicy === 'string') patch.extSubagentRoutingPolicy = payload.routingPolicy;
+    if (typeof payload.orchestrationMode === 'string') patch.extSubagentOrchestrationMode = payload.orchestrationMode;
+    if (typeof payload.autoSessionReuse === 'boolean') patch.extSubagentAutoReuseSession = payload.autoSessionReuse;
+    if (typeof payload.customDirective === 'string') patch.extSubagentCustomDirective = payload.customDirective;
+    if (typeof payload.authMode === 'string') patch.extSubagentAuthMode = payload.authMode;
+    if (typeof payload.dshCliPath === 'string') patch.extSubagentDshPath = payload.dshCliPath.trim();
+    if (payload.maxConcurrent !== undefined) patch.extSubagentMaxConcurrent = Number(payload.maxConcurrent);
+    if (payload.cooldownSec !== undefined) patch.extSubagentCooldownSec = Number(payload.cooldownSec);
+    if (Array.isArray(payload.allowedModels)) patch.extSubagentAllowedModels = payload.allowedModels;
+    if (Array.isArray(payload.rolePresets)) patch.extSubagentRolePresets = payload.rolePresets;
+    const nextSet = settingsStore.update(patch);
+    extSubagent.syncFromSettings(nextSet);
+    sidecarRev++;
+    void injectorRef?.tick();
+    return {
+      replyId,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || '', { forceDetect: Boolean(patch.extSubagentDshPath) }), settings: nextSet },
+      message: '✓ 已更新子代理模型与编排策略',
+      isError: false,
+    };
+  }
+  if (action === 'extSubagentResetBreaker') {
+    extSubagent.resetCircuitBreaker(payload.provider || '');
+    sidecarRev++;
+    void injectorRef?.tick();
+    return {
+      replyId,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+      message: '✓ 已重置风控熔断冷却',
+      isError: false,
+    };
+  }
+  if (action === 'extSubagentResetSessions') {
+    extSubagent.resetStickySessions(payload.conversationId || '');
+    sidecarRev++;
+    void injectorRef?.tick();
+    return {
+      replyId,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+      message: '✓ 已清空当前热会话缓存，下次调度将开启干净新上下文',
+      isError: false,
+    };
+  }
+  if (action === 'extSubagentPing') {
+    return extSubagent.ping({
+      provider: payload.provider || '',
+      model: payload.model || '',
+      modelKey: payload.modelKey || '',
+      authMode: payload.authMode || '',
+    }).then(res => ({
+      replyId,
+      data: { ok: res.ok, ping: res, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+      message: res.ok
+        ? `✓ 连通成功！${res.provider ? res.provider + '::' : ''}${res.model}${res.isFreeModel ? ' [免费 0x]' : ''} (${(res.latencyMs / 1000).toFixed(1)}s)`
+        : `✗ 连通测试失败：${res.error}`,
+      isError: !res.ok,
+    }));
+  }
+  if (action === 'extSubagentManualRun') {
+    return extSubagent.runTask({
+      task: payload.task || '',
+      conversationId: payload.conversationId || '',
+      cwd: payload.cwd || '',
+      sessionId: payload.sessionId || '',
+      newSession: Boolean(payload.newSession),
+      provider: payload.provider || '',
+      model: payload.model || '',
+      modelKey: payload.modelKey || '',
+      permissionMode: payload.permissionMode || '',
+      roleId: payload.roleId || '',
+      role: payload.role || '用户编排',
+      fromPanel: true,
+      async: true,
+    }).then(res => ({
+      replyId,
+      data: { ...res, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+      message: res.ok
+        ? `🚀 已派发给 ${res.job?.provider || ''}::${res.job?.model || ''} (${res.job?.jobId})，实时日志同步中...`
+        : `派发失败：${res.error}`,
+      isError: !res.ok,
+    }));
+  }
+  if (action === 'extSubagentStop') {
+    const res = extSubagent.stopJob(payload.jobId || '');
+    return {
+      replyId,
+      data: { ...res, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+      message: res.ok ? '🛑 已中止该 DeepSeek 子代理进程' : (res.error || '中止失败'),
+      isError: !res.ok,
+    };
+  }
+  if (action === 'extSubagentClear') {
+    extSubagent.clearFinishedJobs(payload.conversationId || '');
+    return {
+      replyId,
+      silent: true,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
+    };
+  }
+  if (action === 'extSubagentLaunchDesktop') {
+    const res = extSubagent.launchDesktopApp();
+    return {
+      replyId,
+      data: res,
+      message: res.ok ? res.message : res.error,
+      isError: !res.ok,
+    };
+  }
+  if (action === 'extSubagentRefresh') {
+    const snap = extSubagent.getSnapshot(payload.conversationId || '', { forceDetect: true });
+    void injectorRef?.tick();
+    return { replyId, silent: true, data: { ok: true, extSubagent: snap } };
   }
 
   // Side-panel Office Document Preview Actions (Word / Excel / PowerPoint / CSV)
@@ -604,7 +802,8 @@ function handleInvoke(payload = {}) {
     bumpAckRev(payload);
     const patch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
     if (!('activePreset' in patch)) patch.activePreset = 'custom';
-    settingsStore.update(patch);
+    const next = settingsStore.update(patch);
+    extSubagent.syncFromSettings(next);
     invalidateConflictsCache();
     void injectorRef?.tick();
     return { ok: true, silent: true };
@@ -676,6 +875,8 @@ const isMain = (() => {
 
 if (isMain) {
   installEpipeGuard();
+  ensureLoopbackNoProxy();
+  await extSubagent.startBridge();
 
   const injector = startBeautifyInjector({
     productRoots: getProductRoots(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR),
@@ -686,14 +887,22 @@ if (isMain) {
     getPresets: () => PRESETS.map(({ id, name, desc, icon, patch }) => ({ id, name, desc, icon, patch })),
     getModulesMeta: () => ({ modules: MODULES_CATALOG, profiles: MODULE_PROFILES, onboardingVersion: ONBOARDING_VERSION }),
     isFreshInstall: () => !settingsStore.existedAtStart,
-    getTelemetry: async convId => ({
-      context: telemetryEngine.getConversationMetrics(convId),
-      quotas: await telemetryEngine.fetchQuota(),
-      dashboard: readUsageCached(false),
-      update: updater.getState(),
-      proxy: await proxyBridge.getStatus({ force: false }),
-      conflicts: readConflictsCached(false),
-    }),
+    getTelemetry: async convId => {
+      if (convId && extSubagent.readState().activeConversationId !== convId) {
+        extSubagent.updateState({ activeConversationId: convId });
+      }
+      const extSnap = extSubagent.getSnapshot(convId);
+      return {
+        context: telemetryEngine.getConversationMetrics(convId),
+        quotas: await telemetryEngine.fetchQuota(),
+        dashboard: readUsageCached(false),
+        update: updater.getState(),
+        proxy: await proxyBridge.getStatus({ force: false }),
+        conflicts: readConflictsCached(false),
+        extSubagent: extSnap,
+        taskMonitor: buildConvMonitor(convId, { allowLatest: true, dshSnap: extSnap }),
+      };
+    },
     onInvoke: handleInvoke,
     onStatus: s => { lastStatus = s; },
   });
@@ -732,13 +941,16 @@ if (isMain) {
       if (data?.forceConflicts || diskChanged || !lastLiveDomSignals || Date.now() - lastLiveDomProbedAt >= 12_000) {
         await refreshLiveDomSignals(Boolean(data?.forceConflicts || diskChanged));
       }
+      const extSnap = extSubagent.getSnapshot(convId, { forceDetect: Boolean(data?.forceExtDetect) });
       return {
         ...lastStatus,
         cdpState: injector.status(),
+        cdpError: injector.lastError?.() || '',
         attachedCount: injector.attachedPages(),
         settings: settingsStore.read(),
         wallpapers,
         presets: PRESETS.map(({ id, name, desc, icon }) => ({ id, name, desc, icon })),
+        fontPresets: FONT_PRESETS,
         modules: MODULES_CATALOG,
         moduleProfiles: MODULE_PROFILES,
         context: telemetryEngine.getConversationMetrics(convId),
@@ -747,8 +959,142 @@ if (isMain) {
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: Boolean(data?.forceProxy) }),
         conflicts: readConflictsCached(Boolean(data?.forceConflicts || diskChanged)),
+        extSubagent: extSnap,
+        taskMonitor: buildConvMonitor(convId, { allowLatest: true, dshSnap: extSnap }),
       };
     }, 'POST');
+
+    app.api('/api/ext-subagent/status', data => ({
+      ok: true,
+      extSubagent: extSubagent.getSnapshot(data?.conversationId || '', { forceDetect: data?.force !== false }),
+      settings: settingsStore.read(),
+    }), 'POST');
+
+    app.api('/api/ext-subagent/config', data => {
+      const patch = {};
+      if (typeof data?.extSubagentEnabled === 'boolean') patch.extSubagentEnabled = data.extSubagentEnabled;
+      if (typeof data?.extSubagentGlobalEnabled === 'boolean') {
+        patch.extSubagentGlobalEnabled = data.extSubagentGlobalEnabled;
+        if (data.extSubagentGlobalEnabled) patch.extSubagentEnabled = true;
+      }
+      if (typeof data?.extSubagentBackend === 'string') patch.extSubagentBackend = data.extSubagentBackend;
+      if (typeof data?.extSubagentDshPath === 'string') patch.extSubagentDshPath = data.extSubagentDshPath;
+      if (typeof data?.extSubagentAuthMode === 'string') patch.extSubagentAuthMode = data.extSubagentAuthMode;
+      if (typeof data?.extSubagentProvider === 'string') patch.extSubagentProvider = data.extSubagentProvider.trim();
+      if (typeof data?.extSubagentModel === 'string') patch.extSubagentModel = data.extSubagentModel.trim();
+      if (typeof data?.modelKey === 'string' && data.modelKey.includes('::')) {
+        const idx = data.modelKey.indexOf('::');
+        patch.extSubagentProvider = data.modelKey.slice(0, idx).trim();
+        patch.extSubagentModel = data.modelKey.slice(idx + 2).trim();
+      }
+      if (typeof data?.extSubagentRoutingPolicy === 'string') patch.extSubagentRoutingPolicy = data.extSubagentRoutingPolicy;
+      if (typeof data?.extSubagentOrchestrationMode === 'string') patch.extSubagentOrchestrationMode = data.extSubagentOrchestrationMode;
+      if (typeof data?.extSubagentAutoReuseSession === 'boolean') patch.extSubagentAutoReuseSession = data.extSubagentAutoReuseSession;
+      if (typeof data?.extSubagentCustomDirective === 'string') patch.extSubagentCustomDirective = data.extSubagentCustomDirective;
+      if (Array.isArray(data?.extSubagentAllowedModels)) patch.extSubagentAllowedModels = data.extSubagentAllowedModels;
+      if (Array.isArray(data?.extSubagentRolePresets)) patch.extSubagentRolePresets = data.extSubagentRolePresets;
+      if (typeof data?.extSubagentPermissionMode === 'string') patch.extSubagentPermissionMode = data.extSubagentPermissionMode;
+      if (data?.extSubagentTimeoutSec !== undefined) patch.extSubagentTimeoutSec = Number(data.extSubagentTimeoutSec);
+      if (data?.extSubagentMaxConcurrent !== undefined) patch.extSubagentMaxConcurrent = Number(data.extSubagentMaxConcurrent);
+      if (data?.extSubagentCooldownSec !== undefined) patch.extSubagentCooldownSec = Number(data.extSubagentCooldownSec);
+      if (typeof data?.extSubagentShowDrawer === 'boolean') patch.extSubagentShowDrawer = data.extSubagentShowDrawer;
+
+      const convId = String(data?.conversationId || extSubagent.readState().activeConversationId || '').trim();
+      if (data?.sessionOverride === 'on' || data?.sessionOverride === true) {
+        patch.extSubagentEnabled = true;
+      }
+      const next = Object.keys(patch).length > 0 ? settingsStore.update(patch) : settingsStore.read();
+      extSubagent.syncFromSettings(next);
+      if (convId && data && 'sessionOverride' in data) {
+        extSubagent.setConversationOverride(convId, data.sessionOverride);
+      }
+      invalidateConflictsCache();
+      sidecarRev++;
+      void injector.tick();
+      return {
+        ok: true,
+        settings: next,
+        extSubagent: extSubagent.getSnapshot(convId, { forceDetect: 'extSubagentDshPath' in patch }),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/reset-breaker', data => {
+      extSubagent.resetCircuitBreaker(data?.provider || '');
+      sidecarRev++;
+      void injector.tick();
+      return { ok: true, extSubagent: extSubagent.getSnapshot(data?.conversationId || '') };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/reset-sessions', data => {
+      extSubagent.resetStickySessions(data?.conversationId || '');
+      sidecarRev++;
+      void injector.tick();
+      return { ok: true, extSubagent: extSubagent.getSnapshot(data?.conversationId || '') };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/api-key', data => {
+      const res = extSubagent.saveApiKey(data?.apiKey || '');
+      sidecarRev++;
+      void injector.tick();
+      return {
+        ...res,
+        extSubagent: extSubagent.getSnapshot(data?.conversationId || '', { forceDetect: true }),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/ping', async data => {
+      const pingRes = await extSubagent.ping({
+        provider: data?.provider || '',
+        model: data?.model || '',
+        modelKey: data?.modelKey || '',
+        authMode: data?.authMode || '',
+      });
+      return {
+        ok: pingRes.ok,
+        ping: pingRes,
+        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/run', async data => {
+      const res = await extSubagent.runTask({
+        task: data?.task || '',
+        conversationId: data?.conversationId || extSubagent.readState().activeConversationId || '',
+        cwd: data?.cwd || '',
+        sessionId: data?.sessionId || '',
+        newSession: Boolean(data?.newSession),
+        provider: data?.provider || '',
+        model: data?.model || '',
+        modelKey: data?.modelKey || '',
+        permissionMode: data?.permissionMode || '',
+        roleId: data?.roleId || '',
+        role: data?.role || '用户编排',
+        fromPanel: true,
+        async: data?.async !== false,
+      });
+      return {
+        ...res,
+        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/stop', data => {
+      const res = extSubagent.stopJob(data?.jobId || '');
+      return {
+        ...res,
+        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/clear', data => {
+      extSubagent.clearFinishedJobs(data?.conversationId || '');
+      return {
+        ok: true,
+        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/launch-desktop', () => extSubagent.launchDesktopApp(), 'POST');
 
     app.api('/api/conflicts', async data => {
       if (data?.force !== false) {
@@ -785,6 +1131,7 @@ if (isMain) {
         patch.onboardingVersion = ONBOARDING_VERSION;
       }
       const next = settingsStore.update(patch);
+      extSubagent.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
@@ -897,13 +1244,14 @@ if (isMain) {
       if (!('activePreset' in patch)) patch.activePreset = 'custom';
       if ('themeMode' in patch && !('wallpaperId' in patch)) {
         const curWp = settingsStore.read().wallpaperId;
-        if (patch.themeMode === 'light' && ['deep-ocean-glass', 'gemini-aurora', 'midnight-grid'].includes(curWp)) {
+        if (patch.themeMode === 'light' && ['deep-ocean-glass', 'gemini-aurora', 'midnight-grid', 'cyberpunk-neon-city'].includes(curWp)) {
           patch.wallpaperId = 'liquid-prism-light';
-        } else if (patch.themeMode === 'dark' && ['liquid-prism-light', 'sakura-mist-light'].includes(curWp)) {
+        } else if (patch.themeMode === 'dark' && ['liquid-prism-light', 'sakura-mist-light', 'organic-biophilic-grove'].includes(curWp)) {
           patch.wallpaperId = 'deep-ocean-glass';
         }
       }
       const next = settingsStore.update(patch);
+      extSubagent.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
@@ -919,6 +1267,7 @@ if (isMain) {
       const patch = getPresetPatch(data?.presetId);
       if (!patch) return { ok: false, error: '未找到预设方案' };
       const next = settingsStore.update(patch);
+      extSubagent.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
@@ -973,7 +1322,10 @@ if (isMain) {
     clearInterval(periodicUpdateTimer);
     stopWatching();
     console.log('[agy-beautify] stopping:', reason);
-    try { await injector.stop(); }
+    try {
+      await extSubagent.stopBridge();
+      await injector.stop();
+    }
     finally { process.exit(0); }
   };
   triggerShutdown = reason => { void shutdown(reason); };

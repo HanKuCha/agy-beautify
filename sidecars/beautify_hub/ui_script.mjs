@@ -39,14 +39,107 @@ function detectHostIsDark() {
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-function syncPanelTheme(themeMode) {
+const UI_FONT_PACKS = {
+  cyberpunk: {
+    name: '⚡ 赛博机甲',
+    urls: ['https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&family=Share+Tech+Mono&family=ZCOOL+QingKe+HuangYou&family=Noto+Sans+SC:wght@400;500;700&display=swap'],
+    body: '"Chakra Petch", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+    display: '"Orbitron", "ZCOOL QingKe HuangYou", "Chakra Petch", "Noto Sans SC", sans-serif',
+  },
+  'organic-biophilic': {
+    name: '🌿 森屿人文',
+    urls: [
+      'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Nunito:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;500;600;700&display=swap',
+      'https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/lxgwwenkaigbscreen.css',
+    ],
+    body: '"Nunito", "LXGW WenKai Screen", "Noto Serif SC", "PingFang SC", "Microsoft YaHei", sans-serif',
+    display: '"Cormorant Garamond", "Noto Serif SC", "STZhongsong", "Songti SC", Georgia, serif',
+  },
+  wenkai: {
+    name: '✒️ 霞鹜文楷',
+    urls: [
+      'https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700&display=swap',
+      'https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/lxgwwenkaigbscreen.css',
+    ],
+    body: '"Nunito", "LXGW WenKai Screen", "Kaiti SC", "KaiTi", "PingFang SC", "Microsoft YaHei", sans-serif',
+    display: '"LXGW WenKai Screen", "Nunito", "Kaiti SC", "KaiTi", serif',
+  },
+  editorial: {
+    name: '📖 书卷衬线',
+    urls: ['https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Noto+Serif+SC:wght@400;500;600;700&display=swap'],
+    body: '"Cormorant Garamond", "Noto Serif SC", "STZhongsong", "Songti SC", Georgia, serif',
+    display: '"Cormorant Garamond", "Noto Serif SC", "STZhongsong", "Songti SC", Georgia, serif',
+  },
+  mono: {
+    name: '💻 极客等宽',
+    urls: ['https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap'],
+    body: '"JetBrains Mono", "Microsoft YaHei", ui-monospace, Consolas, monospace',
+    display: '"JetBrains Mono", "Microsoft YaHei", ui-monospace, monospace',
+  },
+};
+
+let loadedUiFontSig = '';
+
+function resolveUiEffectiveFont(s) {
+  if (!s || s.appearanceEnabled === false) return 'native';
+  const tf = s.themeFont || 'auto';
+  if (tf !== 'auto') return tf;
+  const sk = s.themeSkin || 'default';
+  if (sk === 'cyberpunk' || sk === 'organic-biophilic') return sk;
+  return 'native';
+}
+
+function syncPanelFont(s) {
+  const root = document.documentElement;
+  const eff = resolveUiEffectiveFont(s);
+  const customClean = String(s?.customFontFamily || '').replace(/[\\r\\n\\t;{}<>\\\\/*\`]/g, ' ').trim().slice(0, 120);
+  if (eff === 'custom' && customClean) {
+    const wrapped = customClean.includes(',') ? customClean : '"' + customClean.replace(/"/g, '') + '"';
+    root.style.setProperty('--agy-font-body', wrapped + ', system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif');
+    root.style.setProperty('--agy-font-display', wrapped + ', system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif');
+    root.setAttribute('data-ui-font', 'custom');
+    for (const el of document.querySelectorAll('link[data-agy-beautify-ui-font="1"]')) el.remove();
+    loadedUiFontSig = '';
+    return;
+  }
+  const pack = UI_FONT_PACKS[eff];
+  if (!pack) {
+    root.style.removeProperty('--agy-font-body');
+    root.style.removeProperty('--agy-font-display');
+    root.removeAttribute('data-ui-font');
+    for (const el of document.querySelectorAll('link[data-agy-beautify-ui-font="1"]')) el.remove();
+    loadedUiFontSig = '';
+    return;
+  }
+  root.style.setProperty('--agy-font-body', pack.body);
+  root.style.setProperty('--agy-font-display', pack.display);
+  root.setAttribute('data-ui-font', eff);
+  const sig = eff + ':' + pack.urls.join('|');
+  if (sig !== loadedUiFontSig) {
+    for (const el of document.querySelectorAll('link[data-agy-beautify-ui-font="1"]')) el.remove();
+    for (const href of pack.urls) {
+      const lnk = document.createElement('link');
+      lnk.rel = 'stylesheet';
+      lnk.href = href;
+      lnk.setAttribute('data-agy-beautify-ui-font', '1');
+      document.head.appendChild(lnk);
+    }
+    loadedUiFontSig = sig;
+  }
+}
+
+function syncPanelTheme(themeMode, themeSkin = 'default', settingsObj = null) {
   const dark = themeMode === 'dark' ? true : themeMode === 'light' ? false : detectHostIsDark();
   document.documentElement.setAttribute('data-ui-theme', dark ? 'dark' : 'light');
+  const skin = themeSkin && themeSkin !== 'default' ? themeSkin : '';
+  if (skin) document.documentElement.setAttribute('data-ui-skin', skin);
+  else document.documentElement.removeAttribute('data-ui-skin');
+  if (settingsObj) syncPanelFont(settingsObj);
 }
 
 window.addEventListener('message', ev => {
   if (ev.data?.type === 'theme-change') {
-    setTimeout(() => syncPanelTheme(latestData?.settings?.themeMode || 'auto'), 20);
+    setTimeout(() => syncPanelTheme(latestData?.settings?.themeMode || 'auto', latestData?.settings?.themeSkin || 'default', latestData?.settings || null), 20);
   }
 });
 
@@ -125,14 +218,25 @@ function renderUpdateStatus(upd) {
 function renderDashboard(data) {
   const badge = document.getElementById('cdpBadge');
   const cdpBanner = document.getElementById('cdpRepairBanner');
+  const cdpHint = document.getElementById('cdpRepairHint');
+  const isLin = data?.proxy?.platform === 'linux';
+  const isMacPlat = data?.proxy?.platform === 'darwin';
   if (data.cdpState === 'ok') {
     badge.textContent = '已生效 (' + data.attachedCount + ')';
     badge.className = 'badge ok';
     if (cdpBanner) cdpBanner.classList.remove('show');
-  } else if (data.cdpState === 'missing') {
-    badge.textContent = '未开启调试端口';
+  } else if (data.cdpState === 'missing' || data.cdpState === 'unreachable') {
+    badge.textContent = data.cdpState === 'missing' ? '未开启调试端口' : '调试端口未响应';
     badge.className = 'badge err';
     if (cdpBanner) cdpBanner.classList.add('show');
+    if (cdpHint) {
+      const diag = data.cdpError ? '（诊断：' + data.cdpError + '）' : '';
+      if (isLin) {
+        cdpHint.innerHTML = 'Linux 下 Antigravity 默认启动可能未携带 <code>--remote-debugging-port=0</code>。点击下方按钮自动修补应用菜单并重启，或在终端运行：<code>antigravity --remote-debugging-port=0 --remote-debugging-address=127.0.0.1</code>' + (diag ? '<br/>' + diag : '');
+      } else if (isMacPlat) {
+        cdpHint.innerHTML = 'macOS 下请点击下方按钮以调试端口重启，或在终端运行：<code>open -a Antigravity --args --remote-debugging-port=0 --remote-debugging-address=127.0.0.1</code>' + (diag ? '<br/>' + diag : '');
+      }
+    }
   } else {
     badge.textContent = '连接中 (' + data.cdpState + ')';
     badge.className = 'badge warn';
@@ -723,7 +827,7 @@ function renderWallpapers(data) {
 function renderSettingsAndWallpapers(data) {
   latestData = data;
   const s = data.settings || {};
-  syncPanelTheme(s.themeMode || 'auto');
+  syncPanelTheme(s.themeMode || 'auto', s.themeSkin || 'default', s);
 
   for (const el of document.querySelectorAll('input[type="checkbox"][data-setting]')) {
     el.checked = s[el.dataset.setting] !== false;
@@ -757,6 +861,54 @@ function renderSettingsAndWallpapers(data) {
     };
     pGrid.appendChild(btn);
   }
+
+  // Theme Fonts
+  const fGrid = document.getElementById('fontGrid');
+  const fBadge = document.getElementById('fontActiveBadge');
+  const fDesc = document.getElementById('fontDescText');
+  const cRow = document.getElementById('customFontRow');
+  const cInp = document.getElementById('customFontInput');
+  const fontPresets = Array.isArray(data.fontPresets) && data.fontPresets.length ? data.fontPresets : [
+    { id: 'auto', name: '跟随主题', icon: '✨', desc: '自动匹配当前氛围预设专属字体' },
+    { id: 'native', name: '原生默认', icon: '🔤', desc: '保留 Antigravity 原生 Google Sans Flex' },
+    { id: 'cyberpunk', name: '赛博机甲', icon: '⚡', desc: 'Orbitron + Chakra Petch + 站酷庆科黄油' },
+    { id: 'organic-biophilic', name: '森屿人文', icon: '🌿', desc: 'Cormorant Garamond + Nunito + 霞鹜文楷' },
+    { id: 'wenkai', name: '霞鹜文楷', icon: '✒️', desc: 'Nunito + LXGW WenKai Screen' },
+    { id: 'editorial', name: '书卷衬线', icon: '📖', desc: 'Cormorant Garamond + 思源宋体' },
+    { id: 'mono', name: '极客等宽', icon: '💻', desc: 'JetBrains Mono 等宽风格' },
+    { id: 'custom', name: '自定义字体', icon: '✍️', desc: '填写本机已安装的字体名称' },
+  ];
+  const curFont = s.themeFont || 'auto';
+  const effFont = resolveUiEffectiveFont(s);
+  if (fGrid) {
+    fGrid.innerHTML = '';
+    for (const fp of fontPresets) {
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'font-pill' + (curFont === fp.id ? ' active' : '');
+      fb.innerHTML = '<span>' + fp.icon + '</span><span>' + fp.name + '</span>';
+      fb.title = fp.desc || fp.name;
+      fb.onclick = async () => {
+        await post('/api/settings', { themeFont: fp.id, activePreset: s.activePreset });
+        lastWallpaperSig = '';
+        await refresh(false);
+      };
+      fGrid.appendChild(fb);
+    }
+  }
+  if (fBadge) {
+    const effPack = UI_FONT_PACKS[effFont];
+    const effTxt = effFont === 'custom'
+      ? (s.customFontFamily || '未填字体名')
+      : (effPack ? effPack.name : '🔤 原生默认');
+    fBadge.textContent = curFont === 'auto' ? ('跟随 · ' + effTxt) : effTxt;
+  }
+  if (fDesc) {
+    const activeMeta = fontPresets.find(x => x.id === curFont);
+    fDesc.textContent = activeMeta?.desc || '';
+  }
+  if (cRow) cRow.style.display = curFont === 'custom' ? 'flex' : 'none';
+  if (cInp && document.activeElement !== cInp) cInp.value = s.customFontFamily || '';
 
   // Sliders
   const setRng = (id, valId, v, suffix) => {
@@ -809,11 +961,598 @@ function renderSettingsAndWallpapers(data) {
 }
 
 let lastWallpaperSig = '';
+let lastExtSubagentSig = '';
+let extModelFilter = 'free';
+let extResumeSessionId = '';
+
+function escText(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtModelOptionLabel(m) {
+  const tag = m.free && !m.isPaidOfficial
+    ? '🟢 [0x 免费] '
+    : m.isPaidOfficial
+      ? '🔴 [付费/官方] '
+      : m.creditMultiplier !== null && m.creditMultiplier !== undefined
+        ? ('🟡 [' + m.creditMultiplier + 'x] ')
+        : '🔵 [桌面] ';
+  return tag + (m.name || m.id) + ' (' + m.provider + ')';
+}
+
+function populateModelSelect(sel, models, selectedKey, { includeInherit = false, filter = 'all' } = {}) {
+  if (!sel) return;
+  const list = (Array.isArray(models) ? models : []).filter(m => {
+    if (filter === 'free') return (m.free && !m.isPaidOfficial) || m.key === selectedKey;
+    if (filter === 'desktop') return !m.isPaidOfficial || m.key === selectedKey;
+    return true;
+  });
+  const byProv = new Map();
+  for (const m of list) {
+    if (!byProv.has(m.provider)) byProv.set(m.provider, { label: m.providerLabel || m.provider, items: [] });
+    byProv.get(m.provider).items.push(m);
+  }
+  sel.innerHTML = '';
+  if (includeInherit) {
+    const opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = '✨ 跟随默认 / 角色指定模型';
+    sel.appendChild(opt0);
+  }
+  for (const [, grp] of byProv.entries()) {
+    const og = document.createElement('optgroup');
+    og.label = grp.label;
+    for (const m of grp.items) {
+      const opt = document.createElement('option');
+      opt.value = m.key;
+      opt.textContent = fmtModelOptionLabel(m);
+      if (m.key === selectedKey) opt.selected = true;
+      og.appendChild(opt);
+    }
+    sel.appendChild(og);
+  }
+  if (selectedKey && sel.value !== selectedKey) {
+    const fallbackOpt = document.createElement('option');
+    fallbackOpt.value = selectedKey;
+    fallbackOpt.textContent = selectedKey;
+    fallbackOpt.selected = true;
+    sel.appendChild(fallbackOpt);
+  }
+}
+
+function renderExtSubagent(data) {
+  const ext = data?.extSubagent;
+  if (!ext) return;
+  const mon = data?.taskMonitor || null;
+  const sig = JSON.stringify([
+    ext.effective, ext.moduleEnabled, ext.globalEnabled, ext.override, ext.conversationId,
+    ext.dshAuthMode, ext.dshProvider, ext.dshModel, ext.dshModelKey, ext.modelRoutingPolicy,
+    ext.orchestrationMode, ext.autoSessionReuse, ext.customDirective, ext.warmSessions,
+    ext.rolePresets, ext.permissionMode, ext.timeoutSec, ext.maxConcurrent, ext.cooldownSec,
+    ext.dshCliPath, ext.activeWorkspacePath, ext.runningCount, ext.detected, ext.lastPing,
+    ext.circuitBreakers, ext.convStats, ext.totalStats, ext.recentJobs,
+    ext.catalog?.totalCount, ext.catalog?.freeCount, extModelFilter, extResumeSessionId,
+    mon?.main?.totalTokens, mon?.main?.directToolCount, mon?.main?.dshDispatchCount,
+    mon?.dsh?.runs, mon?.dsh?.totalTokens, mon?.timeline?.length,
+  ]);
+  if (sig === lastExtSubagentSig) return;
+  lastExtSubagentSig = sig;
+
+  const tabDot = document.getElementById('tabSubagentDot');
+  if (tabDot) {
+    if (ext.runningCount > 0) {
+      tabDot.textContent = String(ext.runningCount);
+      tabDot.className = 'tab-dot ok show';
+    } else if (ext.effective) {
+      tabDot.textContent = 'ON';
+      tabDot.className = 'tab-dot ok show';
+    } else {
+      tabDot.className = 'tab-dot ok';
+    }
+  }
+
+  const badge = document.getElementById('dshStatusBadge');
+  if (badge) {
+    if (ext.runningCount > 0) {
+      badge.textContent = '运行中 (' + ext.runningCount + ')';
+      badge.className = 'badge ok';
+    } else if (ext.effective) {
+      badge.textContent = '✓ 本会话已开启';
+      badge.className = 'badge ok';
+    } else if (!ext.moduleEnabled) {
+      badge.textContent = '模块未启用';
+      badge.className = 'badge';
+    } else {
+      badge.textContent = '🔒 仅内置子代理';
+      badge.className = 'badge warn';
+    }
+  }
+
+  const convBox = document.getElementById('dshConvBindBox');
+  if (convBox) {
+    const cidShort = ext.conversationId ? ext.conversationId.slice(0, 12) + '...' : '尚未绑定（切换到任意对话后自动绑定）';
+    const wsShort = ext.activeWorkspacePath || '默认工作区';
+    const modeTxt = ext.override === true
+      ? '本会话已单独开启'
+      : ext.override === false
+        ? '本会话已单独关闭'
+        : (ext.globalEnabled ? '继承全局（开启）' : '继承全局（关闭）');
+    const freeTag = ext.dshModelMeta?.free && !ext.dshModelMeta?.isPaidOfficial ? ' 🟢 0x 免费' : '';
+    convBox.innerHTML =
+      '<div><b>当前绑定会话</b>：<code>' + escText(cidShort) + '</code> · 状态：<b>' + escText(modeTxt) + '</b></div>' +
+      '<div><b>默认子模型</b>：<code>' + escText(ext.dshModelKey || '') + '</code>' + freeTag + '</div>' +
+      '<div><b>工作区目录</b>：<code>' + escText(wsShort) + '</code></div>';
+  }
+
+  const chkMod = document.getElementById('chkExtModuleEnabled');
+  const chkSess = document.getElementById('chkExtSessionEnabled');
+  const chkGlob = document.getElementById('chkExtGlobalEnabled');
+  if (chkMod) chkMod.checked = Boolean(ext.moduleEnabled);
+  if (chkSess) chkSess.checked = Boolean(ext.effective);
+  if (chkGlob) chkGlob.checked = Boolean(ext.globalEnabled);
+
+  const det = ext.detected || {};
+  const cat = ext.catalog || { models: [], freeCount: 0, totalCount: 0 };
+  const envBadge = document.getElementById('dshEnvBadge');
+  if (envBadge) {
+    if (!det.installed) {
+      envBadge.textContent = '未找到 dsh';
+      envBadge.className = 'badge err';
+    } else if (cat.freeCount > 0) {
+      envBadge.textContent = '🟢 ' + cat.freeCount + ' 免费 / ' + (det.desktopModelCount || cat.totalCount) + ' 桌面模型';
+      envBadge.className = 'badge ok';
+    } else if (det.authReadyHint) {
+      envBadge.textContent = '✓ CLI 已就绪';
+      envBadge.className = 'badge ok';
+    } else {
+      envBadge.textContent = '待登录 / 配模型';
+      envBadge.className = 'badge warn';
+    }
+  }
+
+  const envBox = document.getElementById('dshEnvBox');
+  if (envBox) {
+    if (det.installed) {
+      const spawnTag = det.mode === 'electron-direct'
+        ? '⚡ 桌面内置 CLI 直连（零弹窗 / 免全局安装）'
+        : '💻 独立 CLI 模式';
+      const modelTag = det.desktopModelCount > 0
+        ? ('✓ 已自动读取桌面端 ' + det.desktopModelCount + ' 个已接入模型（含 ' + det.desktopFreeModelCount + ' 个 0x 免费模型，零 DeepSeek API 费用）')
+        : '暂未在桌面端检测到第三方免费连接器，当前可使用 DeepSeek 账号或 API Key';
+      envBox.innerHTML =
+        '<div><b>CLI 引擎</b>：' + escText(spawnTag) + (det.desktopVersion ? ' · v' + escText(det.desktopVersion) : '') + '</div>' +
+        '<div><b>桌面模型池</b>：' + escText(modelTag) + '</div>' +
+        '<div><b>检测路径</b>：<code>' + escText(det.displayPath) + '</code> · Bridge: ' + (ext.bridgeReady ? '✓ 在线' : '离线') + '</div>';
+    } else {
+      envBox.innerHTML =
+        '<div style="color:var(--agy-err);font-weight:700;">未自动检测到 DeepSeek Harness CLI</div>' +
+        '<div>请先安装 DeepSeek Harness 桌面版（或全局 <code>dsh</code> CLI），或在下方「高级设置」中手动填写安装目录（如 <code>E:\\\\dsh</code>）。</div>';
+    }
+  }
+
+  const launchBtn = document.getElementById('btnExtLaunchDesktop');
+  if (launchBtn) launchBtn.style.display = det.exePath ? 'inline-flex' : 'none';
+
+  const pingMsg = document.getElementById('dshPingMsg');
+  if (pingMsg && ext.lastPing && !pingMsg.dataset.busy) {
+    const lp = ext.lastPing;
+    const tag = lp.isFreeModel ? ' [0x 免费]' : '';
+    pingMsg.textContent = lp.ok
+      ? ('✓ 最近连通成功：' + (lp.provider ? lp.provider + '::' : '') + lp.model + tag + ' 回复 "' + lp.reply + '"（耗时 ' + (lp.latencyMs / 1000).toFixed(1) + 's）')
+      : ('✗ 最近连通失败：' + (lp.error || '未知错误'));
+  }
+
+  for (const p of document.querySelectorAll('#dshModelFilterPills .f-pill')) {
+    p.classList.toggle('active', p.dataset.mfilter === extModelFilter);
+  }
+  const selDef = document.getElementById('selExtDefaultModel');
+  if (selDef && document.activeElement !== selDef) {
+    populateModelSelect(selDef, cat.models, ext.dshModelKey || '', { filter: extModelFilter });
+  }
+
+  const curRoute = ext.modelRoutingPolicy || 'orchestrator-free';
+  for (const b of document.querySelectorAll('#segExtRouting button')) {
+    b.classList.toggle('active', b.dataset.route === curRoute);
+  }
+  const rDesc = document.getElementById('dshRoutingDesc');
+  if (rDesc) {
+    const meta = (ext.routingPolicies || []).find(x => x.id === curRoute);
+    rDesc.textContent = meta?.desc || '';
+  }
+
+  const curOmode = ext.orchestrationMode || 'balanced';
+  for (const b of document.querySelectorAll('#segExtOrchMode button')) {
+    b.classList.toggle('active', b.dataset.omode === curOmode);
+  }
+  const oDesc = document.getElementById('dshOrchModeDesc');
+  if (oDesc) {
+    const meta = (ext.orchestrationModes || []).find(x => x.id === curOmode);
+    oDesc.textContent = meta?.desc || '';
+  }
+
+  const chkAutoReuse = document.getElementById('chkExtAutoReuse');
+  if (chkAutoReuse) chkAutoReuse.checked = ext.autoSessionReuse !== false;
+  const warmTxt = document.getElementById('dshWarmSessionsTxt');
+  const warmList = Array.isArray(ext.warmSessions) ? ext.warmSessions : [];
+  if (warmTxt) {
+    if (warmList.length > 0) {
+      const top = warmList[0];
+      warmTxt.textContent = '🔥 活跃热会话：' + warmList.length + ' 个（最近 ' + (top.roleId || '默认') + ' · ' + top.turns + ' 轮 · ' + fmtTok(top.totalTokens) + ' tok · 剩余 ' + Math.ceil(top.remainSec / 60) + 'm）';
+    } else {
+      warmTxt.textContent = '当前无活跃热会话（首次任务预热 ~6K 前缀，第 2 次起即享高缓存命中）';
+    }
+  }
+  const dirTxt = document.getElementById('txtExtDirective');
+  if (dirTxt && document.activeElement !== dirTxt) {
+    dirTxt.value = ext.customDirective || '';
+  }
+
+  // Role preset model selectors
+  const roleGrid = document.getElementById('dshRoleGrid');
+  if (roleGrid && !roleGrid.contains(document.activeElement)) {
+    roleGrid.innerHTML = '';
+    for (const r of (ext.rolePresets || [])) {
+      const row = document.createElement('div');
+      row.className = 'dsh-role-row';
+      const lbl = document.createElement('div');
+      lbl.style.cssText = 'font-size:11px;font-weight:600;white-space:nowrap;';
+      lbl.textContent = (r.icon || '🤖') + ' ' + r.name;
+      const sel = document.createElement('select');
+      sel.className = 'dsh-select';
+      populateModelSelect(sel, cat.models, r.modelKey || '', { includeInherit: true, filter: 'desktop' });
+      sel.onchange = async () => {
+        const nextRoles = (ext.rolePresets || []).map(x => x.id === r.id ? { ...x, modelKey: sel.value } : x);
+        await post('/api/ext-subagent/config', { extSubagentRolePresets: nextRoles, conversationId: getExtConvId() });
+        lastExtSubagentSig = '';
+        await refresh(false);
+      };
+      row.append(lbl, sel);
+      roleGrid.appendChild(row);
+    }
+  }
+
+  // User orchestration deck dropdowns
+  const selRunRole = document.getElementById('selExtRunRole');
+  if (selRunRole && document.activeElement !== selRunRole) {
+    const prevVal = selRunRole.value;
+    selRunRole.innerHTML = '<option value="">🎭 通用子代理</option>';
+    for (const r of (ext.rolePresets || [])) {
+      const opt = document.createElement('option');
+      opt.value = r.id;
+      opt.textContent = (r.icon || '🤖') + ' ' + r.name;
+      if (r.id === prevVal) opt.selected = true;
+      selRunRole.appendChild(opt);
+    }
+  }
+  const selRunModel = document.getElementById('selExtRunModel');
+  if (selRunModel && document.activeElement !== selRunModel) {
+    const prevVal = selRunModel.value;
+    populateModelSelect(selRunModel, cat.models, prevVal, { includeInherit: true, filter: extModelFilter });
+  }
+
+  const resRow = document.getElementById('dshResumeTagRow');
+  const resTxt = document.getElementById('dshResumeTagTxt');
+  if (resRow) resRow.style.display = extResumeSessionId ? 'flex' : 'none';
+  if (resTxt && extResumeSessionId) resTxt.textContent = '💬 续接子代理会话：' + extResumeSessionId.slice(0, 22) + '（复用缓存）';
+
+  const permLabels = {
+    'read-only': ['只读调研', 'ok'],
+    'workspace-write': ['工作区可写', 'warn'],
+    'danger-full-access': ['完全自动', 'err'],
+  };
+  const pInfo = permLabels[ext.permissionMode] || permLabels['read-only'];
+  const permBadge = document.getElementById('dshPermBadge');
+  if (permBadge) {
+    permBadge.textContent = pInfo[0];
+    permBadge.className = 'badge ' + pInfo[1];
+  }
+  for (const b of document.querySelectorAll('#segExtPerm button')) {
+    b.classList.toggle('active', b.dataset.perm === (ext.permissionMode || 'read-only'));
+  }
+
+  const rngConc = document.getElementById('rngExtConc');
+  const valConc = document.getElementById('valExtConc');
+  if (rngConc && document.activeElement !== rngConc) rngConc.value = ext.maxConcurrent || 1;
+  if (valConc) valConc.textContent = (ext.maxConcurrent || 1) + ' 路';
+
+  const rngCool = document.getElementById('rngExtCool');
+  const valCool = document.getElementById('valExtCool');
+  if (rngCool && document.activeElement !== rngCool) rngCool.value = ext.cooldownSec ?? 3;
+  if (valCool) valCool.textContent = (ext.cooldownSec ?? 3) + ' s';
+
+  // Circuit breaker banner
+  const brkEl = document.getElementById('dshBreakerBanner');
+  if (brkEl) {
+    const brks = Object.entries(ext.circuitBreakers || {});
+    if (brks.length > 0) {
+      brkEl.classList.add('show');
+      brkEl.innerHTML =
+        '<div><b>🛡️ 防风控熔断保护生效中</b>：' + brks.map(([p, i]) => '<code>' + escText(p) + '</code> 剩余 ' + i.remainSec + 's (' + escText((i.reason || '').slice(0, 70)) + ')').join('；') + '</div>' +
+        '<div style="margin-top:6px;"><button type="button" id="btnResetBreakerInner" class="btn">↻ 手动重置熔断</button></div>';
+      const rb = brkEl.querySelector('#btnResetBreakerInner');
+      if (rb) {
+        rb.onclick = async () => {
+          await post('/api/ext-subagent/reset-breaker', { conversationId: getExtConvId() });
+          lastExtSubagentSig = '';
+          await refresh(false);
+        };
+      }
+    } else {
+      brkEl.classList.remove('show');
+    }
+  }
+
+  const pathInp = document.getElementById('inpExtDshPath');
+  if (pathInp && document.activeElement !== pathInp) pathInp.value = ext.dshCliPath || '';
+  const rngTo = document.getElementById('rngExtTimeout');
+  const valTo = document.getElementById('valExtTimeout');
+  if (rngTo && document.activeElement !== rngTo) rngTo.value = ext.timeoutSec || 360;
+  if (valTo) valTo.textContent = (ext.timeoutSec || 360) + ' s';
+  const keyMsg = document.getElementById('dshKeyMsg');
+  if (keyMsg && !keyMsg.dataset.dirty) {
+    keyMsg.textContent = det.hasSavedApiKey
+      ? ('当前已安全保存独立 Key：' + det.savedApiKeyMasked)
+      : '使用桌面免费模型无需配置 API Key';
+  }
+
+  const statConv = document.getElementById('dshStatConvRuns');
+  const statTok = document.getElementById('dshStatTotalTok');
+  const statCache = document.getElementById('dshStatCachePct');
+  const statCacheSub = document.getElementById('dshStatCacheSub');
+  const statRun = document.getElementById('dshStatRunning');
+  const cs = ext.convStats || {};
+  const ts = ext.totalStats || {};
+  if (statConv) statConv.textContent = String(cs.runs || 0);
+  const totTok = ts.tokens || cs.tokens || 0;
+  if (statTok) statTok.textContent = fmtTok(totTok);
+  const hasConvPrompt = (cs.promptTokens || 0) > 0;
+  const effHitPct = hasConvPrompt ? (cs.cacheHitPct || 0) : (ts.cacheHitPct || 0);
+  const lastHitPct = hasConvPrompt ? (cs.lastCacheHitPct || 0) : (ts.lastCacheHitPct || 0);
+  if (statCache) statCache.textContent = ((cs.promptTokens || 0) > 0 || (ts.promptTokens || 0) > 0) ? (effHitPct + '%') : '--';
+  if (statCacheSub) {
+    if ((cs.promptTokens || 0) > 0 || (ts.promptTokens || 0) > 0) {
+      statCacheSub.textContent = '最近 ' + lastHitPct + '% · 仅统计输入';
+    } else if ((cs.pingRuns || 0) > 0) {
+      statCacheSub.textContent = '仅含 Ping · 待真实任务';
+    } else {
+      statCacheSub.textContent = '不含 Ping 与输出';
+    }
+  }
+  if (statRun) statRun.textContent = String(ext.runningCount || 0);
+
+  const listEl = document.getElementById('dshJobList');
+  if (listEl) {
+    const jobs = Array.isArray(ext.recentJobs) ? ext.recentJobs : [];
+    if (!jobs.length) {
+      listEl.innerHTML = '暂无执行记录。你可以直接在上方选定免费子模型亲自派发任务，或开启会话开关让主模型自动编排。';
+    } else {
+      listEl.innerHTML = '';
+      for (const j of jobs.slice(0, 10)) {
+        const box = document.createElement('div');
+        box.className = 'dsh-job ' + (j.status || '');
+        const stTag = j.status === 'running'
+          ? '<span class="cf-tag warn">⏳ 运行中 · ' + escText(j.phase || '') + '</span>'
+          : j.status === 'completed'
+            ? '<span class="cf-tag ok">✓ 已完成</span>'
+            : j.status === 'aborted'
+              ? '<span class="cf-tag muted">🛑 已中止</span>'
+              : '<span class="cf-tag err">✗ ' + escText(j.status || '失败') + '</span>';
+        const durSec = ((j.durationMs || 0) / 1000).toFixed(1) + 's';
+        const u = j.usage || {};
+        const promptTok = (Number(u.inputTokens) || 0) + (Number(u.cacheReadTokens) || 0) + (Number(u.cacheWriteTokens) || 0);
+        const cPct = Number.isFinite(Number(j.cacheHitPct)) ? j.cacheHitPct : (promptTok > 0 ? Math.round(((u.cacheReadTokens || 0) / promptTok) * 100) : 0);
+        const mLabel = (j.provider ? j.provider + '::' : '') + (j.model || '');
+        const freeChip = j.isFreeModel ? ' <span class="cf-tag ok">0x 免费</span>' : '';
+        const pingChip = j.isPing ? ' <span class="cf-tag muted">Ping</span>' : '';
+        const finChip = j.autoFinalized ? ' <span class="cf-tag warn">⏱自动收口</span>' : '';
+        const reuseChip = j.sessionReuseMode === 'auto-sticky'
+          ? ' <span class="cf-tag ok">♻️ 热续接</span>'
+          : j.sessionReuseMode === 'explicit'
+            ? ' <span class="cf-tag ok">💬 续接</span>'
+            : '';
+        const head = document.createElement('div');
+        head.className = 'dsh-job-head';
+        head.innerHTML = '<span>🤖 ' + escText(j.role || '子代理') + ' · <code>' + escText(mLabel) + '</code>' + freeChip + reuseChip + finChip + pingChip + '</span><span>' + stTag + '</span>';
+        box.appendChild(head);
+
+        const sub = document.createElement('div');
+        sub.className = 'dsh-job-sub';
+        sub.textContent = (j.taskPreview || '') + ' · ' + durSec + ' · ' + fmtTok(u.totalTokens || 0) + ' tok' + (promptTok > 0 ? ' (输入缓存 ' + cPct + '%)' : '');
+        box.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
+        actions.style.cssText = 'margin-top:5px;flex-wrap:wrap;';
+        if (j.sessionId) {
+          const resBtn = document.createElement('button');
+          resBtn.type = 'button';
+          resBtn.className = 'btn';
+          resBtn.style.cssText = 'padding:2.5px 7px;font-size:10.5px;';
+          resBtn.textContent = '💬 续接追问';
+          resBtn.title = '复用此子代理 session (' + j.sessionId + ') 继续追问';
+          resBtn.onclick = () => {
+            extResumeSessionId = j.sessionId;
+            lastExtSubagentSig = '';
+            renderExtSubagent(latestData);
+            document.getElementById('inpExtQuickTask')?.focus();
+          };
+          actions.appendChild(resBtn);
+        }
+        if (j.finalText && j.status !== 'running') {
+          const cpBtn = document.createElement('button');
+          cpBtn.type = 'button';
+          cpBtn.className = 'btn';
+          cpBtn.style.cssText = 'padding:2.5px 7px;font-size:10.5px;';
+          cpBtn.textContent = '📋 复制结论';
+          cpBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(j.finalText);
+              cpBtn.textContent = '✓ 已复制';
+              setTimeout(() => { cpBtn.textContent = '📋 复制结论'; }, 1400);
+            } catch {}
+          };
+          actions.appendChild(cpBtn);
+        }
+        if (Array.isArray(j.changedFiles) && j.changedFiles.length > 0) {
+          const fchip = document.createElement('span');
+          fchip.className = 'ev-mini';
+          fchip.textContent = '改动 ' + j.changedFiles.length + ' 文件';
+          fchip.title = j.changedFiles.join('\\n');
+          actions.appendChild(fchip);
+        }
+        if (j.status === 'running') {
+          const stopBtn = document.createElement('button');
+          stopBtn.type = 'button';
+          stopBtn.className = 'btn';
+          stopBtn.style.cssText = 'border-color:rgba(248,113,113,0.55);color:var(--agy-err);margin-left:auto;';
+          stopBtn.textContent = '🛑 立即中止';
+          stopBtn.onclick = async () => {
+            stopBtn.disabled = true;
+            await post('/api/ext-subagent/stop', { jobId: j.jobId });
+            lastExtSubagentSig = '';
+            await refresh(false);
+          };
+          actions.appendChild(stopBtn);
+        }
+        if (actions.childElementCount > 0) box.appendChild(actions);
+
+        const evs = Array.isArray(j.events) ? j.events.slice(-8) : [];
+        if (evs.length > 0) {
+          const logBox = document.createElement('div');
+          logBox.className = 'dsh-log-box';
+          for (const ev of evs) {
+            const row = document.createElement('div');
+            row.className = 'dsh-ev' + (ev.kind === 'error' ? ' dsh-ev-err' : '');
+            row.innerHTML = '<span class="dsh-ev-kind">[' + escText(ev.kind) + ']</span>' + escText(ev.title) + (ev.detail ? ' — ' + escText(ev.detail.slice(0, 180)) : '');
+            logBox.appendChild(row);
+          }
+          box.appendChild(logBox);
+        }
+
+        if (j.finalText && j.status !== 'running') {
+          const fin = document.createElement('div');
+          fin.className = 'dsh-final';
+          fin.textContent = j.finalText.slice(0, 900);
+          box.appendChild(fin);
+        } else if (j.error && j.status !== 'running') {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'dsh-final dsh-ev-err';
+          errDiv.textContent = j.error;
+          box.appendChild(errDiv);
+        }
+        listEl.appendChild(box);
+      }
+    }
+  }
+
+  // Render Main Model vs DSH Task Attribution Monitor
+  if (mon) {
+    const m = mon.main || {};
+    const d = mon.dsh || {};
+    const s = mon.summary || {};
+    const trgBadge = document.getElementById('dshTriggerBadge');
+    if (trgBadge) {
+      if (d.triggeredProactively) {
+        trgBadge.textContent = '✅ DSH 主动触发 ' + d.autoTriggeredRuns + ' 次';
+        trgBadge.className = 'badge ok';
+      } else if (d.manualRuns > 0) {
+        trgBadge.textContent = '🎛️ 仅手动派发 ' + d.manualRuns + ' 次';
+        trgBadge.className = 'badge warn';
+      } else if (d.enabled) {
+        trgBadge.textContent = '⏸ 开启但暂未触发';
+        trgBadge.className = 'badge warn';
+      } else {
+        trgBadge.textContent = '🔒 纯主模型模式';
+        trgBadge.className = 'badge';
+      }
+    }
+    const elMM = document.getElementById('attrMainModel');
+    if (elMM) elMM.textContent = m.modelName || '-';
+    const elMT = document.getElementById('attrMainTok');
+    if (elMT) elMT.textContent = fmtTok(m.totalTokens || 0) + ' tok';
+    const elMS = document.getElementById('attrMainSub');
+    if (elMS) {
+      elMS.textContent = '新入 ' + fmtTok(m.uncachedIn || 0) + ' · 输出 ' + fmtTok(m.totalOut || 0) + ' · $' + (Number(m.costUsd) || 0).toFixed(4) + ' · ' + (m.requests || 0) + ' 步';
+    }
+    const elMC = document.getElementById('attrMainCats');
+    if (elMC) {
+      const cc = m.categoryCounts || {};
+      const pills = [];
+      if (cc.read) pills.push('📖读 ' + cc.read);
+      if (cc.edit) pills.push('✎改 ' + cc.edit);
+      if (cc.command) pills.push('⚡命令 ' + cc.command);
+      if (cc.search) pills.push('🔍搜 ' + cc.search);
+      if (cc.builtinSubagent) pills.push('🧩内置代理 ' + cc.builtinSubagent);
+      if (cc.other) pills.push('⚙其他 ' + cc.other);
+      elMC.innerHTML = pills.length
+        ? pills.map(t => '<span class="attr-chip">' + escText(t) + '</span>').join('')
+        : '<span class="attr-chip">暂未直调工具</span>';
+    }
+
+    const elDR = document.getElementById('attrDshRuns');
+    if (elDR) elDR.textContent = (d.runs || 0) + ' 次';
+    const elDT = document.getElementById('attrDshTok');
+    if (elDT) elDT.textContent = fmtTok(d.totalTokens || 0) + ' tok';
+    const elDS = document.getElementById('attrDshSub');
+    if (elDS) {
+      const hitStr = (d.promptTokens || 0) > 0 ? (d.cacheHitPct + '%') : '--';
+      elDS.textContent = '主动 ' + (d.autoTriggeredRuns || 0) + ' / 手动 ' + (d.manualRuns || 0) + ' · 缓存 ' + hitStr + ' · ' + (d.totalDurationSec || 0) + 's';
+    }
+    const elDC = document.getElementById('attrDshCats');
+    if (elDC) {
+      const dpills = [];
+      if (d.internalToolCalls) dpills.push('🔧内部工具 ' + d.internalToolCalls);
+      if (d.freeRuns) dpills.push('🟢0x免费 ' + d.freeRuns);
+      if (Array.isArray(d.rolesUsed) && d.rolesUsed.length) dpills.push('🎭' + d.rolesUsed.slice(0, 2).join('/'));
+      elDC.innerHTML = dpills.length
+        ? dpills.map(t => '<span class="attr-chip">' + escText(t) + '</span>').join('')
+        : '<span class="attr-chip">暂无外部委派</span>';
+    }
+
+    const offloadPct = Math.max(0, Math.min(100, Number(s.offloadTokenPct) || 0));
+    const mainPct = 100 - offloadPct;
+    const barM = document.getElementById('attrBarMain');
+    const barD = document.getElementById('attrBarDsh');
+    if (barM) barM.style.width = mainPct + '%';
+    if (barD) barD.style.width = offloadPct + '%';
+    const splitTxt = document.getElementById('attrSplitTxt');
+    if (splitTxt) {
+      splitTxt.textContent = '主模型 ' + mainPct + '% (' + (m.directToolCount || 0) + ' 工具) / DSH 分担 ' + offloadPct + '% (' + (d.runs || 0) + ' 任务 · ' + (d.internalToolCalls || 0) + ' 步内部工具)';
+    }
+
+    const tlEl = document.getElementById('dshAttrTimeline');
+    if (tlEl) {
+      const items = Array.isArray(mon.timeline) ? mon.timeline : [];
+      if (!items.length) {
+        tlEl.innerHTML = '<div class="sub-txt">当前会话尚无工具/子代理操作记录。</div>';
+      } else {
+        tlEl.innerHTML = items.slice(0, 24).map(it => {
+          const cls = it.actor === 'main->dsh' ? 'attr-item actor-dsh' : it.actor === 'user->dsh' ? 'attr-item actor-user' : 'attr-item';
+          const tag = it.actor === 'main->dsh'
+            ? '<span class="cf-tag ok">🤖 主→DSH</span>'
+            : it.actor === 'user->dsh'
+              ? '<span class="cf-tag warn">🎛️ 手动→DSH</span>'
+              : '<span class="cf-tag muted">🧠 主模型</span>';
+          const metaParts = [];
+          if (it.model) metaParts.push(it.model + (it.isFreeModel ? ' [0x]' : ''));
+          if (it.tokens) metaParts.push(fmtTok(it.tokens) + ' tok' + (it.promptTokens ? ' · 缓存 ' + it.cacheHitPct + '%' : ''));
+          if (it.internalToolsSummary) metaParts.push('内部: ' + it.internalToolsSummary);
+          if (it.durationSec) metaParts.push(it.durationSec + 's');
+          if (it.sessionReuseMode === 'auto-sticky') metaParts.push('♻️热续接');
+          const subLine = [it.detail, metaParts.join(' · ')].filter(Boolean).join(' — ');
+          return '<div class="' + cls + '"><div class="attr-item-h"><span>' + escText((it.icon || '⚙') + ' ' + (it.title || '')) + '</span>' + tag + '</div>' + (subLine ? '<div class="attr-item-d">' + escText(subLine.slice(0, 220)) + '</div>' : '') + '</div>';
+        }).join('');
+      }
+    }
+  }
+}
+
 async function refresh(includeUsage = false) {
   try {
     const convId = window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
     const data = await post('/api/state', { conversationId: convId, includeUsage });
     renderDashboard(data);
+    renderExtSubagent(data);
     const sig = JSON.stringify([data.settings, (data.wallpapers || []).map(w => w.id)]);
     if (sig !== lastWallpaperSig) {
       lastWallpaperSig = sig;
@@ -825,7 +1564,19 @@ async function refresh(includeUsage = false) {
 // Segmented controls
 for (const b of document.querySelectorAll('#segTheme button')) {
   b.onclick = async () => {
-    await post('/api/settings', { themeMode: b.dataset.theme });
+    const val = b.dataset.theme;
+    const cur = latestData?.settings || {};
+    const patch = { themeMode: val };
+    const effectiveDark = val === 'dark' ? true : val === 'light' ? false : detectHostIsDark();
+    const darkWps = new Set(['deep-ocean-glass', 'gemini-aurora', 'midnight-grid', 'cyberpunk-neon-city']);
+    const lightWps = new Set(['liquid-prism-light', 'sakura-mist-light', 'organic-biophilic-grove']);
+    if (!effectiveDark && darkWps.has(cur.wallpaperId)) patch.wallpaperId = 'liquid-prism-light';
+    else if (effectiveDark && lightWps.has(cur.wallpaperId)) patch.wallpaperId = 'deep-ocean-glass';
+    if ((!effectiveDark && cur.themeSkin === 'cyberpunk')
+        || (effectiveDark && cur.themeSkin === 'organic-biophilic')) {
+      patch.themeSkin = 'default';
+    }
+    await post('/api/settings', patch);
     lastWallpaperSig = '';
     await refresh(false);
   };
@@ -849,6 +1600,30 @@ for (const b of document.querySelectorAll('#segCapsule button')) {
     await post('/api/settings', { compactCapsule: b.dataset.cap });
     lastWallpaperSig = '';
     await refresh(false);
+  };
+}
+
+const applyCustomFont = async () => {
+  const inp = document.getElementById('customFontInput');
+  if (!inp) return;
+  const cur = latestData?.settings || {};
+  await post('/api/settings', {
+    themeFont: 'custom',
+    customFontFamily: inp.value.trim(),
+    activePreset: cur.activePreset,
+  });
+  lastWallpaperSig = '';
+  await refresh(false);
+};
+const btnApplyFont = document.getElementById('btnApplyCustomFont');
+if (btnApplyFont) btnApplyFont.onclick = applyCustomFont;
+const inpCustomFont = document.getElementById('customFontInput');
+if (inpCustomFont) {
+  inpCustomFont.onkeydown = ev => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void applyCustomFont();
+    }
   };
 }
 
@@ -1329,8 +2104,274 @@ for (const btn of document.querySelectorAll('#modProfileBtns .f-pill')) {
   };
 }
 
+// External CLI Subagent Control Panel events
+const getExtConvId = () => window.sidecar?.conversationId || latestData?.extSubagent?.conversationId || '';
+
+document.getElementById('chkExtModuleEnabled')?.addEventListener('change', async ev => {
+  const checked = Boolean(ev.target.checked);
+  await post('/api/ext-subagent/config', { extSubagentEnabled: checked, conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  lastWallpaperSig = '';
+  await refresh(false);
+});
+
+document.getElementById('chkExtSessionEnabled')?.addEventListener('change', async ev => {
+  const checked = Boolean(ev.target.checked);
+  const cid = getExtConvId();
+  await post('/api/ext-subagent/config', cid
+    ? { conversationId: cid, sessionOverride: checked ? 'on' : 'off' }
+    : { extSubagentEnabled: true, extSubagentGlobalEnabled: checked });
+  lastExtSubagentSig = '';
+  lastWallpaperSig = '';
+  await refresh(false);
+});
+
+document.getElementById('chkExtGlobalEnabled')?.addEventListener('change', async ev => {
+  const checked = Boolean(ev.target.checked);
+  await post('/api/ext-subagent/config', { extSubagentGlobalEnabled: checked, conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  lastWallpaperSig = '';
+  await refresh(false);
+});
+
+for (const p of document.querySelectorAll('#dshModelFilterPills .f-pill')) {
+  p.onclick = () => {
+    extModelFilter = p.dataset.mfilter || 'free';
+    lastExtSubagentSig = '';
+    if (latestData) renderExtSubagent(latestData);
+  };
+}
+
+document.getElementById('selExtDefaultModel')?.addEventListener('change', async ev => {
+  const mk = ev.target.value || '';
+  if (!mk) return;
+  await post('/api/ext-subagent/config', { modelKey: mk, conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+for (const b of document.querySelectorAll('#segExtRouting button')) {
+  b.onclick = async () => {
+    await post('/api/ext-subagent/config', { extSubagentRoutingPolicy: b.dataset.route, conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+for (const b of document.querySelectorAll('#segExtOrchMode button')) {
+  b.onclick = async () => {
+    await post('/api/ext-subagent/config', { extSubagentOrchestrationMode: b.dataset.omode, conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+document.getElementById('chkExtAutoReuse')?.addEventListener('change', async ev => {
+  await post('/api/ext-subagent/config', { extSubagentAutoReuseSession: Boolean(ev.target.checked), conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnExtResetSessions')?.addEventListener('click', async () => {
+  extResumeSessionId = '';
+  await post('/api/ext-subagent/reset-sessions', { conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnExtSaveDirective')?.addEventListener('click', async () => {
+  const v = (document.getElementById('txtExtDirective')?.value || '').trim();
+  const msg = document.getElementById('dshDirectiveMsg');
+  await post('/api/ext-subagent/config', { extSubagentCustomDirective: v, conversationId: getExtConvId() });
+  if (msg) msg.textContent = v ? '✓ 已保存并将在下轮注入主模型' : '✓ 已恢复默认编排协议';
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+for (const b of document.querySelectorAll('#segExtPerm button')) {
+  b.onclick = async () => {
+    await post('/api/ext-subagent/config', { extSubagentPermissionMode: b.dataset.perm, conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+const rngExtConc = document.getElementById('rngExtConc');
+if (rngExtConc) {
+  rngExtConc.oninput = () => {
+    const lb = document.getElementById('valExtConc');
+    if (lb) lb.textContent = rngExtConc.value + ' 路';
+  };
+  rngExtConc.onchange = async () => {
+    await post('/api/ext-subagent/config', { extSubagentMaxConcurrent: Number(rngExtConc.value), conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+const rngExtCool = document.getElementById('rngExtCool');
+if (rngExtCool) {
+  rngExtCool.oninput = () => {
+    const lb = document.getElementById('valExtCool');
+    if (lb) lb.textContent = rngExtCool.value + ' s';
+  };
+  rngExtCool.onchange = async () => {
+    await post('/api/ext-subagent/config', { extSubagentCooldownSec: Number(rngExtCool.value), conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+document.getElementById('btnExtClearResume')?.addEventListener('click', () => {
+  extResumeSessionId = '';
+  lastExtSubagentSig = '';
+  if (latestData) renderExtSubagent(latestData);
+});
+
+document.getElementById('btnExtDetect')?.addEventListener('click', async () => {
+  const msg = document.getElementById('dshPingMsg');
+  if (msg) msg.textContent = '正在重新扫描本机 DeepSeek Harness CLI 与账号凭据...';
+  const res = await post('/api/ext-subagent/status', { force: true, conversationId: getExtConvId() });
+  if (res?.extSubagent && latestData) {
+    latestData.extSubagent = res.extSubagent;
+    lastExtSubagentSig = '';
+    renderExtSubagent(latestData);
+  }
+  if (msg) msg.textContent = res?.extSubagent?.detected?.installed
+    ? ('✓ 已检测到 DeepSeek CLI：' + res.extSubagent.detected.displayPath)
+    : '未检测到 DeepSeek Harness CLI，请检查安装路径';
+});
+
+document.getElementById('btnExtPing')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnExtPing');
+  const msg = document.getElementById('dshPingMsg');
+  if (btn) btn.disabled = true;
+  if (msg) {
+    msg.dataset.busy = '1';
+    msg.textContent = '正在执行 DeepSeek Harness CLI 只读连通测试 (Ping -> PONG)...';
+  }
+  try {
+    const res = await post('/api/ext-subagent/ping', { conversationId: getExtConvId() });
+    if (res?.extSubagent && latestData) {
+      latestData.extSubagent = res.extSubagent;
+      lastExtSubagentSig = '';
+      renderExtSubagent(latestData);
+    }
+    if (msg) {
+      delete msg.dataset.busy;
+      msg.textContent = res?.ok
+        ? ('✓ 连通成功！' + (res.ping?.model || '') + ' 回复 "' + (res.ping?.reply || 'PONG') + '"（耗时 ' + ((res.ping?.latencyMs || 0) / 1000).toFixed(1) + 's）')
+        : ('✗ 连通失败：' + (res?.ping?.error || res?.error || '请确认 DeepSeek Harness 已登录或已配 API Key'));
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById('btnExtLaunchDesktop')?.addEventListener('click', async () => {
+  const msg = document.getElementById('dshPingMsg');
+  const res = await post('/api/ext-subagent/launch-desktop', {});
+  if (msg) msg.textContent = res?.ok ? res.message : ('✗ ' + (res?.error || '启动失败'));
+});
+
+document.getElementById('btnExtSaveKey')?.addEventListener('click', async () => {
+  const inp = document.getElementById('inpExtApiKey');
+  const msg = document.getElementById('dshKeyMsg');
+  const val = (inp?.value || '').trim();
+  const res = await post('/api/ext-subagent/api-key', { apiKey: val, conversationId: getExtConvId() });
+  if (inp) inp.value = '';
+  if (msg) {
+    msg.dataset.dirty = '1';
+    msg.textContent = res?.hasSavedApiKey ? ('✓ 已安全保存独立 Key：' + res.masked) : '✓ 已清除独立 API Key';
+  }
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnExtClearKey')?.addEventListener('click', async () => {
+  const inp = document.getElementById('inpExtApiKey');
+  const msg = document.getElementById('dshKeyMsg');
+  if (inp) inp.value = '';
+  await post('/api/ext-subagent/api-key', { apiKey: '', conversationId: getExtConvId() });
+  if (msg) { msg.dataset.dirty = '1'; msg.textContent = '✓ 已清除独立 API Key'; }
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnExtSavePath')?.addEventListener('click', async () => {
+  const v = (document.getElementById('inpExtDshPath')?.value || '').trim();
+  await post('/api/ext-subagent/config', { extSubagentDshPath: v, conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+const rngExtTimeout = document.getElementById('rngExtTimeout');
+if (rngExtTimeout) {
+  rngExtTimeout.oninput = () => {
+    const lb = document.getElementById('valExtTimeout');
+    if (lb) lb.textContent = rngExtTimeout.value + ' s';
+  };
+  rngExtTimeout.onchange = async () => {
+    await post('/api/ext-subagent/config', { extSubagentTimeoutSec: Number(rngExtTimeout.value), conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+const triggerExtQuickRun = async () => {
+  const inp = document.getElementById('inpExtQuickTask');
+  const btn = document.getElementById('btnExtQuickRun');
+  const task = (inp?.value || '').trim();
+  if (!task) return;
+  const roleId = document.getElementById('selExtRunRole')?.value || '';
+  const perm = document.getElementById('selExtRunPerm')?.value || '';
+  const modelKey = document.getElementById('selExtRunModel')?.value || '';
+  if (btn) btn.disabled = true;
+  try {
+    const res = await post('/api/ext-subagent/run', {
+      task,
+      roleId,
+      permissionMode: perm,
+      modelKey,
+      sessionId: extResumeSessionId,
+      conversationId: getExtConvId(),
+      async: true,
+    });
+    if (res?.ok && inp) inp.value = '';
+    const msg = document.getElementById('dshPingMsg');
+    if (msg) msg.textContent = res?.ok ? ('🚀 已派发给 ' + (res.job?.provider || '') + '::' + (res.job?.model || '') + ' (' + (res.job?.jobId || '') + ')，实时流式刷新中...') : ('✗ ' + (res?.error || '派发失败'));
+    lastExtSubagentSig = '';
+    await refresh(false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
+document.getElementById('btnExtQuickRun')?.addEventListener('click', triggerExtQuickRun);
+document.getElementById('inpExtQuickTask')?.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); void triggerExtQuickRun(); }
+});
+
+document.getElementById('btnExtClearJobs')?.addEventListener('click', async () => {
+  await post('/api/ext-subagent/clear', { conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnCopyTaskMonitor')?.addEventListener('click', async () => {
+  const md = latestData?.taskMonitor?.markdown || '';
+  const btn = document.getElementById('btnCopyTaskMonitor');
+  if (!md) return;
+  try {
+    await navigator.clipboard.writeText(md);
+    if (btn) {
+      btn.textContent = '✓ 已复制账单';
+      setTimeout(() => { btn.textContent = '📋 复制分工账单'; }, 1500);
+    }
+  } catch {}
+});
+
 refresh(true);
-setInterval(() => refresh(false), 3000);
+setInterval(() => refresh(false), 1800);
 setInterval(() => refresh(true), 20000);
 `;
 }

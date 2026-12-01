@@ -138,6 +138,17 @@ export const MODULES_CATALOG = [
     defaultEnabled: true,
     conflictRisk: 'low',
   },
+  {
+    id: 'extSubagent',
+    settingKey: 'extSubagentEnabled',
+    name: '外部 CLI 子代理编排 (DeepSeek Harness)',
+    shortName: '外部子代理',
+    icon: '🤖',
+    category: '效率工具',
+    desc: '在会话内嵌控制面板与硬开关，让主模型按需调度本机 DeepSeek Harness CLI 作为外部 Subagent 节省主模型 Token（默认关闭）',
+    defaultEnabled: false,
+    conflictRisk: 'low',
+  },
 ];
 
 export const MODULE_PROFILES = [
@@ -229,6 +240,9 @@ export const DEFAULT_SETTINGS = {
   // Module 5: Humanized Appearance, Liquid Glass & Wallpaper Engine
   appearanceEnabled: true,
   themeMode: 'dark', // 'auto' | 'light' | 'dark'
+  themeSkin: 'default', // 'default' | 'cyberpunk' | 'organic-biophilic'
+  themeFont: 'auto', // 'auto' | 'native' | 'cyberpunk' | 'organic-biophilic' | 'wenkai' | 'editorial' | 'mono' | 'custom'
+  customFontFamily: '',
   glassStyle: 'liquid', // 'liquid' | 'frosted' | 'solid'
   glassStrength: 0.78, // 0.2 .. 1.0
   readingSurface: true,
@@ -259,9 +273,104 @@ export const DEFAULT_SETTINGS = {
   officePreviewEnabled: true,
   // Module 11: Live Chain-of-Thought & Step Activity Ticker
   showLiveThoughtChain: true,
+  // Module 13: External CLI Subagent Orchestrator (DeepSeek Harness CLI)
+  extSubagentEnabled: false,
+  extSubagentGlobalEnabled: false,
+  extSubagentBackend: 'deepseek-harness',
+  extSubagentDshPath: '',
+  extSubagentAuthMode: 'desktop-models', // 'desktop-models' | 'auto' | 'deepseek-account' | 'deepseek-official'
+  extSubagentProvider: '', // '' = auto-pick Desktop 0x free model
+  extSubagentModel: '',
+  extSubagentRoutingPolicy: 'orchestrator-free', // 'user-locked' | 'orchestrator-free' | 'orchestrator-any'
+  extSubagentAllowedModels: [],
+  extSubagentRolePresets: [
+    { id: 'research', name: '代码调研员', icon: '🔍', permissionMode: 'read-only', modelKey: '' },
+    { id: 'coder', name: '编码实现员', icon: '🛠️', permissionMode: 'workspace-write', modelKey: '' },
+    { id: 'debugger', name: '排错架构师', icon: '🧠', permissionMode: 'read-only', modelKey: '' },
+    { id: 'tester', name: '单测审查员', icon: '🧪', permissionMode: 'workspace-write', modelKey: '' },
+  ],
+  extSubagentPermissionMode: 'read-only', // 'read-only' | 'workspace-write' | 'danger-full-access'
+  extSubagentOrchestrationMode: 'balanced', // 'balanced' | 'aggressive' | 'manual'
+  extSubagentAutoReuseSession: true,
+  extSubagentCustomDirective: '',
+  extSubagentTimeoutSec: 360,
+  extSubagentMaxConcurrent: 2,
+  extSubagentCooldownSec: 2,
+  extSubagentShowDrawer: true,
   // History
   recentReveals: [],
 };
+
+export const FONT_PRESETS = [
+  {
+    id: 'auto',
+    name: '跟随主题',
+    icon: '✨',
+    desc: '自动匹配当前氛围预设专属字体（赛博→Orbitron/黄油 · 森屿→Garamond/文楷）',
+  },
+  {
+    id: 'native',
+    name: '原生默认',
+    icon: '🔤',
+    desc: '保留 Antigravity 原生 Google Sans Flex + Google Sans Code',
+  },
+  {
+    id: 'cyberpunk',
+    name: '赛博机甲',
+    icon: '⚡',
+    desc: 'Orbitron / 站酷黄油标题 + Chakra Petch / 思源黑体正文 + Share Tech Mono 代码',
+  },
+  {
+    id: 'organic-biophilic',
+    name: '森屿人文',
+    icon: '🌿',
+    desc: 'Cormorant Garamond + 思源宋体标题 + Nunito / 霞鹜文楷正文',
+  },
+  {
+    id: 'wenkai',
+    name: '霞鹜文楷',
+    icon: '✒️',
+    desc: 'Nunito + LXGW WenKai GB Screen 温润清朗屏幕楷体',
+  },
+  {
+    id: 'editorial',
+    name: '书卷衬线',
+    icon: '📖',
+    desc: 'Cormorant Garamond + 思源宋体 (Noto Serif SC) 纸感排版',
+  },
+  {
+    id: 'mono',
+    name: '极客等宽',
+    icon: '💻',
+    desc: 'JetBrains Mono + 等宽代码终端排版风格',
+  },
+  {
+    id: 'custom',
+    name: '自定义字体',
+    icon: '✍️',
+    desc: '手动指定本机已安装的任意中英文字体名称',
+  },
+];
+
+export const VALID_THEME_FONTS = FONT_PRESETS.map(f => f.id);
+
+export function sanitizeCustomFontFamily(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\r\n\t;{}<>\\/*`]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+export function resolveEffectiveFontKey(settings) {
+  const tf = settings?.themeFont || 'auto';
+  if (tf !== 'auto') return VALID_THEME_FONTS.includes(tf) ? tf : 'native';
+  const skin = settings?.themeSkin || 'default';
+  if (skin === 'cyberpunk') return 'cyberpunk';
+  if (skin === 'organic-biophilic') return 'organic-biophilic';
+  return 'native';
+}
 
 export const PRESETS = [
   {
@@ -271,6 +380,7 @@ export const PRESETS = [
     icon: '🌌',
     patch: {
       themeMode: 'dark',
+      themeSkin: 'default',
       glassStyle: 'liquid',
       glassStrength: 0.84,
       readingSurface: true,
@@ -291,6 +401,7 @@ export const PRESETS = [
     icon: '💧',
     patch: {
       themeMode: 'light',
+      themeSkin: 'default',
       glassStyle: 'liquid',
       glassStrength: 0.84,
       readingSurface: true,
@@ -311,6 +422,7 @@ export const PRESETS = [
     icon: '✦',
     patch: {
       themeMode: 'dark',
+      themeSkin: 'default',
       glassStyle: 'liquid',
       glassStrength: 0.82,
       readingSurface: true,
@@ -325,20 +437,45 @@ export const PRESETS = [
     },
   },
   {
-    id: 'focus-minimal',
-    name: '极简磨砂 · 专注',
-    desc: '柔和低干扰磨砂，适合长时编程',
-    icon: '🧊',
+    id: 'cyberpunk-night',
+    name: '赛博霓虹 · 夜城',
+    desc: '霓虹品红与电光青描边、微扫描线与极客终端质感',
+    icon: '⚡',
     patch: {
-      themeMode: 'auto',
-      glassStyle: 'frosted',
-      glassStrength: 0.65,
+      themeMode: 'dark',
+      themeSkin: 'cyberpunk',
+      glassStyle: 'liquid',
+      glassStrength: 0.76,
       readingSurface: true,
-      wallpaperBlur: 6,
-      wallpaperScrim: 0.6,
+      wallpaperId: 'cyberpunk-neon-city',
+      wallpaperOpacity: 0.96,
+      wallpaperBlur: 0,
+      wallpaperScrim: 0.34,
       wallpaperGlass: true,
+      wallpaperPosition: 'center',
       wallpaperBrightness: 0.96,
-      wallpaperSaturation: 0.95,
+      wallpaperSaturation: 1.16,
+    },
+  },
+  {
+    id: 'organic-biophilic',
+    name: '森屿自然 · 浅色',
+    desc: '暖米亚麻、鼠尾草绿与柔润大圆角，宁静护眼呼吸感',
+    icon: '🌿',
+    patch: {
+      themeMode: 'light',
+      themeSkin: 'organic-biophilic',
+      glassStyle: 'frosted',
+      glassStrength: 0.72,
+      readingSurface: true,
+      wallpaperId: 'organic-biophilic-grove',
+      wallpaperOpacity: 0.98,
+      wallpaperBlur: 0,
+      wallpaperScrim: 0.14,
+      wallpaperGlass: true,
+      wallpaperPosition: 'center',
+      wallpaperBrightness: 1.0,
+      wallpaperSaturation: 1.04,
     },
   },
   {
@@ -348,6 +485,7 @@ export const PRESETS = [
     icon: '📄',
     patch: {
       themeMode: 'auto',
+      themeSkin: 'default',
       glassStyle: 'solid',
       wallpaperId: 'none',
       wallpaperGlass: false,
@@ -527,11 +665,142 @@ const SVG_MIDNIGHT_GRID = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
   <rect width="1920" height="1080" fill="url(#glow)"/>
 </svg>`;
 
+const SVG_CYBERPUNK_NEON_CITY = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">
+  <defs>
+    <linearGradient id="cpSky" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#04040A"/>
+      <stop offset="48%" stop-color="#0D061D"/>
+      <stop offset="82%" stop-color="#081224"/>
+      <stop offset="100%" stop-color="#05060C"/>
+    </linearGradient>
+    <radialGradient id="cpMag" cx="22%" cy="24%" r="52%">
+      <stop offset="0%" stop-color="#E879F9" stop-opacity="0.34"/>
+      <stop offset="46%" stop-color="#C026D3" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#04040A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cpCyan" cx="80%" cy="34%" r="50%">
+      <stop offset="0%" stop-color="#00F5FF" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#0891B2" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#04040A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cpGold" cx="52%" cy="74%" r="42%">
+      <stop offset="0%" stop-color="#FACC15" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#04040A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cpHorizon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF00FF" stop-opacity="0.08"/>
+      <stop offset="35%" stop-color="#D946EF" stop-opacity="0.48"/>
+      <stop offset="68%" stop-color="#00F5FF" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#FACC15" stop-opacity="0.18"/>
+    </linearGradient>
+    <pattern id="cpGrid" width="80" height="44" patternUnits="userSpaceOnUse">
+      <path d="M 80 0 L 0 0 0 44" fill="none" stroke="#00F5FF" stroke-opacity="0.13" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#cpSky)"/>
+  <rect width="1920" height="1080" fill="url(#cpMag)"/>
+  <rect width="1920" height="1080" fill="url(#cpCyan)"/>
+  <rect width="1920" height="1080" fill="url(#cpGold)"/>
+  <!-- Cyber Horizon Perspective Floor -->
+  <rect x="0" y="710" width="1920" height="370" fill="url(#cpGrid)" opacity="0.85"/>
+  <g stroke="#D946EF" stroke-opacity="0.18" stroke-width="1.2">
+    <line x1="960" y1="710" x2="80" y2="1080"/>
+    <line x1="960" y1="710" x2="420" y2="1080"/>
+    <line x1="960" y1="710" x2="720" y2="1080"/>
+    <line x1="960" y1="710" x2="1200" y2="1080"/>
+    <line x1="960" y1="710" x2="1500" y2="1080"/>
+    <line x1="960" y1="710" x2="1840" y2="1080"/>
+  </g>
+  <!-- Distant Geometric Night City Skyline -->
+  <g fill="#070914" opacity="0.88">
+    <rect x="60" y="540" width="110" height="175"/>
+    <rect x="195" y="470" width="90" height="245"/>
+    <rect x="310" y="575" width="130" height="140"/>
+    <rect x="470" y="420" width="105" height="295"/>
+    <rect x="615" y="515" width="85" height="200"/>
+    <rect x="1220" y="490" width="110" height="225"/>
+    <rect x="1360" y="395" width="118" height="320"/>
+    <rect x="1505" y="520" width="92" height="195"/>
+    <rect x="1635" y="455" width="115" height="260"/>
+    <rect x="1775" y="555" width="95" height="160"/>
+  </g>
+  <!-- Subtle Neon Rim Accents on Towers -->
+  <g opacity="0.58">
+    <rect x="195" y="470" width="90" height="3" fill="#00F5FF"/>
+    <rect x="470" y="420" width="105" height="3" fill="#E879F9"/>
+    <rect x="520" y="445" width="24" height="4" fill="#FACC15"/>
+    <rect x="1360" y="395" width="118" height="3" fill="#00F5FF"/>
+    <rect x="1395" y="425" width="46" height="4" fill="#E879F9"/>
+    <rect x="1635" y="455" width="115" height="3" fill="#FACC15"/>
+    <rect x="220" y="510" width="18" height="3" fill="#22C55E"/>
+    <rect x="1245" y="530" width="30" height="3" fill="#00F5FF"/>
+  </g>
+  <rect x="0" y="709" width="1920" height="2.5" fill="url(#cpHorizon)"/>
+</svg>`;
+
+const SVG_ORGANIC_BIOPHILIC_GROVE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">
+  <defs>
+    <linearGradient id="bioBase" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7F4EC"/>
+      <stop offset="52%" stop-color="#F5F1E8"/>
+      <stop offset="100%" stop-color="#ECE5D5"/>
+    </linearGradient>
+    <radialGradient id="bioLeaf" cx="18%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#D4E4C1" stop-opacity="0.72"/>
+      <stop offset="62%" stop-color="#8FBC8F" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#F5F1E8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bioMoss" cx="84%" cy="24%" r="46%">
+      <stop offset="0%" stop-color="#8FBC8F" stop-opacity="0.34"/>
+      <stop offset="58%" stop-color="#D4E4C1" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#F5F1E8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bioSand" cx="62%" cy="84%" r="54%">
+      <stop offset="0%" stop-color="#C8B89E" stop-opacity="0.42"/>
+      <stop offset="60%" stop-color="#E8E0D0" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#F5F1E8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bioBase)"/>
+  <rect width="1920" height="1080" fill="url(#bioLeaf)"/>
+  <rect width="1920" height="1080" fill="url(#bioMoss)"/>
+  <rect width="1920" height="1080" fill="url(#bioSand)"/>
+  <!-- Flowing Organic Hills -->
+  <path d="M-120,760 C280,580 580,820 1040,660 C1420,530 1680,620 2040,490 L2040,1140 L-120,1140 Z" fill="#E8E0D0" fill-opacity="0.58"/>
+  <path d="M-120,860 C340,720 720,930 1180,790 C1520,690 1760,760 2040,670 L2040,1140 L-120,1140 Z" fill="#D4E4C1" fill-opacity="0.46"/>
+  <!-- Soft Botanical Leaf & Pebble Accents -->
+  <path d="M1610,130 C1740,110 1835,195 1820,310 C1695,335 1600,255 1610,130 Z" fill="#8FBC8F" fill-opacity="0.20"/>
+  <path d="M1620,140 C1705,205 1760,255 1812,302" stroke="#5D6B4D" stroke-opacity="0.18" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M110,720 C220,690 315,765 295,880 C180,905 95,830 110,720 Z" fill="#5D6B4D" fill-opacity="0.11"/>
+  <circle cx="380" cy="210" r="145" fill="#FFFFFF" fill-opacity="0.28"/>
+</svg>`;
+
+const BUILTIN_WALLPAPERS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'assets', 'wallpapers');
+
 function toDataUri(buf, mime) {
   return `data:${mime};base64,${buf.toString('base64')}`;
 }
 
 export function listWallpapers(customDir = getCustomWallpapersDir()) {
+  const cyberpunkJpgPath = join(BUILTIN_WALLPAPERS_DIR, 'cyberpunk-neon-city.jpg');
+  const cyberpunkEntry = existsSync(cyberpunkJpgPath)
+    ? {
+        id: 'cyberpunk-neon-city',
+        name: '赛博夜城 · 深色',
+        tone: 'dark',
+        builtin: true,
+        kind: 'file',
+        filePath: cyberpunkJpgPath,
+        mime: 'image/jpeg',
+      }
+    : {
+        id: 'cyberpunk-neon-city',
+        name: '赛博夜城 · 深色',
+        tone: 'dark',
+        builtin: true,
+        kind: 'svg',
+        dataUri: toDataUri(Buffer.from(SVG_CYBERPUNK_NEON_CITY, 'utf8'), 'image/svg+xml'),
+      };
   const list = [
     { id: 'none', name: '纯净无壁纸', tone: 'both', builtin: true, kind: 'none' },
     {
@@ -573,6 +842,15 @@ export function listWallpapers(customDir = getCustomWallpapersDir()) {
       builtin: true,
       kind: 'svg',
       dataUri: toDataUri(Buffer.from(SVG_MIDNIGHT_GRID, 'utf8'), 'image/svg+xml'),
+    },
+    cyberpunkEntry,
+    {
+      id: 'organic-biophilic-grove',
+      name: '森屿暖林 · 浅色',
+      tone: 'light',
+      builtin: true,
+      kind: 'svg',
+      dataUri: toDataUri(Buffer.from(SVG_ORGANIC_BIOPHILIC_GROVE, 'utf8'), 'image/svg+xml'),
     },
   ];
   if (existsSync(customDir)) {
@@ -701,11 +979,11 @@ function sanitizeSettings(raw) {
     ['liquid', 'frosted', 'solid'],
     legacyGlass ? DEFAULT_SETTINGS.glassStyle : 'solid',
   );
-  // Gracefully migrate removed legacy gta6 wallpaper/preset
+  // Gracefully migrate removed legacy presets / wallpapers
   let wpId = typeof obj.wallpaperId === 'string' ? obj.wallpaperId : DEFAULT_SETTINGS.wallpaperId;
-  if (wpId === 'gta6') wpId = DEFAULT_SETTINGS.wallpaperId;
+  if (wpId === 'gta6' || wpId === 'pixel-art-gameboy') wpId = DEFAULT_SETTINGS.wallpaperId;
   let preset = typeof obj.activePreset === 'string' ? obj.activePreset : DEFAULT_SETTINGS.activePreset;
-  if (preset === 'gta-neon') preset = DEFAULT_SETTINGS.activePreset;
+  if (preset === 'gta-neon' || preset === 'pixel-art-retro' || preset === 'focus-minimal') preset = DEFAULT_SETTINGS.activePreset;
 
   return {
     onboardingCompleted: bool('onboardingCompleted', DEFAULT_SETTINGS.onboardingCompleted),
@@ -730,6 +1008,9 @@ function sanitizeSettings(raw) {
     revealShowTerminal: bool('revealShowTerminal', DEFAULT_SETTINGS.revealShowTerminal),
     appearanceEnabled: bool('appearanceEnabled', DEFAULT_SETTINGS.appearanceEnabled),
     themeMode: oneOf(obj.themeMode, ['auto', 'light', 'dark'], DEFAULT_SETTINGS.themeMode),
+    themeSkin: oneOf(obj.themeSkin, ['default', 'cyberpunk', 'organic-biophilic'], DEFAULT_SETTINGS.themeSkin),
+    themeFont: oneOf(obj.themeFont, VALID_THEME_FONTS, DEFAULT_SETTINGS.themeFont),
+    customFontFamily: sanitizeCustomFontFamily(obj.customFontFamily ?? DEFAULT_SETTINGS.customFontFamily),
     glassStyle,
     glassStrength: clamp(obj.glassStrength, 0.2, 1.0, DEFAULT_SETTINGS.glassStrength),
     readingSurface: bool('readingSurface', DEFAULT_SETTINGS.readingSurface),
@@ -758,6 +1039,34 @@ function sanitizeSettings(raw) {
     noTunNoticeDismissed: bool('noTunNoticeDismissed', DEFAULT_SETTINGS.noTunNoticeDismissed),
     officePreviewEnabled: bool('officePreviewEnabled', DEFAULT_SETTINGS.officePreviewEnabled),
     showLiveThoughtChain: bool('showLiveThoughtChain', DEFAULT_SETTINGS.showLiveThoughtChain),
+    extSubagentEnabled: bool('extSubagentEnabled', DEFAULT_SETTINGS.extSubagentEnabled),
+    extSubagentGlobalEnabled: bool('extSubagentGlobalEnabled', DEFAULT_SETTINGS.extSubagentGlobalEnabled),
+    extSubagentBackend: oneOf(obj.extSubagentBackend, ['deepseek-harness', 'codex-cli'], DEFAULT_SETTINGS.extSubagentBackend),
+    extSubagentDshPath: typeof obj.extSubagentDshPath === 'string' ? obj.extSubagentDshPath.trim().slice(0, 320) : DEFAULT_SETTINGS.extSubagentDshPath,
+    extSubagentAuthMode: oneOf(obj.extSubagentAuthMode, ['desktop-models', 'auto', 'deepseek-account', 'deepseek-official'], DEFAULT_SETTINGS.extSubagentAuthMode),
+    extSubagentProvider: typeof obj.extSubagentProvider === 'string' && /^[a-zA-Z0-9._-]{0,64}$/.test(obj.extSubagentProvider.trim())
+      ? obj.extSubagentProvider.trim()
+      : DEFAULT_SETTINGS.extSubagentProvider,
+    extSubagentModel: typeof obj.extSubagentModel === 'string' && /^[a-zA-Z0-9._:/-]{0,96}$/.test(obj.extSubagentModel.trim())
+      ? obj.extSubagentModel.trim()
+      : DEFAULT_SETTINGS.extSubagentModel,
+    extSubagentRoutingPolicy: oneOf(obj.extSubagentRoutingPolicy, ['user-locked', 'orchestrator-free', 'orchestrator-any'], DEFAULT_SETTINGS.extSubagentRoutingPolicy),
+    extSubagentAllowedModels: Array.isArray(obj.extSubagentAllowedModels)
+      ? obj.extSubagentAllowedModels.filter(x => typeof x === 'string' && /^[a-zA-Z0-9._-]+::[a-zA-Z0-9._:/-]+$/.test(x.trim())).map(x => x.trim()).slice(0, 60)
+      : DEFAULT_SETTINGS.extSubagentAllowedModels,
+    extSubagentRolePresets: Array.isArray(obj.extSubagentRolePresets) && obj.extSubagentRolePresets.length
+      ? obj.extSubagentRolePresets.slice(0, 12)
+      : DEFAULT_SETTINGS.extSubagentRolePresets,
+    extSubagentPermissionMode: oneOf(obj.extSubagentPermissionMode, ['read-only', 'workspace-write', 'danger-full-access'], DEFAULT_SETTINGS.extSubagentPermissionMode),
+    extSubagentOrchestrationMode: oneOf(obj.extSubagentOrchestrationMode, ['balanced', 'aggressive', 'manual'], DEFAULT_SETTINGS.extSubagentOrchestrationMode),
+    extSubagentAutoReuseSession: bool('extSubagentAutoReuseSession', DEFAULT_SETTINGS.extSubagentAutoReuseSession),
+    extSubagentCustomDirective: typeof obj.extSubagentCustomDirective === 'string'
+      ? obj.extSubagentCustomDirective.trim().slice(0, 400)
+      : DEFAULT_SETTINGS.extSubagentCustomDirective,
+    extSubagentTimeoutSec: Math.round(clamp(obj.extSubagentTimeoutSec, 30, 900, DEFAULT_SETTINGS.extSubagentTimeoutSec)),
+    extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 3, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),
+    extSubagentCooldownSec: Math.round(clamp(obj.extSubagentCooldownSec, 0, 30, DEFAULT_SETTINGS.extSubagentCooldownSec)),
+    extSubagentShowDrawer: bool('extSubagentShowDrawer', DEFAULT_SETTINGS.extSubagentShowDrawer),
     recentReveals: history,
   };
 }

@@ -1,5 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { connect as netConnect } from 'node:net';
 import { homedir, networkInterfaces } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -8,6 +8,17 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+function toLf(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n');
+}
+
+function resolvePosixBash() {
+  for (const cand of ['/bin/bash', '/usr/bin/bash', '/run/current-system/sw/bin/bash']) {
+    if (existsSync(cand)) return cand;
+  }
+  return 'bash';
+}
 
 function safeChmodExec(filePath) {
   if (process.platform === 'win32') return;
@@ -20,7 +31,7 @@ function readSelfPluginVersion() {
     const pkg = JSON.parse(readFileSync(manifestPath, 'utf8'));
     if (pkg?.version) return String(pkg.version).trim();
   } catch {}
-  return '2.0.1';
+  return '2.1.0';
 }
 
 export const DEFAULT_NO_PROXY = 'localhost,127.0.0.1,[::1],::1,0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local';
@@ -290,47 +301,68 @@ export function detectRunningProcessProxy(env = process.env) {
   };
 }
 
-export function resolveAntigravityExecutable(execPath = process.execPath) {
-  if (execPath && /antigravity(\.exe)?$/i.test(basename(execPath)) && existsSync(execPath)) {
+export function resolveAntigravityExecutable(execPath = process.execPath, { platform = process.platform, env = process.env, home = homedir(), existsImpl = existsSync } = {}) {
+  if (platform === 'linux') {
+    const appImage = String(env?.APPIMAGE || '').trim();
+    if (appImage && existsImpl(appImage)) return appImage;
+  }
+  if (execPath && /^antigravity(?:[-_.].*)?(?:\.exe|\.appimage)?$/i.test(basename(execPath)) && existsImpl(execPath)) {
     return execPath;
   }
-  if (process.platform === 'win32') {
-    const localApp = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+  if (platform === 'win32') {
+    const localApp = env?.LOCALAPPDATA || join(home, 'AppData', 'Local');
     const cands = [
       join(localApp, 'Programs', 'antigravity', 'Antigravity.exe'),
       join(localApp, 'Programs', 'Antigravity', 'Antigravity.exe'),
     ];
     for (const c of cands) {
-      if (existsSync(c)) return c;
+      if (existsImpl(c)) return c;
     }
   }
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     const macCands = [
       '/Applications/Antigravity.app/Contents/MacOS/Antigravity',
-      join(homedir(), 'Applications', 'Antigravity.app', 'Contents', 'MacOS', 'Antigravity'),
+      join(home, 'Applications', 'Antigravity.app', 'Contents', 'MacOS', 'Antigravity'),
     ];
     for (const c of macCands) {
-      if (existsSync(c)) return c;
+      if (existsImpl(c)) return c;
     }
   }
-  if (process.platform === 'linux') {
+  if (platform === 'linux') {
+    // Walk parent process exe via /proc when sidecar was launched via external node binary
+    if (typeof process.ppid === 'number' && process.ppid > 1) {
+      try {
+        const parentExe = readlinkSync(`/proc/${process.ppid}/exe`);
+        if (parentExe && /antigravity/i.test(parentExe) && existsImpl(parentExe)) {
+          return parentExe;
+        }
+      } catch {}
+    }
     const linuxCands = [
       '/usr/bin/antigravity',
+      '/usr/bin/antigravity-bin',
       '/usr/share/antigravity/antigravity',
+      '/opt/google/antigravity/antigravity',
       '/opt/Antigravity/antigravity',
       '/opt/antigravity/antigravity',
+      '/usr/lib/antigravity/antigravity',
+      '/usr/lib64/antigravity/antigravity',
       '/snap/bin/antigravity',
+      '/var/lib/flatpak/exports/bin/com.google.antigravity',
+      join(home, '.local', 'share', 'flatpak', 'exports', 'bin', 'com.google.antigravity'),
       '/usr/local/bin/antigravity',
-      join(homedir(), '.local', 'bin', 'antigravity'),
-      join(homedir(), '.local', 'share', 'antigravity', 'antigravity'),
+      join(home, '.local', 'bin', 'antigravity'),
+      join(home, '.local', 'share', 'antigravity', 'antigravity'),
     ];
     for (const c of linuxCands) {
-      if (existsSync(c)) return c;
+      if (existsImpl(c)) return c;
     }
     // Scan PATH for antigravity binary
-    for (const dir of String(process.env.PATH || '').split(':').filter(Boolean)) {
-      const cand = join(dir, 'antigravity');
-      if (existsSync(cand)) return cand;
+    for (const dir of String(env?.PATH || '').split(':').filter(Boolean)) {
+      for (const bin of ['antigravity', 'antigravity-bin']) {
+        const cand = join(dir, bin);
+        if (existsImpl(cand)) return cand;
+      }
     }
   }
   return '';
@@ -638,6 +670,11 @@ port_alive() {
       return 0
     fi
   fi
+  if command -v node >/dev/null 2>&1; then
+    if node -e "const n=require('net');const s=n.connect({host:process.argv[1],port:+process.argv[2]});s.setTimeout(350);s.on('connect',()=>{s.destroy();process.exit(0)});s.on('error',()=>process.exit(1));s.on('timeout',()=>process.exit(1));" "$host" "$port" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
   return 1
 }
 
@@ -738,7 +775,7 @@ ensure_safe_no_proxy() {
 }
 
 export function buildPosixCliProxySh() {
-  return `#!/usr/bin/env bash
+  return toLf(`#!/usr/bin/env bash
 # AGY Beautify standalone CLI proxy wrapper (macOS / Linux, zero global env pollution)
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -793,11 +830,11 @@ if [ "$#" -eq 0 ]; then
   exit 0
 fi
 exec "$@"
-`;
+`);
 }
 
 export function buildPosixLauncherSh() {
-  return `#!/usr/bin/env bash
+  return toLf(`#!/usr/bin/env bash
 # AGY Beautify No-TUN Proxy Launcher (macOS / Linux — pure POSIX shell, zero PATH dependency, zero app.asar modification)
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -833,11 +870,13 @@ if [ -z "$CFG_EXE" ] || [ ! -x "$CFG_EXE" ]; then
       CFG_EXE="$HOME/Applications/Antigravity.app/Contents/MacOS/Antigravity"
     fi
   else
-    for cand in /usr/bin/antigravity /usr/share/antigravity/antigravity /opt/Antigravity/antigravity /opt/antigravity/antigravity /snap/bin/antigravity /usr/local/bin/antigravity "$HOME/.local/bin/antigravity" "$HOME/.local/share/antigravity/antigravity"; do
+    for cand in /usr/bin/antigravity /usr/bin/antigravity-bin /usr/share/antigravity/antigravity /opt/google/antigravity/antigravity /opt/Antigravity/antigravity /opt/antigravity/antigravity /usr/lib/antigravity/antigravity /usr/lib64/antigravity/antigravity /snap/bin/antigravity /var/lib/flatpak/exports/bin/com.google.antigravity "$HOME/.local/share/flatpak/exports/bin/com.google.antigravity" /usr/local/bin/antigravity "$HOME/.local/bin/antigravity" "$HOME/.local/share/antigravity/antigravity"; do
       if [ -x "$cand" ]; then CFG_EXE="$cand"; break; fi
     done
     if [ -z "$CFG_EXE" ] && command -v antigravity >/dev/null 2>&1; then
       CFG_EXE="$(command -v antigravity)"
+    elif [ -z "$CFG_EXE" ] && command -v antigravity-bin >/dev/null 2>&1; then
+      CFG_EXE="$(command -v antigravity-bin)"
     fi
   fi
 fi
@@ -941,7 +980,7 @@ if [ -n "$LIVE_PROXY" ]; then
 fi
 
 nohup "$CFG_EXE" "\${LAUNCH_ARGS[@]}" </dev/null >/dev/null 2>&1 &
-`;
+`);
 }
 
 export function writeLauncherFiles({ configDir, settings, antigravityExe, extraArgs = [] }) {
@@ -1448,10 +1487,10 @@ function writeMacAppBundle({ appPath, antigravityExe = '', shPath = '' }) {
 </plist>
 `;
   const escapedSh = String(shPath).replace(/'/g, "'\\''");
-  const launcherSh = `#!/usr/bin/env bash
+  const launcherSh = toLf(`#!/usr/bin/env bash
 exec /bin/bash '${escapedSh}' --agy-force-notun "$@"
-`;
-  writeFileSync(join(contentsDir, 'Info.plist'), plist, 'utf8');
+`);
+  writeFileSync(join(contentsDir, 'Info.plist'), toLf(plist), 'utf8');
   const launcherPath = join(macOsDir, 'launcher');
   writeFileSync(launcherPath, launcherSh, { encoding: 'utf8', mode: 0o755 });
   safeChmodExec(launcherPath);
@@ -1611,11 +1650,15 @@ export function resolveLinuxDesktopDir(home = homedir()) {
 function findLinuxAntigravityIcon(antigravityExe = '') {
   const cands = [
     antigravityExe ? join(dirname(antigravityExe), 'resources', 'app', 'resources', 'linux', 'code.png') : '',
+    antigravityExe ? join(dirname(antigravityExe), 'resources', 'app', 'resources', 'linux', 'antigravity.png') : '',
     '/usr/share/pixmaps/antigravity.png',
+    '/usr/share/icons/hicolor/128x128/apps/antigravity.png',
     '/usr/share/icons/hicolor/256x256/apps/antigravity.png',
     '/usr/share/icons/hicolor/512x512/apps/antigravity.png',
     '/usr/share/icons/hicolor/scalable/apps/antigravity.svg',
     '/usr/share/antigravity/resources/app/resources/linux/code.png',
+    '/opt/google/antigravity/resources/app/resources/linux/code.png',
+    '/opt/Antigravity/resources/app/resources/linux/code.png',
   ].filter(Boolean);
   for (const c of cands) {
     if (existsSync(c)) return c;
@@ -1635,18 +1678,18 @@ function escapeDesktopExecArg(arg) {
 function buildLinuxDesktopFile({ shPath, antigravityExe = '' }) {
   const icon = findLinuxAntigravityIcon(antigravityExe);
   const safeSh = escapeDesktopExecArg(shPath);
-  return `[Desktop Entry]
+  return toLf(`[Desktop Entry]
 Type=Application
 Name=Antigravity (免 TUN)
 GenericName=AI Code Editor
 Comment=Launch Antigravity via AGY Beautify No-TUN Proxy Bridge
-Exec=/bin/bash "${safeSh}" --agy-force-notun %U
+Exec=/usr/bin/env bash "${safeSh}" --agy-force-notun %U
 Icon=${icon}
 Terminal=false
 Categories=Development;IDE;
 StartupNotify=true
 StartupWMClass=antigravity
-`;
+`);
 }
 
 function trustLinuxDesktopFile(filePath) {
@@ -1695,21 +1738,35 @@ export function repairLinuxCdpDesktopEntry({
   mkdirSync(launcherDir, { recursive: true });
   const backupPath = join(launcherDir, 'linux_desktop_backup.json');
   const userAppsDir = appsDir || join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'applications');
-  const userDesktopFile = join(userAppsDir, 'antigravity.desktop');
+  const desktopNames = ['antigravity.desktop', 'Antigravity.desktop', 'google-antigravity.desktop', 'com.google.antigravity.desktop'];
   const systemDirs = Array.isArray(sysAppsDirs)
     ? sysAppsDirs
-    : ['/usr/share/applications', '/usr/local/share/applications', '/var/lib/snapd/desktop/applications'];
+    : [
+        '/usr/share/applications',
+        '/usr/local/share/applications',
+        '/var/lib/snapd/desktop/applications',
+        '/var/lib/flatpak/exports/share/applications',
+        join(homedir(), '.local', 'share', 'flatpak', 'exports', 'share', 'applications'),
+      ];
 
+  let matchedName = 'antigravity.desktop';
   let sourceContent = '';
   let existedOriginally = false;
-  if (existsSync(userDesktopFile)) {
-    sourceContent = readFileSync(userDesktopFile, 'utf8');
-    existedOriginally = true;
-  } else {
+  for (const fname of desktopNames) {
+    const userCand = join(userAppsDir, fname);
+    if (existsSync(userCand)) {
+      matchedName = fname;
+      sourceContent = readFileSync(userCand, 'utf8');
+      existedOriginally = true;
+      break;
+    }
+  }
+  if (!sourceContent) {
     for (const dir of systemDirs) {
-      for (const fname of ['antigravity.desktop', 'Antigravity.desktop']) {
+      for (const fname of desktopNames) {
         const cand = join(dir, fname);
         if (existsSync(cand)) {
+          matchedName = fname;
           sourceContent = readFileSync(cand, 'utf8');
           break;
         }
@@ -1717,6 +1774,7 @@ export function repairLinuxCdpDesktopEntry({
       if (sourceContent) break;
     }
   }
+  const userDesktopFile = join(userAppsDir, matchedName);
 
   if (!sourceContent) {
     const exe = antigravityExe || resolveAntigravityExecutable();
@@ -1724,7 +1782,7 @@ export function repairLinuxCdpDesktopEntry({
       return { ok: false, patched: [], error: '未找到 antigravity.desktop 或 Antigravity 可执行文件' };
     }
     const icon = findLinuxAntigravityIcon(exe);
-    sourceContent = `[Desktop Entry]
+    sourceContent = toLf(`[Desktop Entry]
 Type=Application
 Name=Antigravity
 GenericName=AI Code Editor
@@ -1734,7 +1792,7 @@ Terminal=false
 Categories=Development;IDE;
 StartupNotify=true
 StartupWMClass=antigravity
-`;
+`);
   }
 
   if (!existsSync(backupPath)) {
@@ -1745,7 +1803,7 @@ StartupWMClass=antigravity
     );
   }
 
-  const patchedContent = patchDesktopExecWithCdp(sourceContent);
+  const patchedContent = toLf(patchDesktopExecWithCdp(sourceContent));
   mkdirSync(userAppsDir, { recursive: true });
   writeFileSync(userDesktopFile, patchedContent, { encoding: 'utf8', mode: 0o755 });
   safeChmodExec(userDesktopFile);
@@ -2312,7 +2370,8 @@ export function createProxyBridge({ configDir = join(homedir(), '.gemini', 'conf
       }
       const restartSh = join(launcherDir, 'restart_antigravity.sh');
       const escapedSh = shPath.replace(/'/g, "'\\''");
-      const script = `#!/usr/bin/env bash
+      const bashBin = resolvePosixBash();
+      const script = toLf(`#!/usr/bin/env bash
 sleep 1.2
 osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true
 for i in $(seq 1 16); do
@@ -2320,13 +2379,13 @@ for i in $(seq 1 16); do
   pgrep -x "Antigravity" >/dev/null 2>&1 || break
 done
 pkill -x "Antigravity" >/dev/null 2>&1 || true
-pkill -f "language_server.*antigravity" >/dev/null 2>&1 || true
+pkill -f "language_server.*antigravity|antigravity.*language_server" >/dev/null 2>&1 || true
 sleep 0.6
-/bin/bash '${escapedSh}' --agy-force-notun
-`;
+'${bashBin}' '${escapedSh}' --agy-force-notun
+`);
       writeFileSync(restartSh, script, { encoding: 'utf8', mode: 0o755 });
       safeChmodExec(restartSh);
-      const child = spawn('/bin/bash', [restartSh], { detached: true, stdio: 'ignore' });
+      const child = spawn(bashBin, [restartSh], { detached: true, stdio: 'ignore' });
       child.unref();
       return {
         ok: true,
@@ -2342,23 +2401,29 @@ sleep 0.6
       }
       const restartSh = join(launcherDir, 'restart_antigravity.sh');
       const escapedSh = shPath.replace(/'/g, "'\\''");
-      const script = `#!/usr/bin/env bash
+      const bashBin = resolvePosixBash();
+      const exeBase = basename(applied?.status?.antigravityExe || resolveAntigravityExecutable() || 'antigravity').slice(0, 15).replace(/[^a-zA-Z0-9._-]/g, '');
+      const procNames = [...new Set(['antigravity', 'Antigravity', 'antigravity-bin', exeBase].filter(Boolean))];
+      const termCmd = procNames.map(n => `pkill -TERM -x "${n}" >/dev/null 2>&1 || true`).join('; ');
+      const aliveCheck = procNames.map(n => `! pgrep -x "${n}" >/dev/null 2>&1`).join(' && ');
+      const killCmd = procNames.map(n => `pkill -KILL -x "${n}" >/dev/null 2>&1 || true`).join('; ');
+      const script = toLf(`#!/usr/bin/env bash
 sleep 1.2
-pkill -TERM -x "antigravity" >/dev/null 2>&1 || pkill -TERM -x "Antigravity" >/dev/null 2>&1 || pkill -TERM -x "antigravity-bin" >/dev/null 2>&1 || true
+${termCmd}
 for i in $(seq 1 16); do
   sleep 0.35
-  if ! pgrep -x "antigravity" >/dev/null 2>&1 && ! pgrep -x "Antigravity" >/dev/null 2>&1 && ! pgrep -x "antigravity-bin" >/dev/null 2>&1; then
+  if ${aliveCheck}; then
     break
   fi
 done
-pkill -KILL -x "antigravity" >/dev/null 2>&1 || pkill -KILL -x "Antigravity" >/dev/null 2>&1 || pkill -KILL -x "antigravity-bin" >/dev/null 2>&1 || true
-pkill -f "language_server.*antigravity" >/dev/null 2>&1 || true
+${killCmd}
+pkill -f "language_server.*antigravity|antigravity.*language_server" >/dev/null 2>&1 || true
 sleep 0.6
-/bin/bash '${escapedSh}' --agy-force-notun
-`;
+'${bashBin}' '${escapedSh}' --agy-force-notun
+`);
       writeFileSync(restartSh, script, { encoding: 'utf8', mode: 0o755 });
       safeChmodExec(restartSh);
-      const child = spawn('/bin/bash', [restartSh], { detached: true, stdio: 'ignore' });
+      const child = spawn(bashBin, [restartSh], { detached: true, stdio: 'ignore' });
       child.unref();
       return {
         ok: true,
@@ -2475,22 +2540,31 @@ Start-Process -FilePath $env:AGY_EXE -ArgumentList @('--remote-debugging-port=0'
     if (process.platform === 'darwin' || process.platform === 'linux') {
       const restartCdpSh = join(launcherDir, 'restart_antigravity_cdp.sh');
       const escapedExe = antigravityExe.replace(/'/g, "'\\''");
+      const bashBin = resolvePosixBash();
+      const exeBase = basename(antigravityExe || 'antigravity').slice(0, 15).replace(/[^a-zA-Z0-9._-]/g, '');
+      const procNames = [...new Set(['antigravity', 'Antigravity', 'antigravity-bin', exeBase].filter(Boolean))];
+      const linuxTerm = procNames.map(n => `pkill -TERM -x "${n}" >/dev/null 2>&1 || true`).join('; ');
+      const linuxAlive = procNames.map(n => `! pgrep -x "${n}" >/dev/null 2>&1`).join(' && ');
+      const linuxKill = procNames.map(n => `pkill -KILL -x "${n}" >/dev/null 2>&1 || true`).join('; ');
       const stopCmd = process.platform === 'darwin'
-        ? `osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true\nfor i in $(seq 1 16); do sleep 0.35; pgrep -x "Antigravity" >/dev/null 2>&1 || break; done\npkill -x "Antigravity" >/dev/null 2>&1 || true\npkill -f "language_server.*antigravity" >/dev/null 2>&1 || true`
-        : `pkill -TERM -x "antigravity" >/dev/null 2>&1 || pkill -TERM -x "Antigravity" >/dev/null 2>&1 || pkill -TERM -x "antigravity-bin" >/dev/null 2>&1 || true\nfor i in $(seq 1 16); do sleep 0.35; if ! pgrep -x "antigravity" >/dev/null 2>&1 && ! pgrep -x "Antigravity" >/dev/null 2>&1 && ! pgrep -x "antigravity-bin" >/dev/null 2>&1; then break; fi; done\npkill -KILL -x "antigravity" >/dev/null 2>&1 || pkill -KILL -x "Antigravity" >/dev/null 2>&1 || pkill -KILL -x "antigravity-bin" >/dev/null 2>&1 || true\npkill -f "language_server.*antigravity" >/dev/null 2>&1 || true`;
-      const script = `#!/usr/bin/env bash
+        ? `osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true\nfor i in $(seq 1 16); do sleep 0.35; pgrep -x "Antigravity" >/dev/null 2>&1 || break; done\npkill -x "Antigravity" >/dev/null 2>&1 || true\npkill -f "language_server.*antigravity|antigravity.*language_server" >/dev/null 2>&1 || true`
+        : `${linuxTerm}\nfor i in $(seq 1 16); do sleep 0.35; if ${linuxAlive}; then break; fi; done\n${linuxKill}\npkill -f "language_server.*antigravity|antigravity.*language_server" >/dev/null 2>&1 || true`;
+      const script = toLf(`#!/usr/bin/env bash
 sleep 1.1
 ${stopCmd}
 sleep 0.6
 nohup '${escapedExe}' --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 </dev/null >/dev/null 2>&1 &
-`;
+`);
       writeFileSync(restartCdpSh, script, { encoding: 'utf8', mode: 0o755 });
       safeChmodExec(restartCdpSh);
-      const child = spawn('/bin/bash', [restartCdpSh], { detached: true, stdio: 'ignore' });
+      const child = spawn(bashBin, [restartCdpSh], { detached: true, stdio: 'ignore' });
       child.unref();
       return {
         ok: true,
         patched: patchRes?.patched || [],
+        command: process.platform === 'linux'
+          ? `"${antigravityExe}" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1`
+          : undefined,
         message: process.platform === 'linux'
           ? '✓ 已修补 Linux 应用菜单调试参数，正在以调试端口模式重启 Antigravity...'
           : '✓ 正在以调试端口模式重启 Antigravity，重启后汉化、美化与仪表盘即刻生效...',

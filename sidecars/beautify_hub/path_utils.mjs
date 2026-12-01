@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -137,14 +137,18 @@ export function spawnDetached(command, args, options = {}) {
   return child;
 }
 
-function commandExistsOnLinux(cmd, checkImpl = null) {
+function commandExistsOnLinux(cmd, checkImpl = null, env = process.env) {
   if (typeof checkImpl === 'function') return Boolean(checkImpl(cmd));
-  try {
-    const res = spawnSync('which', [cmd], { stdio: 'ignore', timeout: 1500 });
-    return res.status === 0;
-  } catch {
-    return false;
+  if (!cmd) return false;
+  const dirs = String(env?.PATH || '/usr/local/bin:/usr/bin:/bin').split(':').filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      const full = path.posix.join(dir, cmd);
+      accessSync(full, fsConstants.X_OK);
+      if (statSync(full).isFile()) return true;
+    } catch {}
   }
+  return false;
 }
 
 export function posixPathToFileUrl(posixPath) {
@@ -184,8 +188,9 @@ export function buildLinuxRevealCommand(resolved, { hasCommand = null, env = pro
   return { command: 'xdg-open', args: [resolved.folderPath] };
 }
 
-export function buildLinuxTerminalCommand(folderPath, { hasCommand = null } = {}) {
-  const canUse = cmd => commandExistsOnLinux(cmd, hasCommand);
+export function buildLinuxTerminalCommand(folderPath, { hasCommand = null, env = process.env } = {}) {
+  const canUse = cmd => commandExistsOnLinux(cmd, hasCommand, env);
+  const userTerm = String(env?.TERMINAL || '').trim();
   const candidates = [
     ['gnome-terminal', ['--working-directory', folderPath]],
     ['kgx', ['--working-directory', folderPath]],
@@ -204,6 +209,12 @@ export function buildLinuxTerminalCommand(folderPath, { hasCommand = null } = {}
     ['xterm', ['-e', `cd "${String(folderPath).replace(/"/g, '\\"')}" && exec "\${SHELL:-/bin/bash}"`]],
     ['x-terminal-emulator', []],
   ];
+  if (userTerm) {
+    const base = path.posix.basename(userTerm);
+    const known = candidates.find(([c]) => c === base);
+    if (known && canUse(base)) return { command: userTerm, args: known[1] };
+    if (canUse(base)) return { command: userTerm, args: [] };
+  }
   for (const [cmd, args] of candidates) {
     if (canUse(cmd)) return { command: cmd, args };
   }

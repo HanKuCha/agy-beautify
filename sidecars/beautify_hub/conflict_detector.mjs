@@ -84,9 +84,11 @@ function resolveCandidateInstallDirs(antigravityInstallDir, antigravityExe) {
   if (dirs.some(d => /^\/usr\/(?:local\/)?bin\/?$/.test(d.replace(/\\/g, '/')))) {
     for (const std of [
       '/usr/share/antigravity',
+      '/opt/google/antigravity',
       '/opt/Antigravity',
       '/opt/antigravity',
       '/usr/lib/antigravity',
+      '/usr/lib64/antigravity',
       join(homedir(), '.local', 'share', 'antigravity'),
     ]) {
       pushDir(std);

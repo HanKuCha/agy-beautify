@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agy-dsh-subagent": {
+      "command": "agy-node",
+      "type": "stdio",
+      "args": [
+        "mcp/dsh_mcp_server.mjs"
+      ]
+    }
+  }
+}

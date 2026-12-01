@@ -40,6 +40,41 @@ export function createSidebarHtml() {
       --agy-warn: #d97706;
       --agy-err: #dc2626;
     }
+    html[data-ui-skin="cyberpunk"] {
+      --agy-bg: #05060c;
+      --agy-card: #0c0e1c;
+      --agy-card-alt: rgba(0, 245, 255, 0.08);
+      --agy-border: rgba(0, 245, 255, 0.28);
+      --agy-text: #eef6ff;
+      --agy-text-sub: #d7c7ff;
+      --agy-text-muted: #8ea6c8;
+      --agy-accent: #d946ef;
+      --agy-accent-text: #ffffff;
+      --agy-input-bg: #070914;
+      --agy-ok: #4ade80;
+      --agy-warn: #facc15;
+      --agy-err: #ff3366;
+    }
+    html[data-ui-skin="cyberpunk"] .card,
+    html[data-ui-skin="cyberpunk"] .preset-card,
+    html[data-ui-skin="cyberpunk"] .btn { border-radius: 6px; }
+    html[data-ui-skin="organic-biophilic"] {
+      --agy-bg: #f5f1e8;
+      --agy-card: #fcf9f2;
+      --agy-card-alt: #ebe3d2;
+      --agy-border: #d8ceba;
+      --agy-text: #2c3623;
+      --agy-text-sub: #465339;
+      --agy-text-muted: #5d6b4d;
+      --agy-accent: #5d6b4d;
+      --agy-accent-text: #faf8f2;
+      --agy-input-bg: #ffffff;
+      --agy-ok: #3e6b3a;
+      --agy-warn: #a66c1f;
+      --agy-err: #b54534;
+    }
+    html[data-ui-skin="organic-biophilic"] .card { border-radius: 18px; }
+    html[data-ui-skin="organic-biophilic"] .preset-card { border-radius: 14px; }
     * { box-sizing: border-box; }
     html, body {
       margin: 0 !important;
@@ -51,11 +86,30 @@ export function createSidebarHtml() {
     .app {
       min-height: 100vh;
       padding: 13px;
-      font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      font-family: var(--agy-font-body, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
       background: var(--agy-bg);
       color: var(--agy-text);
       font-size: 12.5px;
       line-height: 1.45;
+    }
+    .app button, .app input, .app select, .app textarea {
+      font-family: inherit;
+    }
+    .brand-title, .card h3 {
+      font-family: var(--agy-font-display, var(--agy-font-body, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif));
+    }
+    .font-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .font-pill {
+      border: 1.5px solid var(--agy-border); background: var(--agy-card-alt); color: var(--agy-text);
+      border-radius: 10px; padding: 7px 6px; text-align: center; cursor: pointer;
+      font-size: 11.5px; font-weight: 600; transition: all .14s ease;
+      display: flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap;
+    }
+    .font-pill:hover { border-color: rgba(99,102,241,0.58); transform: translateY(-1px); }
+    .font-pill.active {
+      border-color: var(--agy-accent);
+      background: linear-gradient(135deg, rgba(37,99,235,0.22), rgba(124,58,237,0.24));
+      color: var(--agy-text);
     }
     .header {
       display: flex;
@@ -82,21 +136,66 @@ export function createSidebarHtml() {
     .badge.warn { color: var(--agy-warn); border-color: rgba(251,191,36,0.45); }
     .badge.err { color: var(--agy-err); border-color: rgba(248,113,113,0.45); }
     .tabs {
-      display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px;
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px;
       margin-bottom: 12px; padding: 4px; border-radius: 12px;
       background: var(--agy-card); border: 1px solid var(--agy-border);
     }
     .tab {
       border: 0; background: transparent; color: var(--agy-text-sub);
       padding: 7px 2px; border-radius: 9px; cursor: pointer;
-      font-size: 11.5px; font-weight: 600; transition: all .14s ease;
-      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      font-size: 11px; font-weight: 600; transition: all .14s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap;
     }
     .tab-dot {
       display: none; background: #ef4444; color: #fff;
       font-size: 9.5px; font-weight: 800; padding: 0 4.5px; border-radius: 999px; line-height: 1.35;
     }
     .tab-dot.show { display: inline-block; }
+    .tab-dot.ok { background: #10b981; }
+    .dsh-meta-box {
+      padding: 8px 10px; border-radius: 10px; background: var(--agy-card-alt);
+      border: 1px solid var(--agy-border); font-size: 11px; color: var(--agy-text-sub); line-height: 1.55;
+    }
+    .dsh-job {
+      padding: 9px 10px; border-radius: 11px; margin-bottom: 8px;
+      border: 1px solid var(--agy-border); background: var(--agy-card-alt);
+    }
+    .dsh-job.running { border-color: rgba(56,189,248,0.62); box-shadow: 0 0 0 1px rgba(56,189,248,0.18); }
+    .dsh-job.error { border-color: rgba(248,113,113,0.52); }
+    .dsh-job.completed { border-color: rgba(74,222,128,0.38); }
+    .dsh-job-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 700; font-size: 11.5px; }
+    .dsh-job-sub { font-size: 10.5px; color: var(--agy-text-muted); margin-top: 3px; word-break: break-word; }
+    .dsh-log-box {
+      margin-top: 6px; padding: 6px 8px; border-radius: 8px;
+      background: var(--agy-input-bg); border: 1px solid var(--agy-border);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10.5px;
+      max-height: 150px; overflow-y: auto; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+    }
+    .dsh-ev { margin-bottom: 3px; }
+    .dsh-ev-kind { font-weight: 700; color: var(--agy-accent); margin-right: 4px; }
+    .dsh-ev-err { color: var(--agy-err); }
+    .dsh-final {
+      margin-top: 6px; padding: 7px 9px; border-radius: 8px;
+      background: var(--agy-card); border: 1px solid var(--agy-border);
+      font-size: 11px; color: var(--agy-text); max-height: 160px; overflow-y: auto;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+    }
+    .dsh-select {
+      width: 100%; border: 1px solid var(--agy-border); background: var(--agy-input-bg);
+      color: var(--agy-text); border-radius: 9px; padding: 7px 9px; font-size: 11.5px;
+      outline: none;
+    }
+    .dsh-select:focus { border-color: var(--agy-accent); }
+    .dsh-role-row {
+      display: grid; grid-template-columns: 96px 1fr; gap: 6px; align-items: center;
+      margin-bottom: 6px;
+    }
+    .dsh-breaker {
+      display: none; padding: 8px 10px; border-radius: 10px; margin-top: 8px;
+      background: rgba(239,68,68,0.12); border: 1px solid rgba(248,113,113,0.48);
+      font-size: 11px; color: var(--agy-text); line-height: 1.45;
+    }
+    .dsh-breaker.show { display: block; }
     .mod-item {
       display: flex; align-items: flex-start; gap: 8px;
       padding: 8px 9px; border-radius: 10px;
@@ -310,6 +409,33 @@ export function createSidebarHtml() {
     .hist-name { font-size: 12px; color: var(--agy-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .hist-dir { font-size: 10.5px; color: var(--agy-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .muted { color: var(--agy-text-muted); font-weight: 500; }
+    .attr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 8px; }
+    .attr-box {
+      padding: 8px 9px; border-radius: 10px; background: var(--agy-card-alt);
+      border: 1px solid var(--agy-border); font-size: 11px; line-height: 1.45;
+    }
+    .attr-box.main { border-color: rgba(99,102,241,0.42); }
+    .attr-box.dsh { border-color: rgba(52,211,153,0.42); }
+    .attr-title { font-weight: 700; font-size: 11.5px; color: var(--agy-text); margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+    .attr-num { font-size: 14px; font-weight: 700; color: var(--agy-text); }
+    .attr-sub { font-size: 10.2px; color: var(--agy-text-sub); margin-top: 2px; }
+    .attr-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+    .attr-chip {
+      font-size: 10px; padding: 1.5px 6px; border-radius: 999px;
+      background: rgba(148,163,184,0.14); color: var(--agy-text-sub); border: 1px solid var(--agy-border);
+    }
+    .attr-bar-wrap { height: 7px; border-radius: 999px; overflow: hidden; display: flex; background: rgba(148,163,184,0.2); margin: 6px 0 4px; }
+    .attr-bar-main { background: linear-gradient(90deg, #6366f1, #8b5cf6); height: 100%; transition: width .2s; }
+    .attr-bar-dsh { background: linear-gradient(90deg, #10b981, #34d399); height: 100%; transition: width .2s; }
+    .attr-tl { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+    .attr-item {
+      padding: 6px 8px; border-radius: 8px; background: var(--agy-card-alt);
+      border-left: 3px solid #6366f1; font-size: 10.8px; line-height: 1.4;
+    }
+    .attr-item.actor-dsh { border-left-color: #10b981; background: rgba(16,185,129,0.08); }
+    .attr-item.actor-user { border-left-color: #38bdf8; background: rgba(56,189,248,0.08); }
+    .attr-item-h { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; color: var(--agy-text); }
+    .attr-item-d { font-size: 10.2px; color: var(--agy-text-sub); margin-top: 2px; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -330,7 +456,7 @@ export function createSidebarHtml() {
 
     <div id="cdpRepairBanner" class="mod-off-banner" style="flex-direction:column;align-items:stretch;gap:7px;border-color:rgba(248,113,113,0.48);background:rgba(239,68,68,0.10);">
       <div style="font-weight:700;color:var(--agy-text);">⚠️ 未检测到 Antigravity 调试端口（汉化 / 美化 / 仪表盘暂未挂载）</div>
-      <div class="sub-txt" style="line-height:1.5;">常见原因：通过未带 <code>--remote-debugging-port=0</code> 的普通快捷方式启动（例如点过免 TUN 彻底还原后）。点击下方按钮仅补回标准调试参数并重启，<b>不开免 TUN、零改程序文件</b>。</div>
+      <div id="cdpRepairHint" class="sub-txt" style="line-height:1.5;">常见原因：通过未带 <code>--remote-debugging-port=0</code> 的普通快捷方式启动（例如点过免 TUN 彻底还原后）。点击下方按钮仅补回标准调试参数并重启，<b>不开免 TUN、零改程序文件</b>。</div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <button id="btnRepairCdpRestart" type="button" class="btn primary">🔧 一键修复调试端口并重启</button>
         <button id="btnRepairCdpOnly" type="button" class="btn">仅修复快捷方式（下次生效）</button>
@@ -339,11 +465,12 @@ export function createSidebarHtml() {
     </div>
 
     <div class="tabs">
-      <button type="button" class="tab active" data-tab="wallpaper">外观壁纸</button>
-      <button type="button" class="tab" data-tab="modules">模块冲突<span id="tabConflictDot" class="tab-dot"></span></button>
-      <button type="button" class="tab" data-tab="dashboard">用量仪表</button>
-      <button type="button" class="tab" data-tab="ui">代理功能</button>
-      <button type="button" class="tab" data-tab="reveal">右键定位</button>
+      <button type="button" class="tab active" data-tab="wallpaper">外观</button>
+      <button type="button" class="tab" data-tab="modules">模块<span id="tabConflictDot" class="tab-dot"></span></button>
+      <button type="button" class="tab" data-tab="dashboard">仪表</button>
+      <button type="button" class="tab" data-tab="ui">代理</button>
+      <button type="button" class="tab" data-tab="subagent">子代理<span id="tabSubagentDot" class="tab-dot ok"></span></button>
+      <button type="button" class="tab" data-tab="reveal">文件</button>
     </div>
 
     <!-- Tab 1: Humanized Appearance, Liquid Glass & Wallpapers -->
@@ -378,6 +505,19 @@ export function createSidebarHtml() {
       <div class="card">
         <h3>一键氛围预设（免调参）</h3>
         <div id="presetGrid" class="preset-grid"></div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>主题字体（中英文同步适配）</span>
+          <span id="fontActiveBadge" class="badge">跟随主题</span>
+        </h3>
+        <div id="fontGrid" class="font-grid"></div>
+        <div id="fontDescText" class="sub-txt" style="margin-top:7px;line-height:1.45;"></div>
+        <div id="customFontRow" class="row-actions" style="display:none;margin-top:8px;">
+          <input id="customFontInput" type="text" placeholder="输入本机字体名，如 霞鹜文楷、Maple Mono、PingFang SC" />
+          <button id="btnApplyCustomFont" type="button" class="btn primary">应用</button>
+        </div>
       </div>
 
       <div class="card">
@@ -482,8 +622,8 @@ export function createSidebarHtml() {
 
       <div class="card">
         <h3>
-          <span>🧩 全功能模块化 DIY（12 项独立开关）</span>
-          <span id="modEnabledCount" class="muted">12 / 12</span>
+          <span>🧩 全功能模块化 DIY（13 项独立开关）</span>
+          <span id="modEnabledCount" class="muted">12 / 13</span>
         </h3>
         <div class="sub-txt" style="margin-bottom:8px;">只勾选你需要的功能；取消勾选后对应模块会立即停止注入与事件监听，与其他插件和平共存。</div>
         <div class="filter-pills" id="modProfileBtns">
@@ -719,6 +859,232 @@ export function createSidebarHtml() {
             <div class="toggle-sub">发现 Release 新版时在底栏浮窗与监控台顶部轻提示</div>
           </div>
           <input type="checkbox" data-setting="autoCheckUpdate" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4B: External CLI Subagent Control Panel (DeepSeek Harness CLI) -->
+    <section id="tab-subagent" class="panel">
+      <div class="card">
+        <h3>
+          <span>🤖 外部 CLI 子代理编排</span>
+          <span id="dshStatusBadge" class="badge">未开启</span>
+        </h3>
+        <div class="sub-txt" style="line-height:1.5;">
+          让 Antigravity 主模型（如 Gemini 4 Neon）负责任务规划与验收，把高耗时的代码调研、排错、批量编码通过本地 <b>DeepSeek Harness CLI (dsh)</b> 派发给外部子代理执行，大幅节省主模型 Token。
+        </div>
+        <div id="dshConvBindBox" class="dsh-meta-box" style="margin-top:8px;">正在检测当前活跃会话...</div>
+
+        <div class="toggle-row" style="margin-top:8px;">
+          <div>
+            <div class="toggle-title">当前会话允许调度 DeepSeek CLI（会话级硬开关）</div>
+            <div class="toggle-sub">开启 = 主模型获知并可调用 <code>dsh_run</code>；关闭 = Hook 与 MCP 双层硬拦截，仅允许 Antigravity 内置子代理</div>
+          </div>
+          <input id="chkExtSessionEnabled" type="checkbox" />
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">新建会话默认开启（全局模式）</div>
+            <div class="toggle-sub">关闭时需在每个会话按需手动打开；开启后所有新对话自动具备调度 DeepSeek CLI 能力</div>
+          </div>
+          <input id="chkExtGlobalEnabled" type="checkbox" />
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">启用外部子代理模块与对话内「🤖 DSH」附属控制窗</div>
+            <div class="toggle-sub">在输入框底栏旁挂载附属浮窗，切换对话自动跟随当前会话开关与实时执行日志（不弹任何外部窗口）</div>
+          </div>
+          <input id="chkExtModuleEnabled" type="checkbox" />
+        </div>
+
+        <div class="sub-txt" style="margin-top:6px;padding:7px 9px;border-radius:9px;background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.28);line-height:1.5;">
+          💡 <b>生效说明</b>：首次更新带 MCP / Hook 的版本后，请<b>新建一个对话（或重启一次 Antigravity）</b>即可注册 <code>dsh_run</code> 工具与状态 Hook；之后随时拨动开关均<b>实时生效</b>。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🆓 桌面免费模型池 & 子模型指定</span>
+          <span id="dshEnvBadge" class="badge">检测中...</span>
+        </h3>
+        <div id="dshEnvBox" class="dsh-meta-box">正在自动扫描 DeepSeek Harness 桌面版内置 CLI 与已接入的免费模型...</div>
+
+        <div class="row-actions" style="margin-top:8px;flex-wrap:wrap;">
+          <button id="btnExtPing" type="button" class="btn primary">⚡ 测通当前模型</button>
+          <button id="btnExtDetect" type="button" class="btn">↻ 刷新桌面模型</button>
+          <button id="btnExtLaunchDesktop" type="button" class="btn">🔐 打开 DeepSeek Harness</button>
+        </div>
+        <div id="dshPingMsg" class="sub-txt" style="margin-top:6px;"></div>
+
+        <div class="sub-txt" style="margin:10px 0 5px;">筛选模型来源（优先推荐 🟢 0x 免费模型，零 API 费用）</div>
+        <div id="dshModelFilterPills" class="filter-pills">
+          <button type="button" class="f-pill active" data-mfilter="free">🟢 仅 0x 免费</button>
+          <button type="button" class="f-pill" data-mfilter="desktop">🖥 全部桌面模型</button>
+          <button type="button" class="f-pill" data-mfilter="all">📦 含官方账号/API</button>
+        </div>
+
+        <div class="sub-txt" style="margin:6px 0 4px;">默认子代理模型（用户指定）</div>
+        <select id="selExtDefaultModel" class="dsh-select"></select>
+
+        <div class="sub-txt" style="margin:10px 0 5px;">主模型编排模型策略（控制 Gemini 等主模型能否替你切换子模型）</div>
+        <div id="segExtRouting" class="seg">
+          <button type="button" data-route="orchestrator-free">🤖 免费白名单</button>
+          <button type="button" data-route="user-locked">🔒 严格锁定</button>
+          <button type="button" data-route="orchestrator-any">✨ 桌面全开放</button>
+        </div>
+        <div id="dshRoutingDesc" class="sub-txt" style="margin-top:5px;line-height:1.45;"></div>
+
+        <div class="sub-txt" style="margin:10px 0 5px;">🧠 主模型编排倾向（决定哪些子任务优先派给外部子代理）</div>
+        <div id="segExtOrchMode" class="seg">
+          <button type="button" data-omode="balanced">⚖️ 均衡协作</button>
+          <button type="button" data-omode="aggressive">🚀 极限省 Token</button>
+          <button type="button" data-omode="manual">🖐️ 按需辅助</button>
+        </div>
+        <div id="dshOrchModeDesc" class="sub-txt" style="margin-top:5px;line-height:1.45;"></div>
+
+        <div class="toggle-row" style="margin-top:8px;">
+          <div>
+            <div class="toggle-title">♻️ 自动复用热会话（大幅提升 KV 缓存命中率）</div>
+            <div class="toggle-sub">同角色 + 同模型在 15 分钟且 &lt;48K Token 内自动续接会话，实测输入缓存命中可达 80%–95%</div>
+          </div>
+          <input id="chkExtAutoReuse" type="checkbox" checked />
+        </div>
+        <div id="dshWarmSessionsBar" style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;font-size:10.5px;color:var(--agy-text-sub);">
+          <span id="dshWarmSessionsTxt">当前无活跃热会话</span>
+          <button id="btnExtResetSessions" type="button" class="btn" style="padding:2px 7px;font-size:10.5px;">🧹 清空热会话</button>
+        </div>
+
+        <details class="advanced" style="margin-top:8px;">
+          <summary>✍️ 自定义主模型编排规则（注入到主模型指令）</summary>
+          <div class="sub-txt" style="margin:6px 0 5px;line-height:1.45;">可补充你偏好的拆解/分工习惯（如「复杂改动先派 research 读代码再派 coder 改，最后派 tester 补单测」）。</div>
+          <textarea id="txtExtDirective" rows="2" style="width:100%;border:1px solid var(--agy-border);background:var(--agy-card-alt);color:var(--agy-text);border-radius:8px;padding:6px 8px;font-size:11px;font-family:inherit;resize:vertical;outline:none;" placeholder="留空则使用默认黄金编排协议..."></textarea>
+          <div class="row-actions" style="margin-top:6px;">
+            <button id="btnExtSaveDirective" type="button" class="btn primary">保存编排规则</button>
+            <span id="dshDirectiveMsg" class="sub-txt"></span>
+          </div>
+        </details>
+
+        <details class="advanced" style="margin-top:8px;">
+          <summary>🎭 角色专属子模型路由（调研 / 编码 / 排错 / 单测各自指定模型）</summary>
+          <div class="sub-txt" style="margin:6px 0 8px;line-height:1.45;">为不同角色分配最擅长的模型；主模型调用 <code>role_id</code> 或你在下方手动编排选该角色时自动生效。</div>
+          <div id="dshRoleGrid"></div>
+        </details>
+
+        <details class="advanced" style="margin-top:8px;">
+          <summary>高级设置：独立 API Key、手动路径与超时</summary>
+          <div class="sub-txt" style="margin:8px 0 4px;">独立 DeepSeek API Key（可选，仅使用 deepseek-official 付费通道时需要；使用桌面免费模型无需填写）</div>
+          <div class="row-actions">
+            <input id="inpExtApiKey" type="password" placeholder="sk-...（留空清空）" autocomplete="off" />
+            <button id="btnExtSaveKey" type="button" class="btn primary">保存 Key</button>
+            <button id="btnExtClearKey" type="button" class="btn">清除</button>
+          </div>
+          <div id="dshKeyMsg" class="sub-txt" style="margin-top:4px;"></div>
+
+          <div class="sub-txt" style="margin:9px 0 4px;">自定义 dsh CLI 或 DeepSeek Harness 安装路径（留空自动探测）</div>
+          <div class="row-actions">
+            <input id="inpExtDshPath" type="text" placeholder="如 E:\\dsh 或 /usr/local/bin/dsh" />
+            <button id="btnExtSavePath" type="button" class="btn">保存路径</button>
+          </div>
+
+          <div class="slider-row" style="margin-top:8px;">
+            <div class="slider-head"><span>单次任务超时上限（含自动收口预算）</span><span id="valExtTimeout">360 s</span></div>
+            <input id="rngExtTimeout" type="range" min="60" max="600" step="30" value="360" />
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🛡️ 安全权限上限 & 防风控护栏</span>
+          <span id="dshPermBadge" class="badge ok">只读调研</span>
+        </h3>
+        <div id="segExtPerm" class="seg">
+          <button type="button" data-perm="read-only">🔒 只读调研</button>
+          <button type="button" data-perm="workspace-write">📁 工作区可写</button>
+          <button type="button" data-perm="danger-full-access">⚡ 完全自动</button>
+        </div>
+        <div class="slider-row" style="margin-top:9px;">
+          <div class="slider-head"><span>最大并发子代理数（推荐 2 路错峰并发提速）</span><span id="valExtConc">2 路</span></div>
+          <input id="rngExtConc" type="range" min="1" max="3" step="1" value="2" />
+        </div>
+        <div class="slider-row" style="margin-bottom:4px;">
+          <div class="slider-head"><span>自动派发错峰间隔（防瞬间高频突发风控）</span><span id="valExtCool">2 s</span></div>
+          <input id="rngExtCool" type="range" min="0" max="15" step="1" value="2" />
+        </div>
+        <div id="dshBreakerBanner" class="dsh-breaker"></div>
+        <div class="sub-txt" style="margin-top:6px;line-height:1.45;">
+          遇到上游 401/403/429 限流时自动触发 <b>120 秒熔断</b>阻止反复重试；主模型永远无法突破此处权限与并发上限。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>🎛️ 用户编排台 & 实时子代理监控</span>
+          <button id="btnExtClearJobs" type="button" class="btn">清空历史</button>
+        </h3>
+        <div class="stats-grid" style="margin-bottom:8px;">
+          <div class="stat-box"><div class="stat-label">有效任务调度</div><div id="dshStatConvRuns" class="stat-val">0</div></div>
+          <div class="stat-box"><div class="stat-label">外部 Token</div><div id="dshStatTotalTok" class="stat-val">0</div></div>
+          <div class="stat-box" title="行业标准输入缓存命中率 = 缓存读取 / (新输入 + 缓存读取)，不含输出 Token 与连通性 Ping 冷启动"><div class="stat-label">输入缓存命中</div><div id="dshStatCachePct" class="stat-val">0%</div><div id="dshStatCacheSub" style="font-size:9.5px;color:var(--agy-text-sub);margin-top:2px;">不含 Ping</div></div>
+          <div class="stat-box"><div class="stat-label">运行中</div><div id="dshStatRunning" class="stat-val">0</div></div>
+        </div>
+        <div style="padding:8px 9px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);margin-bottom:9px;">
+          <div style="font-size:11px;font-weight:700;margin-bottom:6px;color:var(--agy-text);">🎯 手动指定角色与子模型亲自派发</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
+            <select id="selExtRunRole" class="dsh-select"></select>
+            <select id="selExtRunPerm" class="dsh-select">
+              <option value="">权限：跟随上限</option>
+              <option value="read-only">🔒 本次只读</option>
+              <option value="workspace-write">📁 本次可写</option>
+            </select>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr;gap:6px;margin-bottom:6px;">
+            <select id="selExtRunModel" class="dsh-select"></select>
+          </div>
+          <div id="dshResumeTagRow" style="display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:4px 7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.34);font-size:10.5px;">
+            <span id="dshResumeTagTxt">续接会话：</span>
+            <button id="btnExtClearResume" type="button" class="btn" style="padding:2px 6px;font-size:10px;">改为新建</button>
+          </div>
+          <div class="row-actions">
+            <input id="inpExtQuickTask" type="text" placeholder="输入任务指令直接派发给所选子模型（按回车发送）..." />
+            <button id="btnExtQuickRun" type="button" class="btn primary">🚀 派发</button>
+          </div>
+        </div>
+        <div id="dshJobList" class="sub-txt">暂无执行记录。你可以直接在上方选定子模型派发任务，或开启会话开关让主模型自动编排。</div>
+      </div>
+
+      <div class="card" id="dshAttrCard">
+        <h3>
+          <span>🧭 主模型 vs DSH 协同分工监控</span>
+          <span id="dshTriggerBadge" class="badge">等待记录</span>
+        </h3>
+        <div class="attr-grid">
+          <div class="attr-box main">
+            <div class="attr-title"><span>🧠 主模型直做</span><span id="attrMainModel" class="muted" style="font-size:10px;">-</span></div>
+            <div id="attrMainTok" class="attr-num">0 tok</div>
+            <div id="attrMainSub" class="attr-sub">新输入 0 · 输出 0 · $0.0000</div>
+            <div id="attrMainCats" class="attr-chips"></div>
+          </div>
+          <div class="attr-box dsh">
+            <div class="attr-title"><span>🤖 DSH 子代理</span><span id="attrDshRuns" class="muted" style="font-size:10px;">0 次</span></div>
+            <div id="attrDshTok" class="attr-num">0 tok</div>
+            <div id="attrDshSub" class="attr-sub">主动 0 / 手动 0 · 缓存 --</div>
+            <div id="attrDshCats" class="attr-chips"></div>
+          </div>
+        </div>
+        <div class="attr-bar-wrap" title="紫色为主模型 Token 占比，绿色为 DSH 外部子代理分担 Token 占比">
+          <div id="attrBarMain" class="attr-bar-main" style="width:100%;"></div>
+          <div id="attrBarDsh" class="attr-bar-dsh" style="width:0%;"></div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.3px;color:var(--agy-text-sub);margin-bottom:6px;">
+          <span id="attrSplitTxt">主模型 100% / DSH 分担 0%</span>
+          <button id="btnCopyTaskMonitor" type="button" class="btn" style="padding:2px 7px;font-size:10.5px;">📋 复制分工账单</button>
+        </div>
+        <div style="font-size:11px;font-weight:700;color:var(--agy-text);margin-top:4px;">📋 分工明细轨迹（区分主模型直做 vs 委派子代理）</div>
+        <div id="dshAttrTimeline" class="attr-tl">
+          <div class="sub-txt">当前会话尚无工具/子代理操作记录。</div>
         </div>
       </div>
     </section>

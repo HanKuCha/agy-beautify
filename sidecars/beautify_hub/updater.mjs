@@ -13,8 +13,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { inflateRawSync } from 'node:zlib';
 import { readOsSystemProxy } from './proxy_bridge.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -32,7 +33,7 @@ async function buildCurlProxyArgs() {
 export const DEFAULT_REPO_OWNER = 'hongyanmo';
 export const DEFAULT_REPO_NAME = 'agy-beautify';
 const MAX_ZIP_BYTES = 25 * 1024 * 1024;
-const PAYLOAD_ITEMS = ['plugin.json', 'README.md', 'README_EN.md', 'LICENSE', 'assets', 'skills', 'sidecars'];
+const PAYLOAD_ITEMS = ['plugin.json', 'hooks.json', 'hooks', 'mcp_config.json', 'mcp', 'README.md', 'README_EN.md', 'LICENSE', 'assets', 'skills', 'sidecars'];
 
 export function normalizeVersion(raw) {
   return String(raw || '')
@@ -230,33 +231,106 @@ async function downloadFileWithProxyFallback(url, destPath, timeoutMs = 45_000) 
       return destPath;
     }
     const proxyArgs = await buildCurlProxyArgs();
-    await execFileAsync(
-      'curl',
-      ['-fsSL', '--max-time', '45', ...proxyArgs, '-H', 'User-Agent: agy-beautify-updater', '-o', destPath, url],
-      { timeout: timeoutMs + 5000 },
-    );
-    return destPath;
+    try {
+      await execFileAsync(
+        'curl',
+        ['-fsSL', '--max-time', '45', ...proxyArgs, '-H', 'User-Agent: agy-beautify-updater', '-o', destPath, url],
+        { timeout: timeoutMs + 5000 },
+      );
+      return destPath;
+    } catch (curlErr) {
+      const proxyUrl = proxyArgs.length === 2 ? proxyArgs[1] : '';
+      const wgetEnv = proxyUrl ? { ...process.env, http_proxy: proxyUrl, https_proxy: proxyUrl } : process.env;
+      try {
+        await execFileAsync(
+          'wget',
+          ['-q', '--timeout=45', '--user-agent=agy-beautify-updater', '-O', destPath, url],
+          { env: wgetEnv, timeout: timeoutMs + 5000 },
+        );
+        return destPath;
+      } catch {
+        throw curlErr;
+      }
+    }
+  }
+}
+
+export function extractZipPureNode(zipPath, destDir) {
+  const buf = readFileSync(zipPath);
+  if (buf.length < 22) throw new Error('无效的 ZIP 文件');
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdPos = -1;
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) throw new Error('ZIP 文件缺少目录尾 (EOCD)');
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const cdSize = buf.readUInt32LE(eocdPos + 12);
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+  const rootDest = resolve(destDir);
+  mkdirSync(rootDest, { recursive: true });
+
+  let pos = cdOffset;
+  const cdEnd = Math.min(buf.length, cdOffset + cdSize);
+  for (let n = 0; n < totalEntries && pos + 46 <= cdEnd; n++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOff = buf.readUInt32LE(pos + 42);
+    const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (!rawName || rawName.startsWith('/') || rawName.includes('\0')) continue;
+    const targetPath = resolve(rootDest, rawName);
+    if (targetPath !== rootDest && !targetPath.startsWith(rootDest + '/') && !targetPath.startsWith(rootDest + '\\')) {
+      throw new Error(`拒绝解压非法路径条目: ${rawName}`);
+    }
+    if (rawName.endsWith('/')) {
+      mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+    if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const compBuf = buf.subarray(dataStart, dataStart + compSize);
+    let outBuf;
+    if (method === 0) outBuf = compBuf;
+    else if (method === 8) outBuf = inflateRawSync(compBuf);
+    else throw new Error(`不支持的 ZIP 压缩方式: ${method}`);
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, outBuf);
   }
 }
 
 export async function extractZipArchive(zipPath, destDir) {
   mkdirSync(destDir, { recursive: true });
   if (process.platform === 'win32') {
-    await execFileAsync(
-      'powershell',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        '$ProgressPreference="SilentlyContinue"; Expand-Archive -LiteralPath $env:AGY_ZIP -DestinationPath $env:AGY_DEST -Force',
-      ],
-      {
-        env: { ...process.env, AGY_ZIP: zipPath, AGY_DEST: destDir },
-        timeout: 30_000,
-        windowsHide: true,
-      },
-    );
-    return;
+    try {
+      await execFileAsync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '$ProgressPreference="SilentlyContinue"; Expand-Archive -LiteralPath $env:AGY_ZIP -DestinationPath $env:AGY_DEST -Force',
+        ],
+        {
+          env: { ...process.env, AGY_ZIP: zipPath, AGY_DEST: destDir },
+          timeout: 30_000,
+          windowsHide: true,
+        },
+      );
+      return;
+    } catch {
+      extractZipPureNode(zipPath, destDir);
+      return;
+    }
   }
   const attempts = process.platform === 'darwin'
     ? [
@@ -278,7 +352,13 @@ export async function extractZipArchive(zipPath, destDir) {
       lastErr = err;
     }
   }
-  throw lastErr || new Error('无法解压 ZIP 更新包，请确认系统安装了 unzip 或 python3');
+  // Zero-dependency pure-Node fallback for minimal Linux distros without unzip/bsdtar/python3
+  try {
+    extractZipPureNode(zipPath, destDir);
+    return;
+  } catch (nodeErr) {
+    throw lastErr || nodeErr || new Error('无法解压 ZIP 更新包');
+  }
 }
 
 function locateExtractedPluginRoot(extractDir) {

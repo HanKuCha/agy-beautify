@@ -1,12 +1,13 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "2.0.1",
-  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.0.1): 12 independent DIY modules with 3-step Welcome Wizard, dual-layer Plugin Conflict Detection (static + DLL/DYLD/LD_PRELOAD + live DOM probe), Official Antigravity Version Status with Safe Mode & one-click uninstall, full-pane Token & USD Monitor with Per-Request Call Logs (time, cost, tok/s, TTFT), Live Chain-of-Thought heartbeat card, zero-VBS cross-platform No-TUN & CLI proxy (Windows/macOS/Linux) with native Cloud Conversations passthrough, side-panel Office preview (Word/Excel/PPT/CSV), Liquid Glass/Light/Dark Quick Studio, subagent-safe auto-compact (/compact), Gemini Starlight effort slider, Chinese UI localization, right-click reveal file, and one-click GitHub Release self-update.",
+  "version": "2.1.0",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.1.0): 13 independent DIY modules including Embedded DeepSeek Harness CLI External Subagent Orchestrator (Desktop free models, proactive 4-scenario delegation, async 2-way fan-out, 140s safe sync return, anti-false-positive verification & live main-vs-DSH attribution monitor), 6 curated atmosphere presets (Cyberpunk Neon Night City HD wallpaper + Organic Biophilic) with auto-matched font packs, pure decode speed & TTFT telemetry fix (#8), Linux hardening (loopbackFetch proxy bypass, /proc CDP discovery, AppImage/Flatpak, pure-Node ZIP), dual-layer Plugin Conflict Detection, Official Version Status, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/agy-beautify 打开 AGY Beautify 模块 DIY 与美化控制台",
+    "/agy-beautify 配置外部 DeepSeek Harness CLI 子代理并查看分工监控",
     "/agy-beautify 查看监控台的调用明细、首字速度与美元统计",
-    "/agy-beautify 扫描插件冲突或切换液态玻璃壁纸"
+    "/agy-beautify 切换赛博霓虹夜城壁纸或扫描插件冲突"
   ]
 }

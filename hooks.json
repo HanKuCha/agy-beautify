@@ -1,0 +1,23 @@
+{
+  "agy-beautify-ext-subagent": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agy-node hooks/ext_subagent_hook.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*(dsh_(run|stop)|call_mcp_tool).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agy-node hooks/ext_subagent_hook.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
