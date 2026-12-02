@@ -3123,6 +3123,22 @@ function pageInstallBeautifyRuntime(
     invokeSidecar({ action: 'refreshTelemetry' });
     setTimeout(() => { if (!disposed) invokeSidecar({ action: 'refreshTelemetry' }); }, 1200);
 
+    // 2b. Proactive IM Remote Bridge notification when turn finishes (Feishu / WeCom / Webhook)
+    if (settings.imBridgeEnabled && settings.imNotifyOnDone !== false) {
+      const doneConvId = api.readConversationId() || '';
+      setTimeout(() => {
+        if (disposed) return;
+        const snap = readRemoteSnapshot();
+        if (snap.busy) return;
+        invokeSidecar({
+          action: 'imNotifyTurnFinished',
+          convId: doneConvId || snap.convId,
+          convTitle: snap.title || '',
+          replyExcerpt: snap.lastReplyExcerpt,
+        });
+      }, 1500);
+    }
+
     if (settings.contextCompactEnabled === false || !settings.autoCompactEnabled) return;
 
     invokeSidecar({ action: 'refreshDashboard' });
@@ -4230,7 +4246,7 @@ function pageInstallBeautifyRuntime(
     return telemetry?.extSubagent?.conversationId || '';
   };
 
-  const insertTextToMainComposer = text => {
+  const insertTextToMainComposer = (text, toastMsg = '✓ 已填入当前对话框，按回车即可发送') => {
     const clean = String(text || '').trim();
     if (!clean) return false;
     const ib = document.querySelector('[data-testid="agent-input-box"]');
@@ -4243,7 +4259,7 @@ function pageInstallBeautifyRuntime(
     try {
       editor.focus();
       document.execCommand('insertText', false, clean);
-      showToast('✓ 已将外部子代理结论填入当前对话框，按回车即可交给主模型验收');
+      if (toastMsg) showToast(toastMsg);
       return true;
     } catch {
       try { navigator.clipboard?.writeText(clean); } catch {}
@@ -4251,6 +4267,265 @@ function pageInstallBeautifyRuntime(
       return false;
     }
   };
+
+  // ---------------- Module 14: Remote Control & Approval Helpers (Feishu / WeCom) ----------------
+  const findMainComposerBox = () => {
+    const nonMain = '[data-side-panel-composer], [data-testid="side-question-tab-content"], [data-testid="subagent-tab-composer"], [data-testid="voice-dock-composer"]';
+    for (const ib of document.querySelectorAll('[data-testid="agent-input-box"]')) {
+      if (ib.closest(nonMain)) continue;
+      const r = ib.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return ib;
+    }
+    return document.querySelector('[data-testid="agent-input-box"]');
+  };
+
+  const readCurrentConvTitle = () => {
+    const raw = String(document.title || '').replace(/\s*[-–—]\s*Antigravity\s*$/i, '').trim();
+    if (!raw || /^Antigravity$/i.test(raw)) return { title: '', workspaceHint: '' };
+    const sepIdx = raw.lastIndexOf(' - ');
+    if (sepIdx > 0) {
+      const left = raw.slice(0, sepIdx).trim();
+      const right = raw.slice(sepIdx + 3).trim();
+      const ws = /^Outside of Project$/i.test(right) ? '全局对话' : right;
+      return { title: left, workspaceHint: ws };
+    }
+    return { title: raw, workspaceHint: '' };
+  };
+
+  const readSidebarConversations = () => {
+    const out = [];
+    const seen = new Set();
+    for (const row of document.querySelectorAll('[data-testid="conversation-row-sidebar"]')) {
+      const a = row.querySelector('a[href*="/c/"]');
+      const href = a?.getAttribute('href') || '';
+      const m = href.match(/\/c\/([0-9a-f-]{36})/i);
+      const id = m?.[1] || row.getAttribute('data-conversation-id') || '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const rawLines = String(row.innerText || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const title = rawLines[0] || '';
+      out.push({ id, title, href: href || `/c/${id}` });
+      if (out.length >= 20) break;
+    }
+    return out;
+  };
+
+  const extractCleanLastReply = () => {
+    const responses = [...document.querySelectorAll('[data-testid="agent-response"]')];
+    const lastResp = responses.length ? responses[responses.length - 1] : null;
+    if (!lastResp) {
+      const planners = [...document.querySelectorAll('[data-testid="planner-response-text"]')];
+      const lp = planners.length ? planners[planners.length - 1] : null;
+      return (lp?.innerText || lp?.textContent || '').trim().slice(0, 1800);
+    }
+    const planners = [...lastResp.querySelectorAll('[data-testid="planner-response-text"]')];
+    if (planners.length) {
+      const txt = planners
+        .map(el => (el.innerText || el.textContent || '').trim())
+        .filter(Boolean)
+        .join('\n\n')
+        .trim();
+      if (txt) return txt.slice(0, 1800);
+    }
+    return (lastResp.innerText || lastResp.textContent || '')
+      .replace(/^\s*(?:Agent\s+said|Agent\s+回复)\s*[:：]?\s*/i, '')
+      .trim()
+      .slice(0, 1800);
+  };
+
+  const findPendingApprovalButton = () => {
+    const scope = document.querySelector('[data-testid="conversation-view"]') || document.body;
+    const btns = [...scope.querySelectorAll('button')].filter(b => {
+      if (b.disabled || b.closest('#agy-beautify-dsh-drawer-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay')) return false;
+      const r = b.getBoundingClientRect();
+      if (r.width < 28 || r.height < 18 || r.top < 50 || r.bottom > window.innerHeight - 60) return false;
+      const txt = (b.textContent || '').trim();
+      return /^(Allow|Approve|Accept|Proceed|Confirm|Run|Yes|允许|同意|批准|继续|确认|运行|放行|执行)(\b|\s|$)/i.test(txt) && txt.length <= 28;
+    });
+    return btns.length ? btns[btns.length - 1] : null;
+  };
+
+  let wasApprovalVisible = false;
+  const checkImApprovalTick = () => {
+    if (disposed || !settings.imBridgeEnabled || settings.imNotifyOnApproval === false) {
+      wasApprovalVisible = false;
+      return;
+    }
+    const btn = findPendingApprovalButton();
+    const hasNow = Boolean(btn);
+    if (hasNow && !wasApprovalVisible) {
+      const label = (btn.textContent || '').trim();
+      const card = btn.closest('[data-testid], section, article, div');
+      const hint = (card?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+      const tInfo = readCurrentConvTitle();
+      invokeSidecar({
+        action: 'imNotifyApprovalPending',
+        convId: api.readConversationId() || '',
+        convTitle: tInfo.title || '',
+        label,
+        promptHint: hint,
+      });
+    }
+    wasApprovalVisible = hasNow;
+  };
+
+  const remoteSendPrompt = async (text, { submit = true } = {}) => {
+    const clean = String(text || '').trim();
+    if (!clean) return { ok: false, error: '消息内容为空' };
+    const ib = findMainComposerBox();
+    const editor = ib?.querySelector('[contenteditable="true"]');
+    if (!editor) return { ok: false, error: '未找到活跃的 Antigravity 对话输入框' };
+    try {
+      editor.focus();
+      document.execCommand('insertText', false, clean);
+      const tInfo = readCurrentConvTitle();
+      if (!submit) {
+        showToast('✓ 已填入编排配方，补充你的需求后回车即可执行');
+        return { ok: true, submitted: false, convId: api.readConversationId() || '', title: tInfo.title, workspaceHint: tInfo.workspaceHint };
+      }
+      await new Promise(r => setTimeout(r, 150));
+      const sendBtn = ib.querySelector('button[data-testid="send-button"], button[aria-label*="Send" i], button[aria-label*="发送"]');
+      if (sendBtn && !sendBtn.disabled) {
+        sendBtn.click();
+      } else {
+        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      }
+      showToast('📱 已收到远程消息并投递到当前对话');
+      return { ok: true, submitted: true, convId: api.readConversationId() || '', title: tInfo.title, workspaceHint: tInfo.workspaceHint };
+    } catch (err) {
+      return { ok: false, error: err?.message || '写入输入框失败' };
+    }
+  };
+
+  const remoteSwitchConversation = async targetConvId => {
+    const cid = String(targetConvId || '').trim();
+    if (!/^[0-9a-zA-Z_-]{6,80}$/.test(cid)) return { ok: false, error: '无效的对话 ID' };
+    const cur = api.readConversationId() || '';
+    if (cur === cid) {
+      const tInfo = readCurrentConvTitle();
+      return { ok: true, already: true, convId: cur, title: tInfo.title, workspaceHint: tInfo.workspaceHint };
+    }
+    const selector = `a[href="/c/${cid}"], a[href^="/c/${cid}?"]`;
+    const link = document.querySelector(selector);
+    if (link) {
+      link.click();
+    } else {
+      const keepSearch = location.search || '';
+      location.assign(`/c/${encodeURIComponent(cid)}${keepSearch}`);
+      return { ok: true, navigating: true, convId: cid, title: '', workspaceHint: '' };
+    }
+    const deadline = Date.now() + 2600;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 140));
+      if (api.readConversationId() === cid && findMainComposerBox()) break;
+    }
+    const tInfo = readCurrentConvTitle();
+    showToast(`📱 已远程切换对话：${tInfo.title || cid.slice(0, 8)}`);
+    return { ok: true, convId: api.readConversationId() || cid, title: tInfo.title, workspaceHint: tInfo.workspaceHint };
+  };
+
+  const remoteNewConversation = async (initialPrompt = '') => {
+    const prevId = api.readConversationId() || '';
+    const newBtn = document.querySelector('[data-testid="new-conversation-button"], a[href="/"]');
+    if (newBtn) {
+      newBtn.click();
+    } else {
+      location.assign(`/${location.search || ''}`);
+      return { ok: true, navigating: true, submitted: false, convId: '', title: '新对话' };
+    }
+    const deadline = Date.now() + 2400;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 150));
+      const nowId = api.readConversationId() || '';
+      if (nowId !== prevId && findMainComposerBox()) break;
+    }
+    const cleanPrompt = String(initialPrompt || '').trim();
+    if (cleanPrompt) {
+      await new Promise(r => setTimeout(r, 180));
+      const sent = await remoteSendPrompt(cleanPrompt, { submit: true });
+      if (!sent?.ok) return { ok: false, error: sent?.error || '新建对话后投递首条指令失败' };
+      await new Promise(r => setTimeout(r, 450));
+      const tInfo = readCurrentConvTitle();
+      return {
+        ok: true,
+        submitted: true,
+        convId: api.readConversationId() || sent.convId || '',
+        title: tInfo.title || sent.title || '新对话',
+        workspaceHint: tInfo.workspaceHint || sent.workspaceHint || '',
+      };
+    }
+    const tInfo = readCurrentConvTitle();
+    showToast('📱 已远程新建空白对话');
+    return { ok: true, submitted: false, convId: api.readConversationId() || '', title: tInfo.title || '新对话', workspaceHint: tInfo.workspaceHint };
+  };
+
+  const remoteTriggerAction = async kind => {
+    if (kind === 'compact') {
+      const ok = await triggerCompactContext({ auto: false });
+      return { ok, error: ok ? '' : '当前无法触发 /compact（可能正在回复或存在草稿）' };
+    }
+    if (kind === 'cancel') {
+      const btn = document.querySelector('button[data-testid="input-cancel-button"]');
+      if (!btn || btn.disabled) return { ok: false, error: '当前没有正在运行的可中止任务' };
+      btn.click();
+      showToast('📱 已响应远程中止指令');
+      return { ok: true };
+    }
+    if (kind === 'approve') {
+      const btn = findPendingApprovalButton();
+      if (!btn) return { ok: false, error: '当前页面未检测到待审批按钮' };
+      const label = (btn.textContent || '').trim();
+      btn.click();
+      showToast(`📱 已远程点击审批：${label}`);
+      return { ok: true, label };
+    }
+    return { ok: false, error: `未知动作: ${kind}` };
+  };
+
+  const readRemoteSnapshot = () => {
+    const ctrl = readComposerControl();
+    const busy = isControlBusy(ctrl);
+    const approvalBtn = findPendingApprovalButton();
+    const lastReplyExcerpt = extractCleanLastReply();
+    const modelBtn = document.querySelector('[data-testid="model-selector-trigger"]');
+    const tInfo = readCurrentConvTitle();
+    return {
+      convId: api.readConversationId() || '',
+      title: tInfo.title,
+      workspaceHint: tInfo.workspaceHint,
+      hasFocus: document.hasFocus(),
+      busy,
+      waitingApproval: Boolean(approvalBtn),
+      approvalLabel: approvalBtn ? (approvalBtn.textContent || '').trim() : '',
+      modelName: (modelBtn?.textContent || '').trim(),
+      lastReplyExcerpt,
+      sidebarConversations: readSidebarConversations(),
+    };
+  };
+
+  const DSH_RECIPES = [
+    {
+      id: 'research',
+      label: '🔍 双路源码调研',
+      perm: 'read-only',
+      orch: 'balanced',
+      prompt: '【我的需求】：\n\n（编排提示：请将相关文件分成 2 组，用 dsh_run(async=true, role="research") 并行做只读调研，要求子代理只返回精简表格与带行号的证据摘录；你仅对最终报告列出的关键结论各做 1 次小范围代码抽查后汇总输出。）',
+    },
+    {
+      id: 'code-test',
+      label: '🛠️ 编码+单测并行',
+      perm: 'workspace-write',
+      orch: 'balanced',
+      prompt: '【我的需求】：\n\n（编排提示：请你先定好目录结构与导出接口契约，再用 dsh_run(async=true) 并行派发 2 个子代理：1) coder 直接落盘编写核心业务模块且只返回 <2000 字摘要；2) tester 按同一契约落盘编写单元测试。两路完成后由你用 dsh_status 回收并亲自运行测试验收。）',
+    },
+    {
+      id: 'debug',
+      label: '🐛 根因排查',
+      perm: 'read-only',
+      orch: 'balanced',
+      prompt: '【报错/问题现象】：\n\n（编排提示：请派发 dsh_run(async=true, role="debugger") 在只读模式下追踪相关模块与调用链，定位根因与涉及行号后回传精简结论，再由你核验并给出精准修复方案。）',
+    },
+  ];
 
   const closeDshDrawer = () => {
     if (!dshDrawerHost) return;
@@ -4358,27 +4633,20 @@ function pageInstallBeautifyRuntime(
     const convHitLabel = (cs.promptTokens || 0) > 0 ? ` · 输入缓存 ${cs.cacheHitPct || 0}%` : '';
     const curKey = ext.dshModelKey || '';
     const allModels = Array.isArray(cat.models) ? cat.models : [];
-    const filteredModels = allModels.filter(m => {
-      if (dshDrawerModelFilter === 'free') return (m.free && !m.isPaidOfficial) || m.key === curKey;
-      if (dshDrawerModelFilter === 'desktop') return !m.isPaidOfficial || m.key === curKey;
-      return true;
+    const sortedModels = [...allModels].sort((a, b) => {
+      const score = m => (m.free && !m.isPaidOfficial ? 0 : !m.isPaidOfficial ? 1 : 2);
+      return score(a) - score(b);
     });
-    const modelOptsHtml = filteredModels.map(m => {
+    const modelOptsHtml = sortedModels.map(m => {
       const tag = m.free && !m.isPaidOfficial
-        ? '🟢 [0x 免费] '
+        ? '🟢 免费 · '
         : m.isPaidOfficial
-          ? '🔴 [官方/付费] '
+          ? '🔴 官方 · '
           : m.creditMultiplier !== null && m.creditMultiplier !== undefined
-            ? `🟡 [${m.creditMultiplier}x] `
-            : '🔵 [桌面] ';
+            ? `🟡 ${m.creditMultiplier}x · `
+            : '🔵 ';
       return `<option value="${escHtml(m.key)}" ${m.key === curKey ? 'selected' : ''}>${escHtml(tag + (m.name || m.id) + ' (' + m.provider + ')')}</option>`;
-    }).join('') || `<option value="${escHtml(curKey)}">${escHtml(curKey || '未发现模型')}</option>`;
-
-    const roles = Array.isArray(ext.rolePresets) ? ext.rolePresets : [];
-    const roleChipsHtml = [
-      `<button type="button" class="chip ${!dshDrawerRoleId ? 'active' : ''}" data-dsh-role="">🤖 默认</button>`,
-      ...roles.map(r => `<button type="button" class="chip ${dshDrawerRoleId === r.id ? 'active' : ''}" data-dsh-role="${escHtml(r.id)}" title="${escHtml(r.modelKey || '跟随默认模型')}">${escHtml((r.icon || '🤖') + ' ' + r.name.replace(/员|师$/, ''))}</button>`),
-    ].join('');
+    }).join('') || `<option value="${escHtml(curKey)}">${escHtml(curKey || '未发现模型（请先打开 DSH 桌面端）')}</option>`;
 
     const breakers = Object.entries(ext.circuitBreakers || {});
     const breakerHtml = breakers.length
@@ -4386,86 +4654,64 @@ function pageInstallBeautifyRuntime(
       : '';
 
     const authLine = !det.installed
-      ? '⚠ 未检测到 DeepSeek Harness CLI，请在侧边栏「子代理」配置路径'
-      : `✓ ${det.desktopModelCount || 0} 桌面模型 (${det.desktopFreeModelCount || 0} 免费)${convHitLabel}${warmCnt > 0 ? ` · 🔥${warmCnt}热会话` : ''}`;
+      ? '⚠ 未检测到 DSH CLI，请先安装登录 DeepSeek Harness 桌面端'
+      : `✓ 已连 DSH (${det.desktopFreeModelCount || 0} 免费 / ${det.desktopModelCount || 0} 模型)${convHitLabel}`;
+
+    const modeKey = perm === 'danger-full-access' ? 'auto' : (perm === 'workspace-write' ? 'code' : 'research');
+    const recipeBtnsHtml = DSH_RECIPES.map(r =>
+      `<button type="button" class="chip" data-dsh-recipe="${escHtml(r.id)}" title="自动切好对应权限并把编排模板填入对话框">${escHtml(r.label)}</button>`,
+    ).join('');
 
     const monMain = mon?.main || null;
     const monDsh = mon?.dsh || null;
     const monSum = mon?.summary || null;
     const monHtml = monMain ? (() => {
-      const mCc = monMain.categoryCounts || {};
-      const catBits = [
-        mCc.read ? `读${mCc.read}` : '',
-        mCc.edit ? `改${mCc.edit}` : '',
-        mCc.command ? `令${mCc.command}` : '',
-        mCc.search ? `搜${mCc.search}` : '',
-        mCc.builtinSubagent ? `内置${mCc.builtinSubagent}` : '',
-      ].filter(Boolean).join('·') || '0工具';
-      const dshTrg = monDsh?.triggeredProactively
-        ? `<span class="pill-st on">✅ 主动触发 ${monDsh.autoTriggeredRuns}次</span>`
-        : (monDsh?.manualRuns > 0
-          ? `<span class="pill-st run">🎛 手动 ${monDsh.manualRuns}次</span>`
-          : `<span class="pill-st off">${effOn ? '⏸ 暂未触发' : '🔒 纯主模型'}</span>`);
       const offloadPct = Math.max(0, Math.min(100, Number(monSum?.offloadTokenPct) || 0));
-      const tlItems = (Array.isArray(mon?.timeline) ? mon.timeline : []).slice(0, 10).map(it => {
-        const who = it.actor === 'main->dsh' ? '🤖主→DSH' : it.actor === 'user->dsh' ? '🎛手→DSH' : '🧠主模型';
-        const extra = it.tokens ? ` (${fmtTok(it.tokens)} tok${it.internalToolsSummary ? ' · ' + it.internalToolsSummary : ''})` : '';
-        return `<div class="tl-row ${it.actor !== 'main' ? 'dsh' : ''}"><b>${escHtml(who)}</b> ${escHtml((it.icon || '') + ' ' + (it.title || '') + extra)}</div>`;
-      }).join('');
       return `
-        <div class="mon-box">
+        <div class="mon-box" style="margin-top:6px;">
           <div class="mon-top">
-            <span class="model-lbl">🧭 本会话分工监控</span>
-            <div class="auth-acts">
-              ${dshTrg}
-              <button type="button" class="mini-btn" id="dshCopyMon">📋 复制账单</button>
-            </div>
+            <span class="model-lbl">🧭 本会话分工</span>
+            <button type="button" class="mini-btn" id="dshCopyMon">📋 复制账单</button>
           </div>
           <div class="mon-grid">
             <div class="mon-cell">
-              <div class="mon-k">🧠 主模型 (${escHtml(catBits)})</div>
-              <div class="mon-v">${fmtTok(monMain.totalTokens || 0)} tok · $${(Number(monMain.costUsd) || 0).toFixed(4)}</div>
+              <div class="mon-k">🧠 主模型</div>
+              <div class="mon-v">${fmtTok(monMain.totalTokens || 0)} · $${(Number(monMain.costUsd) || 0).toFixed(3)}</div>
             </div>
             <div class="mon-cell dsh">
-              <div class="mon-k">🤖 DSH 分担 (${monDsh?.runs || 0}次 · ${monDsh?.internalToolCalls || 0}步)</div>
-              <div class="mon-v">${fmtTok(monDsh?.totalTokens || 0)} tok${(monDsh?.promptTokens || 0) > 0 ? ` · 缓存 ${monDsh.cacheHitPct}%` : ''}</div>
+              <div class="mon-k">🤖 DSH 分担 (${monDsh?.runs || 0}次)</div>
+              <div class="mon-v">${fmtTok(monDsh?.totalTokens || 0)}${(monDsh?.promptTokens || 0) > 0 ? ` · 缓存 ${monDsh.cacheHitPct}%` : ''}</div>
             </div>
           </div>
           <div class="mon-bar"><div class="mon-bm" style="width:${100 - offloadPct}%"></div><div class="mon-bd" style="width:${offloadPct}%"></div></div>
-          ${tlItems ? `<details class="mon-tl"><summary>📋 查看主/子分工轨迹（最近 ${Math.min(10, mon.timeline.length)} 条）</summary><div class="tl-list">${tlItems}</div></details>` : ''}
         </div>`;
     })() : '';
 
     const jobsHtml = !jobs.length
-      ? '<div class="empty">当前会话尚无外部子代理记录。你可以开启上方开关让主模型自动编排，或直接在下方选角色与免费模型亲自派发！</div>'
-      : jobs.slice(0, 5).map(j => {
+      ? '<div class="empty">暂无运行记录。点上方「一键编排配方」填入提示词即可开始省流协作。</div>'
+      : jobs.slice(0, 3).map(j => {
         const u = j.usage || {};
         const promptTok = (Number(u.inputTokens) || 0) + (Number(u.cacheReadTokens) || 0) + (Number(u.cacheWriteTokens) || 0);
         const cPct = Number.isFinite(Number(j.cacheHitPct)) ? j.cacheHitPct : (promptTok > 0 ? Math.round(((u.cacheReadTokens || 0) / promptTok) * 100) : 0);
         const dur = `${((j.durationMs || 0) / 1000).toFixed(1)}s`;
         const stCls = j.status === 'running' ? 'run' : j.status === 'completed' ? 'on' : 'err';
         const stTxt = j.status === 'running' ? `⏳ ${j.phase || '执行中'}` : j.status === 'completed' ? '✓ 完成' : j.status === 'aborted' ? '🛑 已中止' : '✗ 失败';
-        const reuseBadge = j.sessionReuseMode === 'auto-sticky' ? ' ♻️热' : (j.sessionReuseMode === 'explicit' ? ' 💬续' : '');
-        const finBadge = j.autoFinalized ? ' ⏱收口' : '';
-        const pingBadge = j.isPing ? ' [Ping]' : '';
-        const mTag = `${j.provider ? j.provider + '::' : ''}${j.model || ''}${j.isFreeModel ? ' 🟢0x' : ''}${reuseBadge}${finBadge}${pingBadge}`;
-        const evLines = (j.events || []).slice(-4).map(ev =>
-          `<div class="ev ${ev.kind === 'error' ? 'err' : ''}"><b>[${escHtml(ev.kind)}]</b> ${escHtml(ev.title)}${ev.detail ? ' · ' + escHtml(ev.detail.slice(0, 105)) : ''}</div>`,
+        const evLines = (j.events || []).slice(-3).map(ev =>
+          `<div class="ev ${ev.kind === 'error' ? 'err' : ''}"><b>[${escHtml(ev.kind)}]</b> ${escHtml(ev.title)}${ev.detail ? ' · ' + escHtml(ev.detail.slice(0, 95)) : ''}</div>`,
         ).join('');
         const finHtml = j.status !== 'running' && (j.finalText || j.error)
-          ? `<div class="fin ${j.error && !j.finalText ? 'err' : ''}">${escHtml((j.finalText || j.error).slice(0, 420))}</div>`
+          ? `<div class="fin ${j.error && !j.finalText ? 'err' : ''}">${escHtml((j.finalText || j.error).slice(0, 260))}</div>`
           : '';
         return `
           <div class="job ${escHtml(j.status || '')}">
             <div class="job-h">
-              <span class="job-t">🤖 ${escHtml(j.role || '子代理')} · ${escHtml(mTag)}</span>
+              <span class="job-t">🤖 ${escHtml(j.role || '子代理')} · ${escHtml(j.model || '')}</span>
               <span class="pill-st ${stCls}">${escHtml(stTxt)}</span>
             </div>
             <div class="job-m">${escHtml(j.taskPreview || '')}</div>
             <div class="job-meta">
-              <span>${dur} · ${fmtTok(u.totalTokens || 0)} tok${promptTok > 0 ? ` (输入缓存 ${cPct}%)` : ''}</span>
+              <span>${dur} · ${fmtTok(u.totalTokens || 0)} tok${promptTok > 0 ? ` · 缓存 ${cPct}%` : ''}</span>
               <div class="job-acts">
-                ${j.sessionId ? `<button type="button" class="mini-btn" data-resume-sid="${escHtml(j.sessionId)}">💬 续接</button>` : ''}
                 ${j.status !== 'running' && j.finalText ? `<button type="button" class="mini-btn" data-handoff-job="${escHtml(j.jobId)}">📨 交给主模型</button>` : ''}
                 ${j.status === 'running' ? `<button type="button" class="mini-btn danger" data-stop-job="${escHtml(j.jobId)}">🛑 中止</button>` : ''}
               </div>
@@ -4478,8 +4724,8 @@ function pageInstallBeautifyRuntime(
     bodyEl.innerHTML = `
       <div class="switch-card ${effOn ? 'on' : ''}">
         <div class="sw-left">
-          <div class="sw-title">允许主模型调度外部子代理（当前会话）</div>
-          <div class="sw-sub">${effOn ? '已开启：主模型可按策略编排 DeepSeek Harness 免费/桌面模型省 Token' : '已关闭：硬闸门拦截，仅允许 Antigravity 内置 Subagent'}</div>
+          <div class="sw-title">开启外部子代理省流（当前会话）</div>
+          <div class="sw-sub">${effOn ? '已开启：由 DeepSeek Harness 子模型协助调研/编码' : '进阶实验功能 · 新手建议保持关闭'}</div>
         </div>
         <label class="toggle">
           <input type="checkbox" id="dshToggleSess" ${effOn ? 'checked' : ''} />
@@ -4489,84 +4735,70 @@ function pageInstallBeautifyRuntime(
 
       <div class="model-box">
         <div class="model-top">
-          <span class="model-lbl">指定子模型</span>
-          <div class="grp">
-            <button type="button" class="chip ${dshDrawerModelFilter === 'free' ? 'active' : ''}" data-mflt="free">🟢 0x免费</button>
-            <button type="button" class="chip ${dshDrawerModelFilter === 'desktop' ? 'active' : ''}" data-mflt="desktop">🖥 桌面</button>
-            <button type="button" class="chip ${dshDrawerModelFilter === 'all' ? 'active' : ''}" data-mflt="all">全部</button>
-          </div>
+          <span class="model-lbl">${escHtml(authLine)}</span>
+          <button type="button" class="mini-btn" id="dshBtnPing">⚡ 测通</button>
         </div>
         <select id="dshModelSel" class="sel">${modelOptsHtml}</select>
       </div>
 
       <div class="row-bar">
-        <div class="grp" title="控制主模型能否按任务切换子模型">
-          <button type="button" class="chip ${routePol === 'orchestrator-free' ? 'active' : ''}" data-dsh-route="orchestrator-free">🤖 免费白名单</button>
-          <button type="button" class="chip ${routePol === 'user-locked' ? 'active' : ''}" data-dsh-route="user-locked">🔒 锁定模型</button>
-          <button type="button" class="chip ${routePol === 'orchestrator-any' ? 'active' : ''}" data-dsh-route="orchestrator-any">✨ 全开放</button>
-        </div>
-        <div class="grp">
-          <button type="button" class="chip ${perm === 'read-only' ? 'active' : ''}" data-dsh-perm="read-only">🔒 只读</button>
-          <button type="button" class="chip ${perm === 'workspace-write' ? 'active' : ''}" data-dsh-perm="workspace-write">📁 可写</button>
-          <button type="button" class="chip ${perm === 'danger-full-access' ? 'active' : ''}" data-dsh-perm="danger-full-access">⚡ 自动</button>
+        <span class="model-lbl">工作模式</span>
+        <div class="grp" title="一键联动沙箱权限与编排策略">
+          <button type="button" class="chip ${modeKey === 'research' ? 'active' : ''}" data-dsh-mode="research">🔍 只读调研</button>
+          <button type="button" class="chip ${modeKey === 'code' ? 'active' : ''}" data-dsh-mode="code">🛠️ 编码单测</button>
+          <button type="button" class="chip ${modeKey === 'auto' ? 'active' : ''}" data-dsh-mode="auto">⚡ 全自动</button>
         </div>
       </div>
 
-      <div class="row-bar">
-        <div class="grp" title="主模型编排倾向：决定哪些任务优先交给外部子代理">
-          <button type="button" class="chip ${orchMode === 'balanced' ? 'active' : ''}" data-dsh-omode="balanced">⚖️ 均衡</button>
-          <button type="button" class="chip ${orchMode === 'aggressive' ? 'active' : ''}" data-dsh-omode="aggressive">🚀 省Token</button>
-          <button type="button" class="chip ${orchMode === 'manual' ? 'active' : ''}" data-dsh-omode="manual">🖐️ 按需</button>
-        </div>
-        <div class="grp" title="同角色+同模型自动复用 15 分钟内热会话以保持 80-95% 缓存命中">
-          <button type="button" class="chip ${autoReuse ? 'active' : ''}" id="dshBtnAutoReuse">♻️ 热会话:${autoReuse ? '开' : '关'}</button>
-          <button type="button" class="chip" id="dshBtnResetSess" title="清空当前热会话，下次调度重新开启干净上下文">🧹 新会话</button>
-        </div>
-      </div>
-
-      <div class="auth-bar">
-        <span class="auth-txt">${escHtml(authLine)}</span>
-        <div class="auth-acts">
-          <button type="button" class="mini-btn" id="dshBtnGlobal">${ext.globalEnabled ? '全局:开' : '全局:关'}</button>
-          <button type="button" class="mini-btn" id="dshBtnPing">⚡ 测通</button>
-        </div>
+      <div class="role-strip">
+        <span class="model-lbl">一键配方</span>
+        <div class="grp">${recipeBtnsHtml}</div>
       </div>
 
       ${breakerHtml}
 
-      ${monHtml}
-
-      <div class="role-strip">
-        <span class="model-lbl">用户编排角色</span>
-        <div class="grp">${roleChipsHtml}</div>
-      </div>
-
       <div class="jobs-wrap">${jobsHtml}</div>
+
+      <details class="mon-tl dsh-more">
+        <summary>⚙️ 更多设置与分工账单</summary>
+        <div class="row-bar" style="margin-top:6px;">
+          <button type="button" class="mini-btn" id="dshBtnGlobal">新会话默认：${ext.globalEnabled ? '开启' : '关闭'}</button>
+          <button type="button" class="mini-btn" id="dshBtnAutoReuse">热会话缓存：${autoReuse ? '开' : '关'}</button>
+          <button type="button" class="mini-btn" id="dshBtnResetSess">🧹 清空热会话</button>
+        </div>
+        ${monHtml}
+      </details>
     `;
 
     const sw = bodyEl.querySelector('#dshToggleSess');
     if (sw) sw.onchange = () => invokeSidecar({ action: 'extSubagentToggleSession', conversationId: convId, enabled: sw.checked });
     const sel = bodyEl.querySelector('#dshModelSel');
-    if (sel) sel.onchange = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, modelKey: sel.value });
-    for (const fb of bodyEl.querySelectorAll('[data-mflt]')) {
-      fb.onclick = () => { dshDrawerModelFilter = fb.dataset.mflt; lastDshDrawerBodySig = ''; updateDshDrawerDynamicBody(); };
+    if (sel) sel.onchange = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, modelKey: sel.value, routingPolicy: 'user-locked' });
+    for (const mb of bodyEl.querySelectorAll('[data-dsh-mode]')) {
+      mb.onclick = () => {
+        const m = mb.dataset.dshMode;
+        const patch = m === 'auto'
+          ? { permissionMode: 'danger-full-access', orchestrationMode: 'aggressive', routingPolicy: 'user-locked' }
+          : m === 'code'
+            ? { permissionMode: 'workspace-write', orchestrationMode: 'balanced', routingPolicy: 'user-locked' }
+            : { permissionMode: 'read-only', orchestrationMode: 'balanced', routingPolicy: 'user-locked' };
+        invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, ...patch });
+      };
     }
-    for (const rb of bodyEl.querySelectorAll('[data-dsh-route]')) {
-      rb.onclick = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, routingPolicy: rb.dataset.dshRoute });
-    }
-    for (const pb of bodyEl.querySelectorAll('[data-dsh-perm]')) {
-      pb.onclick = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, permissionMode: pb.dataset.dshPerm });
-    }
-    for (const ob of bodyEl.querySelectorAll('[data-dsh-omode]')) {
-      ob.onclick = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, orchestrationMode: ob.dataset.dshOmode });
+    for (const rbtn of bodyEl.querySelectorAll('[data-dsh-recipe]')) {
+      rbtn.onclick = () => {
+        const rec = DSH_RECIPES.find(x => x.id === rbtn.dataset.dshRecipe);
+        if (!rec) return;
+        if (!effOn) invokeSidecar({ action: 'extSubagentToggleSession', conversationId: convId, enabled: true });
+        invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, permissionMode: rec.perm, orchestrationMode: rec.orch, routingPolicy: 'user-locked' });
+        insertTextToMainComposer(rec.prompt, `✓ 已切至「${rec.label}」并填入编排提示词，补充你的需求后发送即可`);
+        closeDshDrawer();
+      };
     }
     const arBtn = bodyEl.querySelector('#dshBtnAutoReuse');
     if (arBtn) arBtn.onclick = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, autoSessionReuse: !autoReuse });
     const rsBtn = bodyEl.querySelector('#dshBtnResetSess');
     if (rsBtn) rsBtn.onclick = () => { dshDrawerResumeSid = ''; invokeSidecar({ action: 'extSubagentResetSessions', conversationId: convId }); };
-    for (const roleBtn of bodyEl.querySelectorAll('[data-dsh-role]')) {
-      roleBtn.onclick = () => { dshDrawerRoleId = roleBtn.dataset.dshRole || ''; lastDshDrawerBodySig = ''; updateDshDrawerDynamicBody(); };
-    }
     const gBtn = bodyEl.querySelector('#dshBtnGlobal');
     if (gBtn) gBtn.onclick = () => invokeSidecar({ action: 'extSubagentToggleGlobal', conversationId: convId, enabled: !ext.globalEnabled });
     const pBtn = bodyEl.querySelector('#dshBtnPing');
@@ -4596,14 +4828,6 @@ function pageInstallBeautifyRuntime(
         invokeSidecar({ action: 'extSubagentStop', conversationId: convId, jobId: sb.dataset.stopJob });
       };
     }
-    for (const resBtn of bodyEl.querySelectorAll('[data-resume-sid]')) {
-      resBtn.onclick = () => {
-        dshDrawerResumeSid = resBtn.dataset.resumeSid || '';
-        lastDshDrawerBodySig = '';
-        updateDshDrawerDynamicBody();
-        shadow.getElementById('dshQuickInp')?.focus();
-      };
-    }
     for (const hb of bodyEl.querySelectorAll('[data-handoff-job]')) {
       hb.onclick = () => {
         const found = jobs.find(x => x.jobId === hb.dataset.handoffJob);
@@ -4612,7 +4836,7 @@ function pageInstallBeautifyRuntime(
           ? `\n改动文件：${found.changedFiles.join(', ')}`
           : '';
         const text = `[外部子代理汇报 · ${found.role} · ${found.provider}::${found.model}${found.sessionId ? ` · session=${found.sessionId}` : ''}]${filesNote}\n\n${(found.finalText || '').slice(0, 3500)}\n\n请主模型验收以上外部子代理结果并决定下一步编排。`;
-        insertTextToMainComposer(text);
+        insertTextToMainComposer(text, '✓ 已将外部子代理结论填入当前对话框，按回车即可交给主模型验收');
       };
     }
     repositionDshDrawer();
@@ -4707,6 +4931,7 @@ function pageInstallBeautifyRuntime(
         .mon-bm { background: #6366f1; height: 100%; }
         .mon-bd { background: #10b981; height: 100%; }
         .mon-tl { margin-top: 5px; font-size: 10px; color: ${muted}; }
+        .mon-tl.dsh-more { margin-top: 8px; padding-top: 6px; border-top: 1px solid ${border}; }
         .mon-tl summary { cursor: pointer; font-weight: 600; color: ${fg}; user-select: none; }
         .tl-list { margin-top: 4px; max-height: 92px; overflow-y: auto; display: flex; flex-direction: column; gap: 2.5px; }
         .tl-row { padding: 2.5px 5px; border-radius: 5px; border-left: 2.5px solid #6366f1; background: ${dark ? 'rgba(0,0,0,0.22)' : 'rgba(15,23,42,0.04)'}; font-size: 9.8px; line-height: 1.35; word-break: break-word; }
@@ -4746,7 +4971,7 @@ function pageInstallBeautifyRuntime(
         <div id="dshBody" class="body"></div>
         <div id="dshResumeBar" class="resume-bar"></div>
         <div class="foot">
-          <input id="dshQuickInp" type="text" placeholder="亲自编排：输入任务直接派发给所选免费子模型（回车发送）..." />
+          <input id="dshQuickInp" type="text" placeholder="直接派发一条独立任务给所选子模型（回车发送）..." />
           <button type="button" id="dshQuickSend" class="send-btn">🚀 派发</button>
         </div>
       </div>
@@ -8933,6 +9158,7 @@ function pageInstallBeautifyRuntime(
     syncSidebarDock();
     syncOfficePreviews();
     syncLiveThoughtChain();
+    checkImApprovalTick();
     pollOfficePreviewChanges();
     syncTitleBarOverlay(false);
     if (settings.appearanceEnabled !== false && settings.wallpaperId && settings.wallpaperId !== 'none' && wallpaperDataUri && (!wpLayer || !wpLayer.isConnected)) {
@@ -9055,6 +9281,11 @@ function pageInstallBeautifyRuntime(
       return true;
     },
     triggerCompact: opts => triggerCompactContext(opts),
+    remoteSendPrompt: (text, opts) => remoteSendPrompt(text, opts),
+    remoteSwitchConversation: cid => remoteSwitchConversation(cid),
+    remoteNewConversation: initialPrompt => remoteNewConversation(initialPrompt),
+    remoteTriggerAction: kind => remoteTriggerAction(kind),
+    readRemoteSnapshot: () => readRemoteSnapshot(),
     resolveInvoke(replyId, data) {
       const fn = pendingInvokes.get(replyId);
       if (!fn) return false;
@@ -9175,9 +9406,15 @@ export function startBeautifyInjector({
     catch { clearTimeout(timer); entry.pending.delete(id); resolve(undefined); }
   });
 
-  const evaluate = async (entry, context, expression, timeoutMs = 6000) => {
+  const evaluate = async (entry, context, expression, timeoutMs = 6000, { awaitPromise = false } = {}) => {
     if (!context || context !== entry.context) return undefined;
-    return (await command(entry, 'Runtime.evaluate', { uniqueContextId: context, expression, returnByValue: true }, timeoutMs))?.result?.value;
+    const res = await command(entry, 'Runtime.evaluate', {
+      uniqueContextId: context,
+      expression,
+      returnByValue: true,
+      ...(awaitPromise ? { awaitPromise: true } : {}),
+    }, timeoutMs);
+    return res?.result?.value;
   };
 
   const connect = async target => {
@@ -9185,6 +9422,7 @@ export function startBeautifyInjector({
     const entry = {
       ws, pending: new Map(), nextId: 1, context: null, frameId: null,
       lastSettingsJson: '', lastWallpaperKey: '', lastCatalogJson: '', lastTelemetryJson: '',
+      convId: '', pageTitle: String(target.title || ''), lastActiveAt: Date.now(),
       origin: new URL(target.url).origin, closed: false,
     };
     await new Promise((resolve, reject) => {
@@ -9383,6 +9621,9 @@ export function startBeautifyInjector({
               entry.lastTelemetryJson = teleJson;
             }
           }
+          if (convId && convId !== entry.convId) entry.lastActiveAt = Date.now();
+          entry.convId = convId || '';
+          if (target.title) entry.pageTitle = String(target.title);
           okPages++;
           lastErr = '';
         } catch (err) {
@@ -9411,10 +9652,40 @@ export function startBeautifyInjector({
     }));
   };
 
+  const pickRemoteEntries = async (preferredConvId = '') => {
+    const active = [...sockets.values()].filter(e => e.context && !e.closed);
+    if (active.length <= 1) return active;
+    const pref = String(preferredConvId || '').trim();
+    const scored = [];
+    for (const entry of active) {
+      let focused = false;
+      try {
+        focused = Boolean(await evaluate(entry, entry.context, `document.hasFocus()`, 1200));
+      } catch {}
+      const score = (pref && entry.convId === pref ? 1000 : 0)
+        + (focused ? 100 : 0)
+        + (entry.convId ? 10 : 0);
+      scored.push({ entry, score, at: entry.lastActiveAt || 0 });
+    }
+    scored.sort((a, b) => (b.score - a.score) || (b.at - a.at));
+    return scored.map(x => x.entry);
+  };
+
+  const getActiveTarget = () => {
+    const active = [...sockets.values()].filter(e => e.context && !e.closed);
+    if (!active.length) return { convId: '', pageTitle: '', pageCount: 0 };
+    const sorted = [...active].sort((a, b) => ((b.convId ? 1 : 0) - (a.convId ? 1 : 0)) || ((b.lastActiveAt || 0) - (a.lastActiveAt || 0)));
+    const top = sorted[0];
+    return {
+      convId: top.convId || '',
+      pageTitle: String(top.pageTitle || '').replace(/\s*[-–—]\s*Antigravity\s*$/i, '').trim(),
+      pageCount: active.length,
+    };
+  };
+
   const triggerCompact = async () => {
-    for (const entry of sockets.values()) {
-      if (!entry.context) continue;
-      const ok = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.triggerCompact({ auto: false })`);
+    for (const entry of await pickRemoteEntries()) {
+      const ok = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.triggerCompact({ auto: false })`, 10000, { awaitPromise: true });
       if (ok !== undefined) return Boolean(ok);
     }
     return false;
@@ -9448,7 +9719,109 @@ export function startBeautifyInjector({
     return { ok: false, cleanedGlobals: [], cleanedNodes: [], probe: null };
   };
 
+  const sendRemotePrompt = async (text, opts = { submit: true }) => {
+    const ordered = await pickRemoteEntries(opts?.preferredConvId || '');
+    for (const entry of ordered) {
+      const res = await evaluate(
+        entry,
+        entry.context,
+        `globalThis.__agyBeautifyRuntime?.remoteSendPrompt(${JSON.stringify(String(text || ''))},${JSON.stringify(opts || { submit: true })})`,
+        12000,
+        { awaitPromise: true },
+      );
+      if (res && typeof res === 'object' && ('ok' in res)) {
+        if (res.convId) entry.convId = res.convId;
+        entry.lastActiveAt = Date.now();
+        return res;
+      }
+    }
+    return { ok: false, error: '未连接到 Antigravity 调试页面' };
+  };
+
+  const switchRemoteConversation = async convId => {
+    const ordered = await pickRemoteEntries(convId);
+    for (const entry of ordered) {
+      const res = await evaluate(
+        entry,
+        entry.context,
+        `globalThis.__agyBeautifyRuntime?.remoteSwitchConversation(${JSON.stringify(String(convId || ''))})`,
+        12000,
+        { awaitPromise: true },
+      );
+      if (res && typeof res === 'object' && ('ok' in res)) {
+        if (res.convId) entry.convId = res.convId;
+        entry.lastActiveAt = Date.now();
+        return res;
+      }
+    }
+    return { ok: false, error: '未连接到 Antigravity 调试页面' };
+  };
+
+  const createRemoteConversation = async (initialPrompt = '') => {
+    const ordered = await pickRemoteEntries();
+    for (const entry of ordered) {
+      const res = await evaluate(
+        entry,
+        entry.context,
+        `globalThis.__agyBeautifyRuntime?.remoteNewConversation(${JSON.stringify(String(initialPrompt || ''))})`,
+        15000,
+        { awaitPromise: true },
+      );
+      if (res && typeof res === 'object' && ('ok' in res)) {
+        if (res.convId) entry.convId = res.convId;
+        entry.lastActiveAt = Date.now();
+        return res;
+      }
+    }
+    return { ok: false, error: '未连接到 Antigravity 调试页面' };
+  };
+
+  const triggerRemoteAction = async kind => {
+    const ordered = await pickRemoteEntries();
+    for (const entry of ordered) {
+      const res = await evaluate(
+        entry,
+        entry.context,
+        `globalThis.__agyBeautifyRuntime?.remoteTriggerAction(${JSON.stringify(String(kind || ''))})`,
+        12000,
+        { awaitPromise: true },
+      );
+      if (res && typeof res === 'object' && ('ok' in res)) return res;
+    }
+    return { ok: false, error: '未连接到 Antigravity 调试页面' };
+  };
+
+  const readRemoteSnapshot = async () => {
+    const ordered = await pickRemoteEntries();
+    for (const entry of ordered) {
+      const res = await evaluate(entry, entry.context, `globalThis.__agyBeautifyRuntime?.readRemoteSnapshot()`, 8000);
+      if (res && typeof res === 'object') {
+        if (res.convId) entry.convId = res.convId;
+        return res;
+      }
+    }
+    return null;
+  };
+
+  const captureRemoteScreenshot = async () => {
+    const ordered = await pickRemoteEntries();
+    for (const entry of ordered) {
+      try {
+        const res = await command(entry, 'Page.captureScreenshot', { format: 'jpeg', quality: 76 });
+        if (res?.data) return { ok: true, buffer: Buffer.from(res.data, 'base64') };
+      } catch (err) {
+        return { ok: false, error: err?.message || '截屏失败' };
+      }
+    }
+    return { ok: false, error: '未连接到 Antigravity 调试页面' };
+  };
+
   const timer = setInterval(tick, INTERVAL_MS);
   void tick();
-  return { stop, tick, triggerCompact, openWizard, probeLiveDom, cleanupOrphanedResidue, status: () => cdpState, lastError: () => lastErr, attachedPages: () => sockets.size };
+  return {
+    stop, tick, triggerCompact, openWizard, probeLiveDom, cleanupOrphanedResidue,
+    sendRemotePrompt, switchRemoteConversation, createRemoteConversation,
+    triggerRemoteAction, readRemoteSnapshot, captureRemoteScreenshot, getActiveTarget,
+    status: () => cdpState, lastError: () => lastErr, attachedPages: () => sockets.size,
+  };
 }

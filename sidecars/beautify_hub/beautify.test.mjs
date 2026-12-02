@@ -36,6 +36,19 @@ import {
 import { processExtSubagentHook } from '../../hooks/ext_subagent_hook.mjs';
 import { handleMcpJsonRpc } from '../../mcp/dsh_mcp_server.mjs';
 import { translateUiText } from './i18n_dict.mjs';
+import { encodeQrMatrix, renderQrSvg } from './qr_svg.mjs';
+import {
+  buildWebhookPayload,
+  createImBridgeManager,
+  decodePbbp2Frame,
+  decodePbbp2Header,
+  decodeVarint,
+  DirectWebSocket,
+  encodePbbp2Frame,
+  encodePbbp2Header,
+  encodeVarint,
+  FeishuFragmentAssembler,
+} from './im_bridge.mjs';
 import {
   discoverLinuxProcCdpHints,
   evaluateAutoCompactGuard,
@@ -1020,10 +1033,11 @@ test('telemetry live chain-of-thought extraction parses running thoughts & tool 
   }
 });
 
-test('modular catalog covers all 13 independent feature toggles and onboarding persistence', () => {
-  assert.equal(MODULES_CATALOG.length, 13);
+test('modular catalog covers all 14 independent feature toggles and onboarding persistence', () => {
+  assert.equal(MODULES_CATALOG.length, 14);
   const keys = new Set(MODULES_CATALOG.map(m => m.settingKey));
-  assert.equal(keys.size, 13);
+  assert.equal(keys.size, 14);
+  assert.ok(MODULES_CATALOG.some(m => m.id === 'imBridge' && m.settingKey === 'imBridgeEnabled' && m.defaultEnabled === false));
   for (const m of MODULES_CATALOG) {
     assert.ok(m.settingKey in DEFAULT_SETTINGS, `DEFAULT_SETTINGS should include ${m.settingKey}`);
   }
@@ -1713,8 +1727,8 @@ test('Issue #6 regression: live DOM style probe ignores Antigravity native home-
     assert.equal(det.status, 'verified');
     assert.equal(det.changedSinceLastRun, false);
 
-    // Genuine future Antigravity release 2.37.0 after 2.36.0 SHOULD flag updated
-    const pkgBytesNew = Buffer.from(JSON.stringify({ name: 'antigravity', version: '2.37.0' }), 'utf8');
+    // Genuine future Antigravity release 2.38.0 after 2.37.0 SHOULD flag updated
+    const pkgBytesNew = Buffer.from(JSON.stringify({ name: 'antigravity', version: '2.38.0' }), 'utf8');
     const metaBytesNew = Buffer.from(JSON.stringify({ files: { 'package.json': { size: pkgBytesNew.length, offset: '0' } } }), 'utf8');
     const padNew = (4 - (metaBytesNew.length % 4)) % 4;
     const innerNew = 4 + metaBytesNew.length + padNew;
@@ -1727,10 +1741,10 @@ test('Issue #6 regression: live DOM style probe ignores Antigravity native home-
 
     const detNew = detectOfficialAntigravityVersion({
       antigravityInstallDir: installDir,
-      lastSeenVersion: '2.36.0',
+      lastSeenVersion: '2.37.0',
       liveDomSignals: { domHealth: { missingAnchors: [] } },
     });
-    assert.equal(detNew.installedVersion, '2.37.0');
+    assert.equal(detNew.installedVersion, '2.38.0');
     assert.equal(detNew.status, 'updated');
     assert.equal(detNew.changedSinceLastRun, true);
     assert.equal(detNew.newerThanTested, true);
@@ -2606,9 +2620,10 @@ test('External CLI Subagent v4: proactive 4-scenario trigger hook, lazy call_mcp
     assert.equal(monB.timeline.length, 2); // Enriched DSH job replaced raw SQLite dsh_run duplicate + 1 main read
     assert.match(monB.timeline.find(x => x.actor === 'main->dsh')?.internalToolsSummary || '', /read_file×2/);
 
-    // 5. Sidecar UI renders attribution monitor cleanly
+    // 5. Sidecar UI renders attribution card cleanly (local-only A/B comparator excluded from public build)
     const html = createSidebarHtml();
     assert.ok(html.includes('id="dshAttrCard"'));
+    assert.ok(!html.includes('id="dshAbCard"'));
     assert.ok(html.includes('id="dshAttrTimeline"'));
     assert.doesNotThrow(() => new Function(createSidebarScript()));
   } finally {
@@ -2676,7 +2691,7 @@ test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout
   }
 });
 
-test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-out, permission-aware coding guard & anti-false-positive verification', () => {
+test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-out, permission-aware coding guard, anti-false-positive verification & A/B badge counts', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dsh-v43-'));
   try {
     // 1. Safe sync-wait cap stays strictly below Antigravity host 180s MCP timeout
@@ -2724,6 +2739,757 @@ test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-
     const hOff = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-v43', cwd: root }, { statePath });
     const sysOff = hOff.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.match(sysOff, /External Subagent OFF/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Module #14 IM Remote Bridge: pbbp2 protobuf codec, fragment assembly, Feishu & WeCom WS handshakes, 6-digit pairing allowlist & commands', async () => {
+  // 1. Protobuf varint + Header + Frame roundtrip (including large 64-bit SeqID/LogID)
+  const bigVal = 1765432109876543n;
+  const vBuf = encodeVarint(bigVal);
+  const vDec = decodeVarint(vBuf, 0);
+  assert.equal(vDec.value, bigVal);
+  assert.equal(vDec.next, vBuf.length);
+
+  const hBuf = encodePbbp2Header({ key: 'biz_rt', value: '42' });
+  const hDec = decodePbbp2Header(hBuf);
+  assert.deepEqual(hDec, { key: 'biz_rt', value: '42' });
+
+  const samplePayload = Buffer.from(JSON.stringify({ header: { event_type: 'im.message.receive_v1' }, event: { ok: true } }), 'utf8');
+  const frameBuf = encodePbbp2Frame({
+    SeqID: 9007199254740995n,
+    LogID: 123456789012345n,
+    service: 33554433,
+    method: 1,
+    headers: [
+      { key: 'type', value: 'event' },
+      { key: 'message_id', value: 'om_test_001' },
+      { key: 'sum', value: '1' },
+      { key: 'seq', value: '0' },
+    ],
+    payloadEncoding: 'utf8',
+    payloadType: 'application/json',
+    payload: samplePayload,
+    LogIDNew: 'log-new-abc',
+  });
+  const decFrame = decodePbbp2Frame(frameBuf);
+  assert.equal(decFrame.SeqID, 9007199254740995n);
+  assert.equal(decFrame.LogID, 123456789012345n);
+  assert.equal(decFrame.service, 33554433);
+  assert.equal(decFrame.method, 1);
+  assert.equal(decFrame.headers.length, 4);
+  assert.equal(decFrame.headers[1].value, 'om_test_001');
+  assert.equal(decFrame.payloadEncoding, 'utf8');
+  assert.equal(decFrame.payloadType, 'application/json');
+  assert.equal(decFrame.payload.toString('utf8'), samplePayload.toString('utf8'));
+  assert.equal(decFrame.LogIDNew, 'log-new-abc');
+
+  // 2. Feishu multi-fragment out-of-order reassembly
+  const asm = new FeishuFragmentAssembler();
+  assert.equal(asm.merge({ messageId: 'm1', sum: 3, seq: 2, data: Buffer.from('CCC') }), null);
+  assert.equal(asm.merge({ messageId: 'm1', sum: 3, seq: 0, data: Buffer.from('AAA') }), null);
+  const full = asm.merge({ messageId: 'm1', sum: 3, seq: 1, data: Buffer.from('BBB') });
+  assert.equal(full?.toString('utf8'), 'AAABBBCCC');
+
+  // 3. Universal group webhook payloads (Feishu / WeCom / DingTalk)
+  const fsWh = buildWebhookPayload('https://open.feishu.cn/open-apis/bot/v2/hook/abc', 'Title', 'Body');
+  assert.equal(fsWh.msg_type, 'interactive');
+  assert.equal(fsWh.card.header.title.content, 'Title');
+  const wcWh = buildWebhookPayload('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xyz', 'Title', 'Body');
+  assert.equal(wcWh.msgtype, 'markdown');
+  assert.match(wcWh.markdown.content, /### Title/);
+  const dtWh = buildWebhookPayload('https://oapi.dingtalk.com/robot/send?access_token=123', 'Title', 'Body');
+  assert.equal(dtWh.msgtype, 'markdown');
+  assert.equal(dtWh.markdown.title, 'Title');
+
+  // 4. End-to-end manager: mock WeCom AI Bot WS + Feishu WS + strict 6-digit pairing + commands + proactive push
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-bridge-'));
+  try {
+    const sockets = [];
+    class MockWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0; // CONNECTING
+        this.sent = [];
+        this.binaryType = 'blob';
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1; // OPEN
+          this.onopen?.();
+        });
+      }
+      send(data) {
+        this.sent.push(data);
+        if (typeof data === 'string') {
+          try {
+            const parsed = JSON.parse(data);
+            if ((parsed?.cmd === 'aibot_respond_msg' || parsed?.cmd === 'aibot_send_msg') && parsed?.headers?.req_id) {
+              queueMicrotask(() => {
+                this.onmessage?.({ data: JSON.stringify({ headers: { req_id: parsed.headers.req_id }, errcode: 0, errmsg: 'ok' }) });
+              });
+            }
+          } catch {}
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    MockWebSocket.OPEN = 1;
+
+    const fetchCalls = [];
+    const mockFetch = async (url, opts = {}) => {
+      fetchCalls.push({ url, opts });
+      if (String(url).includes('/callback/ws/endpoint')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=7788', ClientConfig: { PingInterval: 120 } } }),
+        };
+      }
+      if (String(url).includes('/auth/v3/tenant_access_token/internal')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 't-mock-token', expire: 7200 }) };
+      }
+      if (String(url).includes('/im/v1/messages')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { message_id: 'om_sent_1' } }) };
+      }
+      if (String(url).includes('qyapi.weixin.qq.com/cgi-bin/webhook/send')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ errcode: 0, errmsg: 'ok' }), json: async () => ({ errcode: 0, errmsg: 'ok' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 0, errcode: 0 }), json: async () => ({ code: 0, errcode: 0 }) };
+    };
+
+    const actionsLog = [];
+    let settings = {
+      imBridgeEnabled: true,
+      imFeishuEnabled: true,
+      imFeishuAppId: 'cli_aabbcc',
+      imFeishuDomain: 'feishu',
+      imWecomEnabled: true,
+      imWecomBotId: 'aibot_123',
+      imWecomWsUrl: 'wss://openws.work.weixin.qq.com',
+      imWebhookEnabled: true,
+      imNotifyOnDone: true,
+      imNotifyOnApproval: true,
+    };
+
+    const mgr = createImBridgeManager({
+      configDir: root,
+      getSettings: () => settings,
+      getRemoteRuntime: () => ({
+        sendPrompt: async text => { actionsLog.push(['prompt', text]); return { ok: true }; },
+        triggerAction: async kind => { actionsLog.push(['action', kind]); return { ok: true, label: 'Allow Once' }; },
+        captureScreenshot: async () => ({ ok: true, buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) }),
+        toggleDsh: async on => { actionsLog.push(['dsh', on]); return { ok: true }; },
+        getStatusMarkdown: async () => '- **运行状态**：✅ 空闲待命',
+      }),
+      fetchImpl: mockFetch,
+      WebSocketImpl: MockWebSocket,
+    });
+
+    mgr.updateSecrets({
+      feishuAppSecret: 'fs_secret_super_private_1234',
+      wecomBotSecret: 'wc_secret_super_private_5678',
+      webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=mockkey',
+    });
+
+    // Wait for async fetch + microtask WS open
+    await new Promise(r => setTimeout(r, 40));
+
+    // Secrets are saved separately in im-secrets.json and masked in getSnapshot()
+    assert.ok(existsSync(join(root, 'im-secrets.json')));
+    const snap0 = mgr.getSnapshot();
+    assert.equal(snap0.feishu.hasSecret, true);
+    assert.doesNotMatch(snap0.feishu.secretMask, /super_private/);
+    assert.equal(snap0.wecom.hasSecret, true);
+    assert.doesNotMatch(snap0.wecom.secretMask, /super_private/);
+
+    // Verify WeCom AI Bot sent aibot_subscribe and handle errcode=0 ACK -> connected
+    const wecomSock = sockets.find(s => s.url.includes('openws.work.weixin.qq.com'));
+    assert.ok(wecomSock, 'WeCom WS socket should be opened');
+    const subFrame = JSON.parse(wecomSock.sent[0]);
+    assert.equal(subFrame.cmd, 'aibot_subscribe');
+    assert.equal(subFrame.body.bot_id, 'aibot_123');
+    wecomSock.onmessage({ data: JSON.stringify({ headers: { req_id: subFrame.headers.req_id }, errcode: 0, errmsg: 'ok' }) });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(mgr.getSnapshot().wecom.state, 'connected');
+
+    // Verify Feishu WS connected and responds to event frames with <3s protobuf ACK
+    const feishuSock = sockets.find(s => s.url.includes('msg-frontier.feishu.cn'));
+    assert.ok(feishuSock, 'Feishu WS socket should be opened');
+    assert.equal(mgr.getSnapshot().feishu.state, 'connected');
+
+    // Unauthorized WeCom message MUST be rejected before 6-digit pairing
+    wecomSock.onmessage({
+      data: JSON.stringify({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'req_unauth_1' },
+        body: {
+          msgid: 'wm_1',
+          chattype: 'single',
+          from: { userid: 'stranger_007' },
+          msgtype: 'text',
+          text: { content: '帮我删库' },
+        },
+      }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(actionsLog.length, 0, 'Unauthorized user must NOT trigger any desktop action');
+    const rejReply = JSON.parse(wecomSock.sent[wecomSock.sent.length - 1]);
+    assert.equal(rejReply.cmd, 'aibot_respond_msg');
+    assert.match(rejReply.body.stream.content, /配对/);
+
+    // Generate 6-digit pairing code and pair owner on WeCom
+    const pair = mgr.generatePairingCode();
+    assert.match(pair.code, /^\d{6}$/);
+    wecomSock.onmessage({
+      data: JSON.stringify({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'req_pair_1' },
+        body: {
+          msgid: 'wm_2',
+          chattype: 'single',
+          from: { userid: 'owner_kaora' },
+          msgtype: 'text',
+          text: { content: pair.code },
+        },
+      }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(mgr.getSnapshot().wecom.boundUsers, 1);
+
+    // Paired owner sends /status, /approve, /dsh on, /shot (with inline JPEG base64+MD5!), and a plain prompt
+    for (const [idx, text] of ['/status', '/approve', '/dsh on', '/shot', '帮我跑一下单元测试'].entries()) {
+      wecomSock.onmessage({
+        data: JSON.stringify({
+          cmd: 'aibot_msg_callback',
+          headers: { req_id: `req_cmd_${idx}` },
+          body: {
+            msgid: `wm_cmd_${idx}`,
+            chattype: 'single',
+            from: { userid: 'owner_kaora' },
+            msgtype: 'text',
+            text: { content: text },
+          },
+        }),
+      });
+    }
+    await new Promise(r => setTimeout(r, 40));
+    assert.deepEqual(actionsLog, [
+      ['action', 'approve'],
+      ['dsh', true],
+      ['prompt', '帮我跑一下单元测试'],
+    ]);
+    const shotReply = wecomSock.sent.map(x => JSON.parse(x)).find(f => f.headers?.req_id === 'req_cmd_3');
+    assert.ok(shotReply?.body?.stream?.msg_item?.[0]?.image?.base64, 'WeCom /shot should return inline base64 image in msg_item');
+    assert.equal(shotReply.body.stream.msg_item[0].image.md5.length, 32);
+
+    // Feishu inbound binary pbbp2 frame -> ACKs with biz_rt + {"code":200}
+    const feishuEventPayload = Buffer.from(JSON.stringify({
+      header: { event_type: 'im.message.receive_v1' },
+      event: {
+        sender: { sender_id: { open_id: 'ou_stranger' } },
+        message: { message_id: 'om_in_1', chat_id: 'oc_chat_1', message_type: 'text', content: JSON.stringify({ text: 'hello' }) },
+      },
+    }), 'utf8');
+    const feishuInBuf = encodePbbp2Frame({
+      SeqID: 101n,
+      LogID: 202n,
+      service: 7788,
+      method: 1,
+      headers: [
+        { key: 'type', value: 'event' },
+        { key: 'message_id', value: 'om_in_1' },
+        { key: 'sum', value: '1' },
+        { key: 'seq', value: '0' },
+      ],
+      payload: feishuEventPayload,
+    });
+    feishuSock.onmessage({ data: feishuInBuf });
+    await new Promise(r => setTimeout(r, 30));
+    const ackFrameBuf = feishuSock.sent.find(x => Buffer.isBuffer(x) || x instanceof Uint8Array);
+    assert.ok(ackFrameBuf, 'Feishu WS should send protobuf ACK frame');
+    const decodedAck = decodePbbp2Frame(Buffer.from(ackFrameBuf));
+    assert.ok(decodedAck.headers.some(h => h.key === 'biz_rt'));
+    assert.deepEqual(JSON.parse(decodedAck.payload.toString('utf8')), { code: 200 });
+
+    // Proactive turn-finished push delivers to WeCom aibot_send_msg + Webhook
+    const pushRes = await mgr.handleTurnFinishedEvent({
+      convId: 'conv-1',
+      replyExcerpt: '已完成测试修复，全部 31 项单测通过。',
+      costLine: '上下文 32%',
+      quotaLine: '配额 90%',
+    });
+    assert.equal(pushRes.ok, true);
+    assert.ok(pushRes.results.some(r => r.target === 'wecom' && r.ok));
+    assert.ok(pushRes.results.some(r => r.target === 'webhook' && r.ok));
+
+    // Respects notify-off toggle
+    settings.imNotifyOnDone = false;
+    const skipRes = await mgr.handleTurnFinishedEvent({ convId: 'conv-2', replyExcerpt: 'skip me' });
+    assert.equal(skipRes.skipped, 'notify-done-off');
+
+    mgr.stopAll();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Simplified DSH Subagent UI & Module #14 Remote Tab: clean 3-step controls, 3 recipes, folded advanced drawer & valid script', () => {
+  const html = createSidebarHtml();
+  // 7th Remote tab & QR onboarding controls
+  assert.match(html, /data-tab="remote"/);
+  assert.match(html, /id="tab-remote"/);
+  assert.match(html, /id="btnImQrFeishu"/);
+  assert.match(html, /id="btnImQrWecom"/);
+  assert.match(html, /id="imQrStage"/);
+  assert.match(html, /id="imFeishuChatBar"/);
+  assert.match(html, /id="btnImGenPair"/);
+  assert.match(html, /id="btnImSaveFeishu"/);
+  assert.match(html, /id="btnImSaveWecom"/);
+  assert.match(html, /id="btnImSaveWebhook"/);
+  // Simplified DSH subagent controls
+  assert.match(html, /id="segExtSimpleMode"/);
+  assert.match(html, /data-side-recipe="research"/);
+  assert.match(html, /data-side-recipe="code-test"/);
+  assert.match(html, /data-side-recipe="debug"/);
+  // Legacy power-user IDs remain intact inside collapsible <details>
+  assert.match(html, /<details[^>]*class="advanced"[\s\S]*id="inpExtQuickTask"/);
+  assert.match(html, /id="dshAttrCard"/);
+  // Generated UI script parses cleanly with zero syntax errors
+  const script = createSidebarScript();
+  assert.doesNotThrow(() => new Function(script));
+});
+
+test('Module #14 QR Code Onboarding: zero-dep ISO QR SVG generator, Feishu Device Reg auto-bind + AppLink & WeCom AIBot QR auto-claim', async () => {
+  // 1. Verify zero-dep ISO/IEC 18004 QR generator across short, Feishu, WeCom, and V8+ URLs
+  for (const sample of [
+    'Hello QR',
+    'https://open.feishu.cn/page/launcher?user_code=QGAJ-4TMR&from=onboard',
+    'https://work.weixin.qq.com/ai/qc/c?s=09KvHqiHo8TRnnXH&hide_more_btn=true&for_native=true',
+    'https://example.com/' + 'x'.repeat(145),
+  ]) {
+    const qr = encodeQrMatrix(sample, 'M');
+    assert.ok(qr.version >= 1 && qr.version <= 10);
+    assert.equal(qr.size, qr.version * 4 + 17);
+    // Finder top-left 7x7 outer border & center 3x3 dark checks + fixed dark module
+    assert.equal(qr.modules[0][0], 1);
+    assert.equal(qr.modules[3][3], 1);
+    assert.equal(qr.modules[qr.size - 8][8], 1);
+    const svg = renderQrSvg(sample, { pxSize: 196 });
+    assert.match(svg, /^<svg[^>]*viewBox="0 0 \d+ \d+"[^>]*width="196"/);
+    assert.match(svg, /<path d="M/);
+  }
+  assert.equal(typeof DirectWebSocket, 'function');
+
+  // 2. End-to-end Feishu & WeCom QR onboarding with mock fetch & mock WS
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-qr-'));
+  try {
+    const sockets = [];
+    class MockWs {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.sent = [];
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+      send(data) {
+        this.sent.push(data);
+        if (typeof data === 'string') {
+          try {
+            const p = JSON.parse(data);
+            if ((p?.cmd === 'aibot_subscribe' || p?.cmd === 'aibot_respond_msg' || p?.cmd === 'aibot_send_msg') && p?.headers?.req_id) {
+              queueMicrotask(() => {
+                this.onmessage?.({ data: JSON.stringify({ headers: { req_id: p.headers.req_id }, errcode: 0, errmsg: 'ok' }) });
+              });
+            }
+          } catch {}
+        }
+      }
+      close() { this.readyState = 3; }
+    }
+    MockWs.OPEN = 1;
+
+    let feishuPolls = 0;
+    let wecomPolls = 0;
+    const mockFetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/oauth/v1/app/registration')) {
+        const params = new URLSearchParams(String(opts.body || ''));
+        const action = params.get('action');
+        if (action === 'init') {
+          return { ok: true, status: 200, json: async () => ({ supported_auth_methods: ['client_secret'] }) };
+        }
+        if (action === 'begin') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              device_code: 'dev_code_xyz',
+              user_code: 'ABCD-1234',
+              verification_uri_complete: 'https://open.feishu.cn/page/launcher?user_code=ABCD-1234',
+              expires_in: 300,
+              interval: 1,
+            }),
+          };
+        }
+        if (action === 'poll') {
+          feishuPolls++;
+          if (feishuPolls === 1) {
+            return { ok: false, status: 400, json: async () => ({ error: 'authorization_pending' }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              client_id: 'cli_qr_auto_001',
+              client_secret: 'sec_qr_feishu_9999',
+              user_info: { open_id: 'ou_owner_qr_1', tenant_brand: 'feishu' },
+            }),
+          };
+        }
+      }
+      if (u.includes('/callback/ws/endpoint')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=99', ClientConfig: { PingInterval: 120 } } }) };
+      }
+      if (u.includes('/ai/qc/generate')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: { scode: 'SCODE_MOCK_88', auth_url: 'https://work.weixin.qq.com/ai/qc/c?s=SCODE_MOCK_88' } }),
+        };
+      }
+      if (u.includes('/ai/qc/query_result')) {
+        wecomPolls++;
+        if (wecomPolls === 1) {
+          return { ok: true, status: 200, json: async () => ({ data: { status: 'waiting' } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: { status: 'success', bot_info: { botid: 'aibot_qr_777', secret: 'wc_qr_secret_777' } } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, errcode: 0 }) };
+    };
+
+    let settings = { imBridgeEnabled: false, imFeishuEnabled: false, imWecomEnabled: false };
+    const mgr = createImBridgeManager({
+      configDir: root,
+      getSettings: () => settings,
+      updateSettings: patch => { settings = { ...settings, ...patch }; return settings; },
+      fetchImpl: mockFetch,
+      WebSocketImpl: MockWs,
+    });
+
+    // A) Feishu QR onboarding
+    const fStart = await mgr.startQrOnboarding('feishu', { pollIntervalMs: 25 });
+    assert.equal(fStart.ok, true);
+    assert.equal(fStart.imBridge.qrSession.status, 'waiting');
+    assert.match(fStart.imBridge.qrSession.qrSvg, /<svg/);
+    assert.match(fStart.imBridge.qrSession.qrUrl, /from=onboard/);
+
+    await new Promise(r => setTimeout(r, 120));
+    const snapF = mgr.getSnapshot();
+    assert.equal(snapF.qrSession.status, 'success');
+    assert.equal(settings.imFeishuAppId, 'cli_qr_auto_001');
+    assert.equal(snapF.feishu.boundUsers, 1);
+    assert.equal(snapF.feishu.hasPushChat, true);
+    assert.match(snapF.feishu.chatUrl, /applink\.feishu\.cn\/client\/bot\/open\?appId=cli_qr_auto_001/);
+    assert.match(snapF.feishu.chatQrSvg, /<svg/);
+    assert.equal(snapF.feishu.state, 'connected');
+
+    // B) WeCom Smart Robot QR onboarding + 5-min first-message owner auto-claim
+    const wStart = await mgr.startQrOnboarding('wecom', { pollIntervalMs: 25 });
+    assert.equal(wStart.ok, true);
+    assert.equal(wStart.imBridge.qrSession.status, 'waiting');
+    assert.match(wStart.imBridge.qrSession.qrSvg, /<svg/);
+
+    await new Promise(r => setTimeout(r, 120));
+    const snapW = mgr.getSnapshot();
+    assert.equal(snapW.qrSession.status, 'success');
+    assert.equal(settings.imWecomBotId, 'aibot_qr_777');
+    assert.equal(snapW.wecom.state, 'connected');
+    assert.ok(snapW.wecom.autoClaimRemainSec > 0, 'Should open 5-min auto-claim window for brand-new WeCom bot');
+
+    // First message to brand-new WeCom bot auto-claims owner and closes the window
+    const wecomSock = sockets.find(s => s.url.includes('openws.work.weixin.qq.com'));
+    assert.ok(wecomSock);
+    wecomSock.onmessage({
+      data: JSON.stringify({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'req_claim_1' },
+        body: { msgid: 'wc_claim_1', chattype: 'single', from: { userid: 'first_owner' }, msgtype: 'text', text: { content: '你好' } },
+      }),
+    });
+    await new Promise(r => setTimeout(r, 25));
+    const afterClaim = mgr.getSnapshot();
+    assert.equal(afterClaim.wecom.boundUsers, 1);
+    assert.equal(afterClaim.wecom.autoClaimRemainSec, 0);
+
+    // Second different user MUST be rejected once owner claimed
+    wecomSock.onmessage({
+      data: JSON.stringify({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'req_intruder_1' },
+        body: { msgid: 'wc_intruder_1', chattype: 'single', from: { userid: 'stranger_2' }, msgtype: 'text', text: { content: 'hello' } },
+      }),
+    });
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(mgr.getSnapshot().wecom.boundUsers, 1);
+
+    mgr.stopAll();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('IM remote bridge: awaitPromise CDP fix, silent background pinning (/list /use /new /open), pin-filtered push & DB reply reader', async () => {
+  // 1. Regression guard: async CDP page calls MUST pass awaitPromise: true so Promises do not serialize to {}
+  const injSrc = readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8');
+  assert.match(injSrc, /awaitPromise\s*\?\s*\{\s*awaitPromise:\s*true\s*\}/);
+  assert.match(injSrc, /remoteSendPrompt\([\s\S]{0,220}awaitPromise:\s*true/);
+  assert.match(injSrc, /remoteTriggerAction\([\s\S]{0,220}awaitPromise:\s*true/);
+  assert.match(injSrc, /remoteSwitchConversation\([\s\S]{0,220}awaitPromise:\s*true/);
+  assert.match(injSrc, /remoteNewConversation\([\s\S]{0,220}awaitPromise:\s*true/);
+  assert.match(injSrc, /triggerCompact\(\{ auto: false \}\)[\s\S]{0,120}awaitPromise:\s*true/);
+
+  // 2. Remote tab UI includes live active target conversation banner & unlock button
+  const html = createSidebarHtml();
+  assert.match(html, /id="imTargetConvBar"/);
+  assert.match(html, /id="imTargetConvTitle"/);
+  assert.match(html, /id="imTargetConvMeta"/);
+  assert.match(html, /id="btnImUnpinConv"/);
+
+  // 3. Silent background routing (/list, /use without switching desktop, bare /new, /open, /use auto, pin-filtered pushes)
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-conv-'));
+  try {
+    const desktopId = 'c8be2130-d431-45c6-82d8-794ff53bd5f8';
+    const convStore = [
+      { id: 'c8be2130-d431-45c6-82d8-794ff53bd5f8', shortId: 'c8be2130', title: 'AGY 插件开发', workspace: '全局对话', running: false },
+      { id: '40513a1a-73ac-4feb-947a-26f09fac60cc', shortId: '40513a1a', title: '电缆监测硬件方案设计', workspace: 'pipe', running: true },
+      { id: '9df0cc99-a532-4efa-938d-21f05612b9e3', shortId: '9df0cc99', title: '减脂增肌小程序需求文档', workspace: 'app', running: false },
+    ];
+    const desktopOpens = [];
+    const createdPrompts = [];
+    const sentPrompts = [];
+    const feishuPushes = [];
+    const webhookBodies = [];
+
+    class MockWs {
+      constructor() {
+        this.readyState = 1;
+        queueMicrotask(() => this.onopen?.());
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    const mockFetch = async (url, opts = {}) => {
+      const u = String(url);
+      if (u.includes('/callback/ws/endpoint')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1' } }) };
+      }
+      if (u.includes('/tenant_access_token/internal')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 't_mock', expire: 7200 }) };
+      }
+      if (u.includes('/open-apis/im/v1/messages')) {
+        feishuPushes.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ code: 0 }) };
+      }
+      webhookBodies.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 0 }) };
+    };
+
+    const mgr = createImBridgeManager({
+      configDir: root,
+      getSettings: () => ({
+        imBridgeEnabled: true,
+        imFeishuEnabled: true,
+        imFeishuAppId: 'cli_pin_test',
+        imWebhookEnabled: true,
+        imNotifyOnDone: true,
+      }),
+      getActiveTarget: pinnedId => {
+        const effId = pinnedId || desktopId;
+        const cur = convStore.find(c => c.id === effId) || convStore[0];
+        return {
+          convId: cur.id,
+          shortId: cur.shortId,
+          title: cur.title,
+          workspace: cur.workspace,
+          mode: pinnedId ? 'silent-pin' : 'follow-desktop',
+          pinnedConvId: pinnedId || '',
+          connected: true,
+          pageCount: 1,
+        };
+      },
+      fetchImpl: mockFetch,
+      WebSocketImpl: MockWs,
+      getRemoteRuntime: () => ({
+        resolveConversation: async cid => {
+          const cur = convStore.find(c => c.id === cid) || { id: cid, shortId: cid.slice(0, 8), title: '未知对话', workspace: '全局对话' };
+          return { convId: cur.id, shortId: cur.shortId, title: cur.title, workspace: cur.workspace };
+        },
+        getActiveConversation: async ({ targetConvId = '' } = {}) => {
+          const effId = targetConvId || desktopId;
+          const cur = convStore.find(c => c.id === effId) || convStore[0];
+          return { convId: cur.id, shortId: cur.shortId, title: cur.title, workspace: cur.workspace };
+        },
+        listConversations: async ({ pinnedConvId = '' } = {}) => {
+          const effId = pinnedConvId || desktopId;
+          const cur = convStore.find(c => c.id === effId) || convStore[0];
+          return {
+            active: { convId: cur.id, shortId: cur.shortId, title: cur.title, workspace: cur.workspace },
+            isPinned: Boolean(pinnedConvId),
+            desktopConvId: desktopId,
+            conversations: convStore.map(c => ({
+              ...c,
+              isActive: c.id === effId,
+              isPinned: Boolean(pinnedConvId && c.id === pinnedConvId),
+              isDesktopActive: c.id === desktopId,
+            })),
+          };
+        },
+        openConversationOnDesktop: async cid => {
+          desktopOpens.push(cid);
+          const cur = convStore.find(c => c.id === cid) || { id: cid, shortId: cid.slice(0, 8), title: '未知对话', workspace: '全局对话' };
+          return { ok: true, convId: cur.id, shortId: cur.shortId, title: cur.title, workspace: cur.workspace };
+        },
+        newConversation: async initPrompt => {
+          createdPrompts.push(initPrompt);
+          const nid = 'new00001-0000-4000-8000-000000000001';
+          convStore.unshift({ id: nid, shortId: 'new00001', title: '新后台对话', workspace: '全局对话', running: Boolean(initPrompt) });
+          return { ok: true, mode: 'background', submitted: Boolean(initPrompt), convId: nid, shortId: 'new00001', title: '新后台对话', workspace: '全局对话' };
+        },
+        sendPrompt: async (txt, { targetConvId = '' } = {}) => {
+          const effId = targetConvId || desktopId;
+          sentPrompts.push({ targetConvId, effId, txt });
+          const cur = convStore.find(c => c.id === effId) || convStore[0];
+          return { ok: true, mode: 'background', submitted: true, convId: cur.id, shortId: cur.shortId, title: cur.title, workspace: cur.workspace };
+        },
+        triggerAction: async () => ({ ok: true }),
+        captureScreenshot: async () => ({ ok: true, buffer: Buffer.from([1, 2, 3]) }),
+        toggleDsh: async () => ({ ok: true }),
+        getStatusMarkdown: async ({ targetConvId = '' } = {}) => `- **当前连接对话**：${targetConvId || desktopId}`,
+      }),
+    });
+
+    mgr.updateSecrets({ feishuAppSecret: 'sec_pin', webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/mock-conv' });
+    await new Promise(r => setTimeout(r, 30));
+
+    // Pair owner
+    const { code } = mgr.generatePairingCode();
+    const replies = [];
+    const send = text => mgr._handleInboundForTest({
+      platform: 'feishu',
+      msgId: 'm_' + Math.random(),
+      userId: 'ou_owner_conv',
+      chatId: 'oc_chat_conv',
+      chatType: 'single',
+      text,
+      reply: async (t, meta) => { replies.push({ text: t, meta }); },
+    });
+    await send(code);
+
+    // A) /list shows numbered conversations
+    replies.length = 0;
+    await send('/list');
+    assert.match(replies[0].text, /👉 \*\*1\.\*\* AGY 插件开发/);
+    assert.match(replies[0].text, /\*\*2\.\*\* 电缆监测硬件方案设计.*⚡运行中/);
+
+    // B) /use 2 silently pins WITHOUT touching desktop UI!
+    replies.length = 0;
+    await send('/use 2');
+    assert.equal(desktopOpens.length, 0, '/use MUST NOT switch desktop UI');
+    assert.match(replies[0].text, /已在后台静默锁定目标对话/);
+    assert.match(replies[0].text, /电缆监测硬件方案设计/);
+    assert.equal(mgr.getSnapshot().activeTarget.mode, 'silent-pin');
+    assert.equal(mgr.getSnapshot().activeTarget.convId, '40513a1a-73ac-4feb-947a-26f09fac60cc');
+
+    // C) Plain message delivers silently to pinned targetConvId (NOT desktopId!)
+    replies.length = 0;
+    await send('帮我总结方案');
+    assert.equal(sentPrompts[0].targetConvId, '40513a1a-73ac-4feb-947a-26f09fac60cc');
+    assert.match(replies[0].text, /📌 \*\*目标对话\*\*：\*\*电缆监测硬件方案设计\*\*（pipe · `40513a1a`）/);
+    assert.match(replies[0].text, /后台静默投递/);
+
+    // D) Pin-filtered push: desktop convA finishing MUST NOT spam Feishu while pinned to convB!
+    feishuPushes.length = 0;
+    webhookBodies.length = 0;
+    await mgr.handleTurnFinishedEvent({
+      convId: desktopId,
+      convTitle: 'AGY 插件开发',
+      convWorkspace: '全局对话',
+      replyExcerpt: '桌面自己的普通对话',
+      costLine: '上下文 10%',
+    });
+    assert.equal(feishuPushes.length, 0, 'Desktop convA turn must NOT spam Feishu while pinned to convB');
+
+    // ConvB finishing DOES push to Feishu, strips leading "Agent said", and includes quota
+    await mgr.handleTurnFinishedEvent({
+      convId: '40513a1a-73ac-4feb-947a-26f09fac60cc',
+      convTitle: '电缆监测硬件方案设计',
+      convWorkspace: 'pipe',
+      replyExcerpt: 'Agent said\n已完成硬件选型总结！',
+      costLine: '上下文 18%',
+      quotaLine: '配额 Gemini 5h 77%/周 37%',
+    });
+    assert.equal(feishuPushes.length, 1);
+    const cardMd = JSON.parse(feishuPushes[0].content).elements[0].content;
+    assert.match(cardMd, /📌 \*\*来自对话\*\*：\*\*电缆监测硬件方案设计\*\*（pipe · `40513a1a`）/);
+    assert.doesNotMatch(cardMd, /Agent said/);
+    assert.match(cardMd, /已完成硬件选型总结！/);
+    assert.match(cardMd, /Gemini 5h 77%\/周 37%/);
+
+    // E) Explicit /open opens pinned conversation on desktop ONLY when asked
+    replies.length = 0;
+    await send('/open');
+    assert.equal(desktopOpens.length, 1);
+    assert.equal(desktopOpens[0], '40513a1a-73ac-4feb-947a-26f09fac60cc');
+
+    // F) Bare /new enters pending background-create mode; next plain message creates & pins silently
+    replies.length = 0;
+    await send('/new');
+    assert.equal(createdPrompts.length, 0);
+    assert.match(replies[0].text, /已进入后台静默新建模式/);
+    replies.length = 0;
+    await send('帮我调研后台方案');
+    assert.equal(createdPrompts[0], '帮我调研后台方案');
+    assert.equal(desktopOpens.length, 1, 'Background /new MUST NOT open on desktop');
+    assert.equal(mgr.getSnapshot().feishu.pinnedConvId, 'new00001-0000-4000-8000-000000000001');
+
+    // G) /use auto unpins back to follow-desktop mode
+    replies.length = 0;
+    await send('/use auto');
+    assert.equal(mgr.getSnapshot().feishu.pinnedConvId, '');
+    assert.equal(mgr.getSnapshot().activeTarget.mode, 'follow-desktop');
+
+    // H) telemetryEngine.getLatestConversationReply extracts reply after step_type=101 (agentapi send-message)
+    const { DatabaseSync } = await import('node:sqlite');
+    const convDir = join(root, 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const encV = n => { const o = []; let v = BigInt(n); while (v >= 0x80n) { o.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; } o.push(Number(v)); return Buffer.from(o); };
+    const pbB = (fn, b) => { const buf = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8'); return Buffer.concat([encV((fn << 3) | 2), encV(buf.length), buf]); };
+    const db = new DatabaseSync(join(convDir, 'bg-conv-1.db'));
+    db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, metadata blob, step_payload blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);');
+    db.prepare('INSERT INTO steps VALUES (0, 14, 3, NULL, NULL)').run();
+    db.prepare('INSERT INTO steps VALUES (1, 15, 3, NULL, ?)').run(pbB(20, pbB(1, '第一轮回复')));
+    db.prepare('INSERT INTO steps VALUES (2, 101, 3, NULL, NULL)').run();
+    db.prepare('INSERT INTO steps VALUES (3, 15, 3, NULL, ?)').run(pbB(20, pbB(1, '后台静默第二轮回复')));
+    db.close();
+    const te = createTelemetryEngine({ conversationDirs: [convDir] });
+    const latest = te.getLatestConversationReply('bg-conv-1');
+    assert.equal(latest.totalSteps, 4);
+    assert.equal(latest.replyStepIdx, 3);
+    assert.equal(latest.replyText, '后台静默第二轮回复');
+    assert.equal(latest.hasRunning, false);
+
+    mgr.stopAll();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

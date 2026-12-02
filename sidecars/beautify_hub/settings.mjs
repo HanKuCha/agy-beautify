@@ -149,6 +149,17 @@ export const MODULES_CATALOG = [
     defaultEnabled: false,
     conflictRisk: 'low',
   },
+  {
+    id: 'imBridge',
+    settingKey: 'imBridgeEnabled',
+    name: '飞书 / 企业微信智能机器人远程桥接',
+    shortName: '远程桥接',
+    icon: '📱',
+    category: '网络系统',
+    desc: '免公网 IP 长连接打通飞书与企业微信智能机器人，支持手机发指令、审批放行、查状态/截屏及任务完成/卡审批推送（默认关闭）',
+    defaultEnabled: false,
+    conflictRisk: 'low',
+  },
 ];
 
 export const MODULE_PROFILES = [
@@ -297,6 +308,17 @@ export const DEFAULT_SETTINGS = {
   extSubagentMaxConcurrent: 2,
   extSubagentCooldownSec: 2,
   extSubagentShowDrawer: true,
+  // Module 14: Zero-Dependency IM Remote Bridge (Feishu WS + WeCom Smart Robot WS + Group Webhook)
+  imBridgeEnabled: false,
+  imFeishuEnabled: false,
+  imFeishuAppId: '',
+  imFeishuDomain: 'feishu', // 'feishu' | 'lark'
+  imWecomEnabled: false,
+  imWecomBotId: '',
+  imWecomWsUrl: 'wss://openws.work.weixin.qq.com',
+  imWebhookEnabled: false,
+  imNotifyOnDone: true,
+  imNotifyOnApproval: true,
   // History
   recentReveals: [],
 };
@@ -1067,6 +1089,18 @@ function sanitizeSettings(raw) {
     extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 3, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),
     extSubagentCooldownSec: Math.round(clamp(obj.extSubagentCooldownSec, 0, 30, DEFAULT_SETTINGS.extSubagentCooldownSec)),
     extSubagentShowDrawer: bool('extSubagentShowDrawer', DEFAULT_SETTINGS.extSubagentShowDrawer),
+    imBridgeEnabled: bool('imBridgeEnabled', DEFAULT_SETTINGS.imBridgeEnabled),
+    imFeishuEnabled: bool('imFeishuEnabled', DEFAULT_SETTINGS.imFeishuEnabled),
+    imFeishuAppId: typeof obj.imFeishuAppId === 'string' ? obj.imFeishuAppId.trim().slice(0, 120) : DEFAULT_SETTINGS.imFeishuAppId,
+    imFeishuDomain: oneOf(obj.imFeishuDomain, ['feishu', 'lark'], DEFAULT_SETTINGS.imFeishuDomain),
+    imWecomEnabled: bool('imWecomEnabled', DEFAULT_SETTINGS.imWecomEnabled),
+    imWecomBotId: typeof obj.imWecomBotId === 'string' ? obj.imWecomBotId.trim().slice(0, 120) : DEFAULT_SETTINGS.imWecomBotId,
+    imWecomWsUrl: typeof obj.imWecomWsUrl === 'string' && /^wss?:\/\//i.test(obj.imWecomWsUrl.trim())
+      ? obj.imWecomWsUrl.trim().slice(0, 240)
+      : DEFAULT_SETTINGS.imWecomWsUrl,
+    imWebhookEnabled: bool('imWebhookEnabled', DEFAULT_SETTINGS.imWebhookEnabled),
+    imNotifyOnDone: bool('imNotifyOnDone', DEFAULT_SETTINGS.imNotifyOnDone),
+    imNotifyOnApproval: bool('imNotifyOnApproval', DEFAULT_SETTINGS.imNotifyOnApproval),
     recentReveals: history,
   };
 }

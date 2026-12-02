@@ -5,8 +5,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanPluginConflicts } from './conflict_detector.mjs';
 import { buildTaskMonitorSnapshot, createExtSubagentManager } from './ext_subagent.mjs';
+import { createImBridgeManager } from './im_bridge.mjs';
 import { startBeautifyInjector } from './injector.mjs';
-import { ensureLoopbackNoProxy } from './loopback_fetch.mjs';
+import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
 import { previewOfficeFile, statOfficeFile } from './office_preview.mjs';
 import { openTargetWithDefaultApp, openTerminalInFolder, revealInFileManager } from './path_utils.mjs';
 import { createProxyBridge, getProxyLauncherDir } from './proxy_bridge.mjs';
@@ -139,6 +140,555 @@ const extSubagent = createExtSubagentManager({
   },
 });
 extSubagent.syncFromSettings(settingsStore.read());
+
+function formatQuotaLine(quotas) {
+  const list = Array.isArray(quotas) ? quotas : (Array.isArray(quotas?.groups) ? quotas.groups : []);
+  if (!list.length) return '';
+  const parts = [];
+  for (const g of list.slice(0, 2)) {
+    const shortName = String(g?.name || g?.label || '额度')
+      .replace(/\s*Models?\s*$/i, '')
+      .replace(/Claude and GPT/i, 'Claude/GPT')
+      .trim();
+    const wins = Array.isArray(g?.windows) ? g.windows : [];
+    const win5h = wins.find(w => w?.window === '5h' && typeof w?.remainingFraction === 'number');
+    const winWk = wins.find(w => w?.window === 'weekly' && typeof w?.remainingFraction === 'number');
+    if (win5h || winWk) {
+      const segs = [];
+      if (win5h) segs.push(`5h ${Math.round(win5h.remainingFraction * 100)}%`);
+      if (winWk) segs.push(`周 ${Math.round(winWk.remainingFraction * 100)}%`);
+      parts.push(`${shortName} ${segs.join('/')}`);
+    } else if (typeof g?.remainingFraction === 'number') {
+      parts.push(`${shortName} ${Math.round(g.remainingFraction * 100)}%`);
+    } else if (typeof g?.remainingPct === 'number' || typeof g?.pct === 'number') {
+      parts.push(`${shortName} ${Math.round(g.remainingPct ?? g.pct ?? 0)}%`);
+    }
+  }
+  return parts.join(' · ');
+}
+
+function resolveConversationLabel(convId, fallbackTitle = '', fallbackWorkspace = '') {
+  const cid = String(convId || '').trim();
+  const meta = cid ? telemetryEngine.getConversationMeta(cid) : null;
+  const title = (meta?.title || String(fallbackTitle || '').trim() || (cid ? `会话 ${cid.slice(0, 8)}` : '当前对话')).slice(0, 64);
+  const workspace = meta?.workspace || String(fallbackWorkspace || '').trim() || '全局对话';
+  return {
+    convId: cid,
+    shortId: cid ? cid.slice(0, 8) : '',
+    title,
+    workspace,
+  };
+}
+
+let cachedAgentApiExec = undefined;
+function resolveAgentApiExec() {
+  if (cachedAgentApiExec !== undefined) return cachedAgentApiExec;
+  const home = homedir();
+  const isWin = process.platform === 'win32';
+  const candidates = isWin
+    ? [
+      join(home, '.gemini', 'antigravity', 'bin', 'agentapi.bat'),
+      join(home, '.gemini', 'antigravity-ide', 'bin', 'agentapi.bat'),
+      join(home, '.gemini', 'antigravity-cli', 'bin', 'agentapi.bat'),
+    ]
+    : [
+      join(home, '.gemini', 'antigravity', 'bin', 'agentapi'),
+      join(home, '.gemini', 'antigravity-ide', 'bin', 'agentapi'),
+      join(home, '.gemini', 'antigravity-cli', 'bin', 'agentapi'),
+    ];
+  for (const cand of candidates) {
+    if (!existsSync(cand)) continue;
+    if (isWin && /\.bat$/i.test(cand)) {
+      try {
+        const txt = readFileSync(cand, 'utf8');
+        const m = txt.match(/"([^"]+language_server[^"]*)"/i);
+        if (m?.[1] && existsSync(m[1])) {
+          cachedAgentApiExec = { command: m[1], prefixArgs: ['agentapi'] };
+          return cachedAgentApiExec;
+        }
+      } catch {}
+    } else {
+      cachedAgentApiExec = { command: cand, prefixArgs: [] };
+      return cachedAgentApiExec;
+    }
+  }
+  cachedAgentApiExec = null;
+  return null;
+}
+
+function runAgentApi(subArgs = [], { timeoutMs = 15_000 } = {}) {
+  const exec = resolveAgentApiExec();
+  if (!exec) return Promise.resolve({ ok: false, error: '未检测到 Antigravity 官方 agentapi 可执行程序' });
+  return new Promise(resolvePromise => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = res => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(res);
+    };
+    const child = spawn(exec.command, [...exec.prefixArgs, ...subArgs], {
+      env: process.env,
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ ok: false, error: 'agentapi 调用超时' });
+    }, timeoutMs);
+    child.stdout?.on('data', d => { stdout += d.toString('utf8'); });
+    child.stderr?.on('data', d => { stderr += d.toString('utf8'); });
+    child.on('error', err => finish({ ok: false, error: err?.message || '启动 agentapi 失败' }));
+    child.on('close', code => {
+      let data = null;
+      try { data = JSON.parse(stdout.trim()); } catch {}
+      if (code === 0) {
+        finish({ ok: true, stdout: stdout.trim(), stderr: stderr.trim(), data });
+      } else {
+        finish({ ok: false, error: (stderr || stdout || `agentapi 退出码 ${code}`).trim().slice(0, 220), stdout, stderr });
+      }
+    });
+  });
+}
+
+function buildConvServiceHeaders() {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!addr || !csrf) return null;
+  return {
+    baseUrl: `http://${addr}/product.v1.ConversationService`,
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrf,
+    },
+  };
+}
+
+async function listOfficialConversations(limit = 12) {
+  const svc = buildConvServiceHeaders();
+  if (!svc) return [];
+  try {
+    const res = await loopbackFetch(`${svc.baseUrl}/ListConversations`, {
+      method: 'POST',
+      headers: svc.headers,
+      body: JSON.stringify({ pageSize: Math.max(5, Math.min(30, Number(limit) || 12)), includeArchived: false }),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => ({}));
+    return Array.isArray(data?.conversations) ? data.conversations : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getOfficialConversation(convId) {
+  const cid = String(convId || '').trim();
+  const svc = buildConvServiceHeaders();
+  if (!cid || !svc) return null;
+  try {
+    const res = await loopbackFetch(`${svc.baseUrl}/GetConversation`, {
+      method: 'POST',
+      headers: svc.headers,
+      body: JSON.stringify({ conversationId: cid }),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.conversation || data || null;
+  } catch {
+    return null;
+  }
+}
+
+async function createOfficialConversation({ prompt = '', title = '', projectId = '', model = '' } = {}) {
+  const svc = buildConvServiceHeaders();
+  if (!svc) return { ok: false, error: '未检测到 Antigravity 本地服务地址 (ANTIGRAVITY_LS_ADDRESS)' };
+  const cleanPrompt = String(prompt || '').trim();
+  const body = {};
+  if (title) body.title = String(title).trim().slice(0, 80);
+  if (projectId && projectId !== 'outside-of-project') body.projectId = String(projectId).trim();
+  if (model) body.model = String(model).trim();
+  if (cleanPrompt) body.prompt = [{ text: cleanPrompt }];
+  try {
+    const res = await loopbackFetch(`${svc.baseUrl}/CreateConversation`, {
+      method: 'POST',
+      headers: svc.headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await res.json().catch(() => ({}));
+    const conv = data?.conversation || data;
+    const cid = String(conv?.id || '').trim();
+    if (!res.ok || !cid) {
+      return { ok: false, error: data?.message || `创建后台对话失败 (HTTP ${res.status})` };
+    }
+    return {
+      ok: true,
+      convId: cid,
+      shortId: cid.slice(0, 8),
+      title: conv?.annotations?.title || conv?.state?.summary || title || '新后台对话',
+      runState: conv?.state?.runState || '',
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || '创建后台对话超时' };
+  }
+}
+
+// Lightweight background completion watcher for silent remote turns (runs ONLY while a background remote turn is active)
+const bgWatchedConvs = new Map();
+let bgWatchTimer = null;
+
+function stopAllBackgroundWatches() {
+  bgWatchedConvs.clear();
+  if (bgWatchTimer) {
+    clearInterval(bgWatchTimer);
+    bgWatchTimer = null;
+  }
+}
+
+async function pollBackgroundWatchesOnce() {
+  if (!bgWatchedConvs.size) {
+    if (bgWatchTimer) { clearInterval(bgWatchTimer); bgWatchTimer = null; }
+    return;
+  }
+  const now = Date.now();
+  for (const [cid, w] of [...bgWatchedConvs.entries()]) {
+    if (now - w.startedAt > 20 * 60_000) {
+      bgWatchedConvs.delete(cid);
+      continue;
+    }
+    try {
+      const [official, latest] = await Promise.all([
+        getOfficialConversation(cid),
+        Promise.resolve(telemetryEngine.getLatestConversationReply(cid)),
+      ]);
+      const runState = official?.state?.runState || '';
+      if (runState === 'RUN_STATE_RUNNING' || latest?.hasRunning) {
+        w.seenRunning = true;
+      }
+      const isIdle = runState ? runState === 'RUN_STATE_IDLE' : !latest?.hasRunning;
+      const hasNewReply = Boolean(latest && latest.replyStepIdx > w.baselineReplyIdx && latest.replyText);
+      const finishedAfterRun = isIdle && w.seenRunning && (now - w.startedAt > 3000);
+      if (isIdle && (hasNewReply || finishedAfterRun)) {
+        bgWatchedConvs.delete(cid);
+        // Short settle delay so SQLite WAL flushes the final step_payload cleanly
+        await new Promise(r => setTimeout(r, 250));
+        const finalLatest = telemetryEngine.getLatestConversationReply(cid) || latest;
+        const officialTitle = official?.annotations?.title || official?.state?.summary || '';
+        const label = resolveConversationLabel(cid, officialTitle);
+        const ctx = telemetryEngine.getConversationMetrics(cid);
+        const costLine = ctx?.contextPct !== undefined ? `上下文 ${Math.round(ctx.contextPct)}%` : '';
+        const quotas = await telemetryEngine.fetchQuota().catch(() => null);
+        const qText = formatQuotaLine(quotas);
+        const qLine = qText ? `配额 ${qText}` : '';
+        const replyText = (finalLatest && finalLatest.replyStepIdx > w.baselineReplyIdx && finalLatest.replyText)
+          ? finalLatest.replyText
+          : (finalLatest?.replyText || '');
+        await imBridge.handleTurnFinishedEvent({
+          convId: cid,
+          convTitle: label.title,
+          convWorkspace: label.workspace,
+          replyExcerpt: replyText,
+          costLine,
+          quotaLine: qLine,
+          source: 'background',
+        });
+      }
+    } catch {}
+  }
+  if (!bgWatchedConvs.size && bgWatchTimer) {
+    clearInterval(bgWatchTimer);
+    bgWatchTimer = null;
+  }
+}
+
+function watchBackgroundConversation(convId, baselineReplyIdx = -1) {
+  const cid = String(convId || '').trim();
+  if (!cid) return;
+  bgWatchedConvs.set(cid, {
+    convId: cid,
+    baselineReplyIdx: Number.isFinite(Number(baselineReplyIdx)) ? Number(baselineReplyIdx) : -1,
+    startedAt: Date.now(),
+    seenRunning: false,
+  });
+  if (!bgWatchTimer) {
+    bgWatchTimer = setInterval(() => { void pollBackgroundWatchesOnce(); }, 1500);
+    bgWatchTimer.unref?.();
+  }
+}
+
+async function sendSilentBackgroundMessage(convId, text, { platform = 'feishu' } = {}) {
+  const cid = String(convId || '').trim();
+  if (!cid) return { ok: false, error: '未指定目标对话 ID' };
+  const before = telemetryEngine.getLatestConversationReply(cid);
+  const official = await getOfficialConversation(cid);
+  if (!before?.totalSteps && !official?.state?.summary) {
+    return { ok: false, uninitialized: true, error: '该对话尚无历史消息（空草稿），请先用 /new 你的需求 创建后台对话，或在桌面发出首条消息后再静默连接' };
+  }
+  const msgTitle = platform === 'wecom' ? '来自企业微信的远程指令' : '来自飞书的远程指令';
+  const sendRes = await runAgentApi(['send-message', '--title', msgTitle, cid, String(text || '').trim()]);
+  if (!sendRes.ok) {
+    return { ok: false, error: sendRes.error || 'agentapi 后台投递失败' };
+  }
+  watchBackgroundConversation(cid, before?.replyStepIdx ?? -1);
+  const label = resolveConversationLabel(cid, official?.annotations?.title || official?.state?.summary || '');
+  return {
+    ok: true,
+    mode: 'background',
+    submitted: true,
+    ...label,
+  };
+}
+
+async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {}) {
+  const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
+  const desktopConvId = snap?.convId || injectorRef?.getActiveTarget?.()?.convId || extSubagent.readState().activeConversationId || '';
+  const effectiveActiveId = String(pinnedConvId || '').trim() || desktopConvId;
+  const official = await listOfficialConversations(limit + 4);
+  const recentLocal = telemetryEngine.listRecentConversations(limit + 6);
+  const localById = new Map(recentLocal.map(x => [x.id, x]));
+  const sidebarList = Array.isArray(snap?.sidebarConversations) ? snap.sidebarConversations : [];
+  const sidebarById = new Map(sidebarList.map(x => [x.id, x]));
+
+  const merged = [];
+  const seen = new Set();
+  const pushConv = ({ id, title = '', workspace = '', runState = '', projectId = '', updatedAtMs = 0 }) => {
+    const cid = String(id || '').trim();
+    if (!cid || seen.has(cid)) return;
+    seen.add(cid);
+    const local = localById.get(cid);
+    const sb = sidebarById.get(cid);
+    const meta = telemetryEngine.getConversationMeta(cid);
+    const resolvedTitle = (title || meta?.title || local?.title || sb?.title || (cid === desktopConvId ? snap?.title : '') || `未命名对话 (${cid.slice(0, 8)})`).trim();
+    const resolvedWs = (workspace || meta?.workspace || local?.workspace || (cid === desktopConvId ? snap?.workspaceHint : '') || '全局对话').trim();
+    const running = runState === 'RUN_STATE_RUNNING' || (cid === desktopConvId && Boolean(snap?.busy));
+    merged.push({
+      id: cid,
+      shortId: cid.slice(0, 8),
+      title: resolvedTitle.slice(0, 60),
+      workspace: resolvedWs,
+      projectId: projectId || '',
+      running,
+      isActive: Boolean(effectiveActiveId && cid === effectiveActiveId),
+      isPinned: Boolean(pinnedConvId && cid === pinnedConvId),
+      isDesktopActive: Boolean(desktopConvId && cid === desktopConvId),
+      updatedAtMs: updatedAtMs || local?.updatedAtMs || 0,
+    });
+  };
+
+  for (const c of official) {
+    pushConv({
+      id: c.id,
+      title: c.annotations?.title || c.state?.summary || '',
+      runState: c.state?.runState || '',
+      projectId: c.metadata?.projectId || '',
+      updatedAtMs: Date.parse(c.state?.updateTime || '') || 0,
+    });
+  }
+  for (const r of recentLocal) {
+    pushConv({ id: r.id, title: r.title, workspace: r.workspace, updatedAtMs: r.updatedAtMs });
+  }
+  for (const s of sidebarList) {
+    pushConv({ id: s.id, title: s.title });
+  }
+  if (desktopConvId && !seen.has(desktopConvId)) {
+    pushConv({ id: desktopConvId, title: snap?.title || '', workspace: snap?.workspaceHint || '' });
+  }
+  if (pinnedConvId && !seen.has(pinnedConvId)) {
+    pushConv({ id: pinnedConvId });
+  }
+
+  let items = merged.slice(0, limit);
+  if (effectiveActiveId && !items.some(x => x.id === effectiveActiveId)) {
+    const activeItem = merged.find(x => x.id === effectiveActiveId);
+    if (activeItem) items = [activeItem, ...items.slice(0, limit - 1)];
+  }
+  const activeLabel = resolveConversationLabel(effectiveActiveId, effectiveActiveId === desktopConvId ? (snap?.title || '') : '', effectiveActiveId === desktopConvId ? (snap?.workspaceHint || '') : '');
+  return {
+    active: activeLabel,
+    isPinned: Boolean(pinnedConvId),
+    desktopConvId,
+    conversations: items,
+  };
+}
+
+function getActiveRemoteTargetSummary(pinnedConvId = '') {
+  const t = injectorRef?.getActiveTarget?.() || { convId: '', pageTitle: '', pageCount: 0 };
+  const desktopCid = t.convId || extSubagent.readState().activeConversationId || '';
+  const sepIdx = t.pageTitle ? t.pageTitle.lastIndexOf(' - ') : -1;
+  const fallbackTitle = sepIdx > 0 ? t.pageTitle.slice(0, sepIdx).trim() : (t.pageTitle || '');
+  const fallbackWsRaw = sepIdx > 0 ? t.pageTitle.slice(sepIdx + 3).trim() : '';
+  const fallbackWs = /^Outside of Project$/i.test(fallbackWsRaw) ? '全局对话' : fallbackWsRaw;
+  const desktopLabel = resolveConversationLabel(desktopCid, fallbackTitle, fallbackWs);
+  const pinned = String(pinnedConvId || '').trim();
+  const label = pinned ? resolveConversationLabel(pinned) : desktopLabel;
+  return {
+    ...label,
+    mode: pinned ? 'silent-pin' : 'follow-desktop',
+    pinnedConvId: pinned,
+    desktopConvId: desktopCid,
+    desktopTitle: desktopLabel.title,
+    backgroundCapable: Boolean(resolveAgentApiExec() && buildConvServiceHeaders()),
+    connected: Boolean(pinned ? (resolveAgentApiExec() || t.pageCount > 0) : t.pageCount > 0),
+    pageCount: t.pageCount,
+  };
+}
+
+const imBridge = createImBridgeManager({
+  configDir: getConfigDir(),
+  getSettings: () => settingsStore.read(),
+  getActiveTarget: pinnedConvId => getActiveRemoteTargetSummary(pinnedConvId),
+  updateSettings: patch => {
+    const next = settingsStore.update(patch || {});
+    sidecarRev++;
+    void injectorRef?.tick();
+    return next;
+  },
+  onChanged: () => {
+    sidecarRev++;
+  },
+  getRemoteRuntime: () => ({
+    resolveConversation: async convId => {
+      const official = await getOfficialConversation(convId);
+      return resolveConversationLabel(convId, official?.annotations?.title || official?.state?.summary || '');
+    },
+    getActiveConversation: async ({ targetConvId = '' } = {}) => {
+      const pinned = String(targetConvId || '').trim();
+      if (pinned) {
+        const official = await getOfficialConversation(pinned);
+        return { ...resolveConversationLabel(pinned, official?.annotations?.title || official?.state?.summary || ''), mode: 'background' };
+      }
+      const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
+      const cid = snap?.convId || injectorRef?.getActiveTarget?.()?.convId || '';
+      return { ...resolveConversationLabel(cid, snap?.title || '', snap?.workspaceHint || ''), mode: 'desktop' };
+    },
+    listConversations: async ({ pinnedConvId = '' } = {}) => await buildRemoteConversationList(10, { pinnedConvId }),
+    openConversationOnDesktop: async convId => {
+      if (!injectorRef) return { ok: false, error: '页面桥接未就绪' };
+      const res = await injectorRef.switchRemoteConversation(convId);
+      if (!res?.ok) return res;
+      const label = resolveConversationLabel(res.convId || convId, res.title || '', res.workspaceHint || '');
+      sidecarRev++;
+      void injectorRef.tick();
+      return { ...res, ...label };
+    },
+    newConversation: async (initialPrompt = '', { title = '', projectId = '', model = '', platform = 'feishu' } = {}) => {
+      const cleanPrompt = String(initialPrompt || '').trim();
+      if (cleanPrompt && buildConvServiceHeaders()) {
+        const created = await createOfficialConversation({ prompt: cleanPrompt, title, projectId, model });
+        if (created.ok) {
+          watchBackgroundConversation(created.convId, -1);
+          const label = resolveConversationLabel(created.convId, created.title || title || '新后台对话');
+          sidecarRev++;
+          return { ok: true, mode: 'background', submitted: true, ...label };
+        }
+        return created;
+      }
+      if (!buildConvServiceHeaders()) {
+        if (!injectorRef) return { ok: false, error: '未检测到本地 Antigravity 服务且页面桥接未就绪' };
+        const res = await injectorRef.createRemoteConversation(cleanPrompt);
+        if (!res?.ok) return res;
+        const label = resolveConversationLabel(res.convId || '', res.title || '新对话', res.workspaceHint || '');
+        sidecarRev++;
+        void injectorRef.tick();
+        return { ...res, mode: 'desktop', ...label };
+      }
+      return { ok: true, pendingPrompt: true, mode: 'background' };
+    },
+    sendPrompt: async (text, { targetConvId = '', platform = 'feishu' } = {}) => {
+      const pinned = String(targetConvId || '').trim();
+      const desktopTarget = injectorRef?.getActiveTarget?.()?.convId || '';
+      const destConvId = pinned || desktopTarget;
+      // Silent background delivery via official agentapi send-message (zero desktop UI switching / zero focus stealing!)
+      if (destConvId && resolveAgentApiExec()) {
+        const bgRes = await sendSilentBackgroundMessage(destConvId, text, { platform });
+        if (bgRes.ok) return bgRes;
+        // If targeting the currently open empty desktop draft, gracefully fall back to DOM composer once
+        if (!pinned && bgRes.uninitialized && injectorRef) {
+          const domRes = await injectorRef.sendRemotePrompt(text, { submit: true });
+          if (!domRes?.ok) return domRes;
+          const label = resolveConversationLabel(domRes.convId || '', domRes.title || '', domRes.workspaceHint || '');
+          return { ...domRes, mode: 'desktop', ...label };
+        }
+        if (pinned || destConvId !== desktopTarget) return bgRes;
+      }
+      if (!injectorRef) return { ok: false, error: '页面桥接未就绪且未检测到 agentapi' };
+      const res = await injectorRef.sendRemotePrompt(text, { submit: true });
+      if (!res?.ok) return res;
+      const label = resolveConversationLabel(res.convId || '', res.title || '', res.workspaceHint || '');
+      return { ...res, mode: 'desktop', ...label };
+    },
+    triggerAction: async kind => (injectorRef ? await injectorRef.triggerRemoteAction(kind) : { ok: false, error: '页面桥接未就绪' }),
+    captureScreenshot: async () => (injectorRef ? await injectorRef.captureRemoteScreenshot() : { ok: false, error: '页面桥接未就绪' }),
+    toggleDsh: async (wantOn, { targetConvId = '' } = {}) => {
+      const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
+      const cid = String(targetConvId || '').trim() || snap?.convId || extSubagent.readState().activeConversationId || '';
+      if (wantOn && !settingsStore.read().extSubagentEnabled) {
+        const next = settingsStore.update({ extSubagentEnabled: true });
+        extSubagent.syncFromSettings(next);
+      }
+      if (cid) extSubagent.setConversationOverride(cid, wantOn ? 'on' : 'off');
+      else {
+        const next = settingsStore.update({ extSubagentEnabled: true, extSubagentGlobalEnabled: wantOn });
+        extSubagent.syncFromSettings(next);
+      }
+      sidecarRev++;
+      void injectorRef?.tick();
+      return { ok: true };
+    },
+    getStatusMarkdown: async ({ targetConvId = '' } = {}) => {
+      const pinned = String(targetConvId || '').trim();
+      const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
+      const desktopCid = snap?.convId || extSubagent.readState().activeConversationId || '';
+      const cid = pinned || desktopCid;
+      const official = cid ? await getOfficialConversation(cid) : null;
+      const label = resolveConversationLabel(
+        cid,
+        official?.annotations?.title || official?.state?.summary || (cid === desktopCid ? snap?.title : '') || '',
+        cid === desktopCid ? (snap?.workspaceHint || '') : '',
+      );
+      const ctx = telemetryEngine.getConversationMetrics(cid);
+      const quotas = await telemetryEngine.fetchQuota();
+      const usage = readUsageCached(false);
+      const dsh = extSubagent.getSnapshot(cid);
+      const isRunning = official?.state?.runState === 'RUN_STATE_RUNNING'
+        || Boolean(ctx?.activity?.running)
+        || (cid === desktopCid && Boolean(snap?.busy));
+      const waitingApproval = cid === desktopCid && Boolean(snap?.waitingApproval);
+      const stLabel = waitingApproval
+        ? `⚠️ 等待审批 (${snap.approvalLabel || '请确认'})`
+        : isRunning
+          ? `⚡ 正在后台执行${ctx?.activity?.activeTool?.label ? `（${ctx.activity.activeTool.label}）` : ''}`
+          : '✅ 空闲待命';
+      const modeLabel = pinned
+        ? '🔇 后台静默锁定（不切换、不打扰电脑桌面）'
+        : '🖥️ 后台静默投递 · 默认跟随桌面当前对话';
+      const qLines = formatQuotaLine(quotas);
+      const todayUsd = Number(usage?.totals?.today?.costUsd ?? usage?.today?.costUsd ?? 0);
+      const usedK = Math.round((ctx?.usedContext || 0) / 1000);
+      const modelLabel = ctx?.modelName || (cid === desktopCid ? snap?.modelName : '') || '';
+      const lines = [
+        `- **连接模式**：${modeLabel}`,
+        `- **当前连接对话**：${label.title}（${label.workspace}${label.shortId ? ` · \`${label.shortId}\`` : ''}）`,
+        `- **运行状态**：${stLabel}`,
+        modelLabel ? `- **当前模型**：${modelLabel}` : '',
+        ctx?.contextPct !== undefined ? `- **上下文占比**：${Math.round(ctx.contextPct)}% (${usedK}K)` : '',
+        qLines ? `- **配额余量**：${qLines}` : '',
+        `- **今日预估花费**：$${todayUsd.toFixed(4)}`,
+        `- **外部 DSH 子代理**：${dsh.effective ? `已开启 (${dsh.dshModelKey || '自动'}) · 运行中 ${dsh.runningCount || 0}` : '已关闭'}`,
+        '',
+        '💡 `/list` 查对话 · `/use 序号` 后台静默锁定 · `/new 需求` 后台新建 · `/use auto` 恢复跟随桌面',
+      ].filter(x => x !== '');
+      return lines.join('\n');
+    },
+  }),
+});
+imBridge.syncFromSettings(settingsStore.read());
 
 function bumpAckRev(payload) {
   const r = Number(payload?.clientRev);
@@ -298,6 +848,8 @@ function enterSafeMode() {
   const next = settingsStore.update(patch);
   extSubagent.syncFromSettings(next);
   extSubagent.stopAllJobs();
+  imBridge.syncFromSettings(next);
+  imBridge.stopAll();
   invalidateConflictsCache();
   sidecarRev++;
   const rep = readConflictsCached(true);
@@ -337,6 +889,7 @@ async function performSafeUninstall({ removeUserData = false } = {}) {
   } catch {}
 
   // 3. Dispose live CDP UI/CSS/i18n cleanly before removing plugin folder
+  try { imBridge.stopAll(); } catch {}
   try { await injectorRef?.stop(); } catch {}
 
   // 4. Spawn detached post-exit folder remover so locked files are cleanly deleted after sidecar exits
@@ -427,6 +980,7 @@ function handleInvoke(payload = {}) {
       onboardingVersion: ONBOARDING_VERSION,
     });
     extSubagent.syncFromSettings(next);
+    imBridge.syncFromSettings(next);
     invalidateConflictsCache();
     sidecarRev++;
     maybeBootstrapNoTunShortcut(next);
@@ -444,6 +998,7 @@ function handleInvoke(payload = {}) {
     const modPatch = payload.patch && typeof payload.patch === 'object' ? { ...payload.patch } : {};
     const next = settingsStore.update(modPatch);
     extSubagent.syncFromSettings(next);
+    imBridge.syncFromSettings(next);
     invalidateConflictsCache();
     sidecarRev++;
     if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
@@ -465,7 +1020,7 @@ function handleInvoke(payload = {}) {
     return {
       replyId,
       data: res,
-      message: '🛡️ 已进入安全模式（全部 12 项模块已静音），Antigravity 已恢复原生外观，可随时重新勾选启用',
+      message: `🛡️ 已进入安全模式（全部 ${MODULES_CATALOG.length} 项模块已静音），Antigravity 已恢复原生外观，可随时重新勾选启用`,
       isError: false,
     };
   }
@@ -652,6 +1207,38 @@ function handleInvoke(payload = {}) {
       silent: true,
       data: { ok: true, extSubagent: extSubagent.getSnapshot(payload.conversationId || '') },
     };
+  }
+  if (action === 'imNotifyTurnFinished') {
+    const cid = String(payload.convId || '').trim();
+    const label = resolveConversationLabel(cid, payload.convTitle || '');
+    const ctx = telemetryEngine.getConversationMetrics(cid);
+    const costLine = ctx?.contextPct !== undefined ? `上下文 ${Math.round(ctx.contextPct)}%` : '';
+    void (async () => {
+      const quotas = await telemetryEngine.fetchQuota().catch(() => null);
+      const qText = formatQuotaLine(quotas);
+      const qLine = qText ? `配额 ${qText}` : '';
+      await imBridge.handleTurnFinishedEvent({
+        convId: cid,
+        convTitle: label.title,
+        convWorkspace: label.workspace,
+        replyExcerpt: payload.replyExcerpt || '',
+        costLine,
+        quotaLine: qLine,
+      });
+    })().catch(() => {});
+    return { ok: true, silent: true };
+  }
+  if (action === 'imNotifyApprovalPending') {
+    const cid = String(payload.convId || '').trim();
+    const label = resolveConversationLabel(cid, payload.convTitle || '');
+    void imBridge.handleApprovalPendingEvent({
+      convId: cid,
+      convTitle: label.title,
+      convWorkspace: label.workspace,
+      label: payload.label || '',
+      promptHint: payload.promptHint || '',
+    });
+    return { ok: true, silent: true };
   }
   if (action === 'extSubagentLaunchDesktop') {
     const res = extSubagent.launchDesktopApp();
@@ -961,6 +1548,7 @@ if (isMain) {
         conflicts: readConflictsCached(Boolean(data?.forceConflicts || diskChanged)),
         extSubagent: extSnap,
         taskMonitor: buildConvMonitor(convId, { allowLatest: true, dshSnap: extSnap }),
+        imBridge: imBridge.getSnapshot(),
       };
     }, 'POST');
 
@@ -1096,6 +1684,88 @@ if (isMain) {
 
     app.api('/api/ext-subagent/launch-desktop', () => extSubagent.launchDesktopApp(), 'POST');
 
+    app.api('/api/ext-subagent/insert-recipe', async data => {
+      const convId = String(data?.conversationId || extSubagent.readState().activeConversationId || '').trim();
+      const perm = typeof data?.permissionMode === 'string' ? data.permissionMode : 'read-only';
+      const orch = typeof data?.orchestrationMode === 'string' ? data.orchestrationMode : 'balanced';
+      const next = settingsStore.update({
+        extSubagentEnabled: true,
+        extSubagentPermissionMode: perm,
+        extSubagentOrchestrationMode: orch,
+        extSubagentRoutingPolicy: 'user-locked',
+      });
+      extSubagent.syncFromSettings(next);
+      if (convId) extSubagent.setConversationOverride(convId, 'on');
+      sidecarRev++;
+      void injector.tick();
+      const sendRes = await injector.sendRemotePrompt(String(data?.prompt || ''), { submit: false });
+      return { ok: Boolean(sendRes?.ok), error: sendRes?.error || '', extSubagent: extSubagent.getSnapshot(convId), settings: next };
+    }, 'POST');
+
+    // Module #14: Zero-Dependency IM Remote Bridge (Feishu WS + WeCom Smart Robot WS + Webhook)
+    app.api('/api/im/status', () => ({ ok: true, imBridge: imBridge.getSnapshot(), settings: settingsStore.read() }), 'POST');
+
+    app.api('/api/im/config', data => {
+      const patch = {};
+      if (typeof data?.imBridgeEnabled === 'boolean') patch.imBridgeEnabled = data.imBridgeEnabled;
+      if (typeof data?.imFeishuEnabled === 'boolean') patch.imFeishuEnabled = data.imFeishuEnabled;
+      if (typeof data?.imFeishuAppId === 'string') patch.imFeishuAppId = data.imFeishuAppId.trim();
+      if (typeof data?.imFeishuDomain === 'string') patch.imFeishuDomain = data.imFeishuDomain;
+      if (typeof data?.imWecomEnabled === 'boolean') patch.imWecomEnabled = data.imWecomEnabled;
+      if (typeof data?.imWecomBotId === 'string') patch.imWecomBotId = data.imWecomBotId.trim();
+      if (typeof data?.imWecomWsUrl === 'string') patch.imWecomWsUrl = data.imWecomWsUrl.trim();
+      if (typeof data?.imWebhookEnabled === 'boolean') patch.imWebhookEnabled = data.imWebhookEnabled;
+      if (typeof data?.imNotifyOnDone === 'boolean') patch.imNotifyOnDone = data.imNotifyOnDone;
+      if (typeof data?.imNotifyOnApproval === 'boolean') patch.imNotifyOnApproval = data.imNotifyOnApproval;
+      if (patch.imFeishuEnabled || patch.imWecomEnabled || patch.imWebhookEnabled) {
+        if (patch.imBridgeEnabled === undefined) patch.imBridgeEnabled = true;
+      }
+      const next = Object.keys(patch).length ? settingsStore.update(patch) : settingsStore.read();
+      const secretPatch = {};
+      if (typeof data?.feishuAppSecret === 'string' && data.feishuAppSecret.trim()) secretPatch.feishuAppSecret = data.feishuAppSecret.trim();
+      if (data?.clearFeishuSecret) secretPatch.feishuAppSecret = '';
+      if (typeof data?.wecomBotSecret === 'string' && data.wecomBotSecret.trim()) secretPatch.wecomBotSecret = data.wecomBotSecret.trim();
+      if (data?.clearWecomSecret) secretPatch.wecomBotSecret = '';
+      if (typeof data?.webhookUrl === 'string' && data.webhookUrl.trim()) secretPatch.webhookUrl = data.webhookUrl.trim();
+      if (data?.clearWebhookUrl) secretPatch.webhookUrl = '';
+      if (Object.keys(secretPatch).length) {
+        imBridge.updateSecrets(secretPatch);
+      } else {
+        imBridge.syncFromSettings(next, { force: Boolean(data?.reconnect) });
+      }
+      sidecarRev++;
+      void injector.tick();
+      return { ok: true, imBridge: imBridge.getSnapshot(), settings: next };
+    }, 'POST');
+
+    app.api('/api/im/pair', () => ({ ok: true, pairing: imBridge.generatePairingCode(), imBridge: imBridge.getSnapshot() }), 'POST');
+
+    app.api('/api/im/qr/start', async data => {
+      const platform = data?.platform === 'wecom' ? 'wecom' : 'feishu';
+      const domain = data?.domain === 'lark' ? 'lark' : 'feishu';
+      return await imBridge.startQrOnboarding(platform, { domain });
+    }, 'POST');
+
+    app.api('/api/im/qr/cancel', () => {
+      imBridge.cancelQrOnboarding();
+      return { ok: true, imBridge: imBridge.getSnapshot() };
+    }, 'POST');
+
+    app.api('/api/im/clear-bindings', data => {
+      imBridge.clearBindings(data?.platform || 'all');
+      return { ok: true, imBridge: imBridge.getSnapshot() };
+    }, 'POST');
+
+    app.api('/api/im/pin', data => {
+      imBridge.setPinnedConversation(data?.platform || 'all', data?.convId || '');
+      return { ok: true, imBridge: imBridge.getSnapshot() };
+    }, 'POST');
+
+    app.api('/api/im/test', async data => {
+      const res = await imBridge.sendTestNotification(data?.target || 'all');
+      return { ...res, imBridge: imBridge.getSnapshot() };
+    }, 'POST');
+
     app.api('/api/conflicts', async data => {
       if (data?.force !== false) {
         await refreshLiveDomSignals(true);
@@ -1132,6 +1802,7 @@ if (isMain) {
       }
       const next = settingsStore.update(patch);
       extSubagent.syncFromSettings(next);
+      imBridge.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       if (next.onboardingCompleted && next.noTunModuleEnabled !== false && !next.noTunShortcutBootstrapped) {
@@ -1252,6 +1923,7 @@ if (isMain) {
       }
       const next = settingsStore.update(patch);
       extSubagent.syncFromSettings(next);
+      imBridge.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
@@ -1268,6 +1940,7 @@ if (isMain) {
       if (!patch) return { ok: false, error: '未找到预设方案' };
       const next = settingsStore.update(patch);
       extSubagent.syncFromSettings(next);
+      imBridge.syncFromSettings(next);
       invalidateConflictsCache();
       sidecarRev++;
       void injector.tick();
@@ -1323,6 +1996,8 @@ if (isMain) {
     stopWatching();
     console.log('[agy-beautify] stopping:', reason);
     try {
+      stopAllBackgroundWatches();
+      imBridge.stopAll();
       await extSubagent.stopBridge();
       await injector.stop();
     }

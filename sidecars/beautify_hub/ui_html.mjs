@@ -136,19 +136,19 @@ export function createSidebarHtml() {
     .badge.warn { color: var(--agy-warn); border-color: rgba(251,191,36,0.45); }
     .badge.err { color: var(--agy-err); border-color: rgba(248,113,113,0.45); }
     .tabs {
-      display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px;
-      margin-bottom: 12px; padding: 4px; border-radius: 12px;
+      display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px;
+      margin-bottom: 12px; padding: 3px; border-radius: 12px;
       background: var(--agy-card); border: 1px solid var(--agy-border);
     }
     .tab {
       border: 0; background: transparent; color: var(--agy-text-sub);
-      padding: 7px 2px; border-radius: 9px; cursor: pointer;
-      font-size: 11px; font-weight: 600; transition: all .14s ease;
-      display: inline-flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap;
+      padding: 6px 1px; border-radius: 9px; cursor: pointer;
+      font-size: 10.5px; font-weight: 600; transition: all .14s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 2px; white-space: nowrap; min-width: 0;
     }
     .tab-dot {
       display: none; background: #ef4444; color: #fff;
-      font-size: 9.5px; font-weight: 800; padding: 0 4.5px; border-radius: 999px; line-height: 1.35;
+      font-size: 8.5px; font-weight: 800; padding: 0 3.5px; border-radius: 999px; line-height: 1.35;
     }
     .tab-dot.show { display: inline-block; }
     .tab-dot.ok { background: #10b981; }
@@ -368,12 +368,13 @@ export function createSidebarHtml() {
     .toggle-sub { font-size: 11px; color: var(--agy-text-muted); margin-top: 1px; }
     input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--agy-accent); cursor: pointer; flex-shrink: 0; }
     .row-actions { display: flex; gap: 6px; margin-top: 7px; }
-    input[type="text"] {
+    input[type="text"], input[type="password"] {
       flex: 1; min-width: 0; padding: 7px 10px; border-radius: 8px;
       border: 1px solid var(--agy-border); background: var(--agy-input-bg);
-      color: var(--agy-text); font-size: 12px;
+      color: var(--agy-text); font-size: 12px; outline: none;
     }
-    input[type="text"]::placeholder { color: var(--agy-text-muted); }
+    input[type="text"]:focus, input[type="password"]:focus { border-color: var(--agy-accent); }
+    input[type="text"]::placeholder, input[type="password"]::placeholder { color: var(--agy-text-muted); }
     .btn {
       display: inline-flex; align-items: center; justify-content: center;
       border: 1px solid var(--agy-border); background: var(--agy-card-alt); color: var(--agy-text);
@@ -436,6 +437,69 @@ export function createSidebarHtml() {
     .attr-item.actor-user { border-left-color: #38bdf8; background: rgba(56,189,248,0.08); }
     .attr-item-h { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; color: var(--agy-text); }
     .attr-item-d { font-size: 10.2px; color: var(--agy-text-sub); margin-top: 2px; word-break: break-word; }
+    .ab-table { width: 100%; border-collapse: collapse; font-size: 10.8px; margin-top: 8px; }
+    .ab-table th, .ab-table td { padding: 5px 6px; border-bottom: 1px solid var(--agy-border); text-align: right; }
+    .ab-table th:first-child, .ab-table td:first-child { text-align: left; }
+    .ab-table th { color: var(--agy-text-muted); font-weight: 600; font-size: 10.2px; }
+    .ab-good { color: #34d399; font-weight: 700; }
+    .ab-warn { color: #fbbf24; font-weight: 700; }
+    .recipe-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+    .recipe-btn {
+      border: 1px solid var(--agy-border); background: var(--agy-card-alt); color: var(--agy-text);
+      border-radius: 9px; padding: 7px 6px; font-size: 11px; font-weight: 600; cursor: pointer;
+      text-align: center; transition: all .14s ease; font-family: inherit;
+    }
+    .recipe-btn:hover { border-color: var(--agy-accent); background: rgba(99,102,241,0.12); }
+    .pair-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 10px; margin-top: 8px;
+      background: rgba(99,102,241,0.11); border: 1px solid rgba(99,102,241,0.34);
+    }
+    .pair-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 20px; font-weight: 800; letter-spacing: 3px; color: var(--agy-text);
+    }
+    .im-log-box {
+      max-height: 150px; overflow-y: auto; padding: 7px 8px; border-radius: 8px;
+      background: rgba(0,0,0,0.22); border: 1px solid var(--agy-border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.2px; line-height: 1.45; color: var(--agy-text-sub);
+    }
+    .qr-btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin: 9px 0 8px; }
+    .qr-cta-btn {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+      padding: 10px 8px; border-radius: 11px; border: 1px solid rgba(99,102,241,0.45);
+      background: linear-gradient(135deg, rgba(37,99,235,0.22), rgba(124,58,237,0.24));
+      color: var(--agy-text); cursor: pointer; font-family: inherit; transition: all .15s ease;
+    }
+    .qr-cta-btn:hover { transform: translateY(-1px); border-color: var(--agy-accent); box-shadow: 0 4px 14px rgba(79,70,229,0.28); }
+    .qr-cta-btn.wecom {
+      border-color: rgba(16,185,129,0.45);
+      background: linear-gradient(135deg, rgba(16,185,129,0.18), rgba(6,182,212,0.20));
+    }
+    .qr-cta-btn.wecom:hover { border-color: #10b981; box-shadow: 0 4px 14px rgba(16,185,129,0.25); }
+    .qr-cta-title { font-size: 12px; font-weight: 700; }
+    .qr-cta-sub { font-size: 10px; color: var(--agy-text-sub); }
+    .qr-status-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+    .qr-status-pill {
+      display: flex; align-items: center; justify-content: space-between; gap: 5px;
+      padding: 6px 8px; border-radius: 9px; background: var(--agy-card-alt);
+      border: 1px solid var(--agy-border); font-size: 11px;
+    }
+    .qr-stage {
+      display: none; flex-direction: column; align-items: center; text-align: center;
+      padding: 12px; margin: 8px 0; border-radius: 12px;
+      background: rgba(99,102,241,0.09); border: 1px solid rgba(99,102,241,0.34);
+    }
+    .qr-stage.show { display: flex; }
+    .qr-stage.ok { background: rgba(16,185,129,0.10); border-color: rgba(52,211,153,0.42); }
+    .qr-stage.err { background: rgba(239,68,68,0.10); border-color: rgba(248,113,113,0.42); }
+    .qr-frame {
+      background: #ffffff; padding: 8px; border-radius: 12px;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.26); margin: 8px 0;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .qr-frame svg { display: block; border-radius: 4px; }
   </style>
 </head>
 <body>
@@ -470,6 +534,7 @@ export function createSidebarHtml() {
       <button type="button" class="tab" data-tab="dashboard">仪表</button>
       <button type="button" class="tab" data-tab="ui">代理</button>
       <button type="button" class="tab" data-tab="subagent">子代理<span id="tabSubagentDot" class="tab-dot ok"></span></button>
+      <button type="button" class="tab" data-tab="remote">远程<span id="tabImDot" class="tab-dot ok"></span></button>
       <button type="button" class="tab" data-tab="reveal">文件</button>
     </div>
 
@@ -863,229 +928,434 @@ export function createSidebarHtml() {
       </div>
     </section>
 
-    <!-- Tab 4B: External CLI Subagent Control Panel (DeepSeek Harness CLI) -->
+    <!-- Tab 4B: Simplified External CLI Subagent Control Panel (DeepSeek Harness CLI) -->
     <section id="tab-subagent" class="panel">
+      <!-- Card 1: Clean 3-Step Essentials for Most Users -->
       <div class="card">
         <h3>
-          <span>🤖 外部 CLI 子代理编排</span>
+          <span>🤖 外部子代理省流 (DeepSeek Harness)</span>
           <span id="dshStatusBadge" class="badge">未开启</span>
         </h3>
-        <div class="sub-txt" style="line-height:1.5;">
-          让 Antigravity 主模型（如 Gemini 4 Neon）负责任务规划与验收，把高耗时的代码调研、排错、批量编码通过本地 <b>DeepSeek Harness CLI (dsh)</b> 派发给外部子代理执行，大幅节省主模型 Token。
+        <div class="sub-txt" style="padding:6px 9px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px solid rgba(251,191,36,0.34);line-height:1.45;margin-bottom:8px;">
+          ⚠️ <b>进阶实验功能（默认关闭）</b>：新手建议保持关闭；适合同时使用 DeepSeek Harness / WorkBuddy 免费模型池或有强烈省 Token 需求的用户。
         </div>
-        <div id="dshConvBindBox" class="dsh-meta-box" style="margin-top:8px;">正在检测当前活跃会话...</div>
 
-        <div class="toggle-row" style="margin-top:8px;">
+        <div class="toggle-row" style="margin-top:2px;">
           <div>
-            <div class="toggle-title">当前会话允许调度 DeepSeek CLI（会话级硬开关）</div>
-            <div class="toggle-sub">开启 = 主模型获知并可调用 <code>dsh_run</code>；关闭 = Hook 与 MCP 双层硬拦截，仅允许 Antigravity 内置子代理</div>
+            <div class="toggle-title">1. 开启当前会话外部子代理</div>
+            <div class="toggle-sub">开启后可由子模型分担读代码/写代码；关闭即物理硬拦截恢复纯主模型</div>
           </div>
           <input id="chkExtSessionEnabled" type="checkbox" />
         </div>
 
-        <div class="toggle-row">
-          <div>
-            <div class="toggle-title">新建会话默认开启（全局模式）</div>
-            <div class="toggle-sub">关闭时需在每个会话按需手动打开；开启后所有新对话自动具备调度 DeepSeek CLI 能力</div>
+        <div style="margin-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">2. 选择子模型并测通</span>
+            <span id="dshEnvBadge" class="badge">检测中...</span>
           </div>
-          <input id="chkExtGlobalEnabled" type="checkbox" />
+          <div class="row-actions" style="gap:6px;">
+            <select id="selExtDefaultModel" class="dsh-select" style="flex:1;min-width:0;"></select>
+            <button id="btnExtPing" type="button" class="btn primary" style="white-space:nowrap;">⚡ 测通</button>
+          </div>
+          <div id="dshPingMsg" class="sub-txt" style="margin-top:5px;"></div>
         </div>
 
-        <div class="toggle-row">
-          <div>
-            <div class="toggle-title">启用外部子代理模块与对话内「🤖 DSH」附属控制窗</div>
-            <div class="toggle-sub">在输入框底栏旁挂载附属浮窗，切换对话自动跟随当前会话开关与实时执行日志（不弹任何外部窗口）</div>
+        <div style="margin-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">3. 选择工作模式（自动配好权限与策略）</span>
+            <span id="dshPermBadge" class="badge ok">只读调研</span>
           </div>
-          <input id="chkExtModuleEnabled" type="checkbox" />
+          <div id="segExtSimpleMode" class="seg">
+            <button type="button" data-smode="research">🔍 只读调研</button>
+            <button type="button" data-smode="code">🛠️ 编码+单测</button>
+            <button type="button" data-smode="auto">⚡ 全自动放权</button>
+          </div>
+          <div id="dshSimpleModeDesc" class="sub-txt" style="margin-top:4px;line-height:1.4;"></div>
         </div>
 
-        <div class="sub-txt" style="margin-top:6px;padding:7px 9px;border-radius:9px;background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.28);line-height:1.5;">
-          💡 <b>生效说明</b>：首次更新带 MCP / Hook 的版本后，请<b>新建一个对话（或重启一次 Antigravity）</b>即可注册 <code>dsh_run</code> 工具与状态 Hook；之后随时拨动开关均<b>实时生效</b>。
+        <div style="margin-top:10px;">
+          <div style="font-size:11.5px;font-weight:700;color:var(--agy-text);margin-bottom:2px;">🎯 一键编排配方（点一下填入对话框，省去手写提示词）</div>
+          <div class="recipe-grid">
+            <button type="button" class="recipe-btn" data-side-recipe="research">🔍 双路源码调研</button>
+            <button type="button" class="recipe-btn" data-side-recipe="code-test">🛠️ 编码+单测并行</button>
+            <button type="button" class="recipe-btn" data-side-recipe="debug">🐛 Bug 根因排查</button>
+          </div>
+          <div id="dshRecipeMsg" class="sub-txt" style="margin-top:4px;"></div>
         </div>
+
+        <div id="dshBreakerBanner" class="dsh-breaker" style="margin-top:8px;"></div>
       </div>
 
+      <!-- Card 2: Live Subagent Execution Monitor -->
       <div class="card">
         <h3>
-          <span>🆓 桌面免费模型池 & 子模型指定</span>
-          <span id="dshEnvBadge" class="badge">检测中...</span>
-        </h3>
-        <div id="dshEnvBox" class="dsh-meta-box">正在自动扫描 DeepSeek Harness 桌面版内置 CLI 与已接入的免费模型...</div>
-
-        <div class="row-actions" style="margin-top:8px;flex-wrap:wrap;">
-          <button id="btnExtPing" type="button" class="btn primary">⚡ 测通当前模型</button>
-          <button id="btnExtDetect" type="button" class="btn">↻ 刷新桌面模型</button>
-          <button id="btnExtLaunchDesktop" type="button" class="btn">🔐 打开 DeepSeek Harness</button>
-        </div>
-        <div id="dshPingMsg" class="sub-txt" style="margin-top:6px;"></div>
-
-        <div class="sub-txt" style="margin:10px 0 5px;">筛选模型来源（优先推荐 🟢 0x 免费模型，零 API 费用）</div>
-        <div id="dshModelFilterPills" class="filter-pills">
-          <button type="button" class="f-pill active" data-mfilter="free">🟢 仅 0x 免费</button>
-          <button type="button" class="f-pill" data-mfilter="desktop">🖥 全部桌面模型</button>
-          <button type="button" class="f-pill" data-mfilter="all">📦 含官方账号/API</button>
-        </div>
-
-        <div class="sub-txt" style="margin:6px 0 4px;">默认子代理模型（用户指定）</div>
-        <select id="selExtDefaultModel" class="dsh-select"></select>
-
-        <div class="sub-txt" style="margin:10px 0 5px;">主模型编排模型策略（控制 Gemini 等主模型能否替你切换子模型）</div>
-        <div id="segExtRouting" class="seg">
-          <button type="button" data-route="orchestrator-free">🤖 免费白名单</button>
-          <button type="button" data-route="user-locked">🔒 严格锁定</button>
-          <button type="button" data-route="orchestrator-any">✨ 桌面全开放</button>
-        </div>
-        <div id="dshRoutingDesc" class="sub-txt" style="margin-top:5px;line-height:1.45;"></div>
-
-        <div class="sub-txt" style="margin:10px 0 5px;">🧠 主模型编排倾向（决定哪些子任务优先派给外部子代理）</div>
-        <div id="segExtOrchMode" class="seg">
-          <button type="button" data-omode="balanced">⚖️ 均衡协作</button>
-          <button type="button" data-omode="aggressive">🚀 极限省 Token</button>
-          <button type="button" data-omode="manual">🖐️ 按需辅助</button>
-        </div>
-        <div id="dshOrchModeDesc" class="sub-txt" style="margin-top:5px;line-height:1.45;"></div>
-
-        <div class="toggle-row" style="margin-top:8px;">
-          <div>
-            <div class="toggle-title">♻️ 自动复用热会话（大幅提升 KV 缓存命中率）</div>
-            <div class="toggle-sub">同角色 + 同模型在 15 分钟且 &lt;48K Token 内自动续接会话，实测输入缓存命中可达 80%–95%</div>
-          </div>
-          <input id="chkExtAutoReuse" type="checkbox" checked />
-        </div>
-        <div id="dshWarmSessionsBar" style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;font-size:10.5px;color:var(--agy-text-sub);">
-          <span id="dshWarmSessionsTxt">当前无活跃热会话</span>
-          <button id="btnExtResetSessions" type="button" class="btn" style="padding:2px 7px;font-size:10.5px;">🧹 清空热会话</button>
-        </div>
-
-        <details class="advanced" style="margin-top:8px;">
-          <summary>✍️ 自定义主模型编排规则（注入到主模型指令）</summary>
-          <div class="sub-txt" style="margin:6px 0 5px;line-height:1.45;">可补充你偏好的拆解/分工习惯（如「复杂改动先派 research 读代码再派 coder 改，最后派 tester 补单测」）。</div>
-          <textarea id="txtExtDirective" rows="2" style="width:100%;border:1px solid var(--agy-border);background:var(--agy-card-alt);color:var(--agy-text);border-radius:8px;padding:6px 8px;font-size:11px;font-family:inherit;resize:vertical;outline:none;" placeholder="留空则使用默认黄金编排协议..."></textarea>
-          <div class="row-actions" style="margin-top:6px;">
-            <button id="btnExtSaveDirective" type="button" class="btn primary">保存编排规则</button>
-            <span id="dshDirectiveMsg" class="sub-txt"></span>
-          </div>
-        </details>
-
-        <details class="advanced" style="margin-top:8px;">
-          <summary>🎭 角色专属子模型路由（调研 / 编码 / 排错 / 单测各自指定模型）</summary>
-          <div class="sub-txt" style="margin:6px 0 8px;line-height:1.45;">为不同角色分配最擅长的模型；主模型调用 <code>role_id</code> 或你在下方手动编排选该角色时自动生效。</div>
-          <div id="dshRoleGrid"></div>
-        </details>
-
-        <details class="advanced" style="margin-top:8px;">
-          <summary>高级设置：独立 API Key、手动路径与超时</summary>
-          <div class="sub-txt" style="margin:8px 0 4px;">独立 DeepSeek API Key（可选，仅使用 deepseek-official 付费通道时需要；使用桌面免费模型无需填写）</div>
-          <div class="row-actions">
-            <input id="inpExtApiKey" type="password" placeholder="sk-...（留空清空）" autocomplete="off" />
-            <button id="btnExtSaveKey" type="button" class="btn primary">保存 Key</button>
-            <button id="btnExtClearKey" type="button" class="btn">清除</button>
-          </div>
-          <div id="dshKeyMsg" class="sub-txt" style="margin-top:4px;"></div>
-
-          <div class="sub-txt" style="margin:9px 0 4px;">自定义 dsh CLI 或 DeepSeek Harness 安装路径（留空自动探测）</div>
-          <div class="row-actions">
-            <input id="inpExtDshPath" type="text" placeholder="如 E:\\dsh 或 /usr/local/bin/dsh" />
-            <button id="btnExtSavePath" type="button" class="btn">保存路径</button>
-          </div>
-
-          <div class="slider-row" style="margin-top:8px;">
-            <div class="slider-head"><span>单次任务超时上限（含自动收口预算）</span><span id="valExtTimeout">360 s</span></div>
-            <input id="rngExtTimeout" type="range" min="60" max="600" step="30" value="360" />
-          </div>
-        </details>
-      </div>
-
-      <div class="card">
-        <h3>
-          <span>🛡️ 安全权限上限 & 防风控护栏</span>
-          <span id="dshPermBadge" class="badge ok">只读调研</span>
-        </h3>
-        <div id="segExtPerm" class="seg">
-          <button type="button" data-perm="read-only">🔒 只读调研</button>
-          <button type="button" data-perm="workspace-write">📁 工作区可写</button>
-          <button type="button" data-perm="danger-full-access">⚡ 完全自动</button>
-        </div>
-        <div class="slider-row" style="margin-top:9px;">
-          <div class="slider-head"><span>最大并发子代理数（推荐 2 路错峰并发提速）</span><span id="valExtConc">2 路</span></div>
-          <input id="rngExtConc" type="range" min="1" max="3" step="1" value="2" />
-        </div>
-        <div class="slider-row" style="margin-bottom:4px;">
-          <div class="slider-head"><span>自动派发错峰间隔（防瞬间高频突发风控）</span><span id="valExtCool">2 s</span></div>
-          <input id="rngExtCool" type="range" min="0" max="15" step="1" value="2" />
-        </div>
-        <div id="dshBreakerBanner" class="dsh-breaker"></div>
-        <div class="sub-txt" style="margin-top:6px;line-height:1.45;">
-          遇到上游 401/403/429 限流时自动触发 <b>120 秒熔断</b>阻止反复重试；主模型永远无法突破此处权限与并发上限。
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>
-          <span>🎛️ 用户编排台 & 实时子代理监控</span>
+          <span>📡 实时运行监控（子 Agent 正在做什么）</span>
           <button id="btnExtClearJobs" type="button" class="btn">清空历史</button>
         </h3>
         <div class="stats-grid" style="margin-bottom:8px;">
-          <div class="stat-box"><div class="stat-label">有效任务调度</div><div id="dshStatConvRuns" class="stat-val">0</div></div>
+          <div class="stat-box"><div class="stat-label">有效调度</div><div id="dshStatConvRuns" class="stat-val">0</div></div>
           <div class="stat-box"><div class="stat-label">外部 Token</div><div id="dshStatTotalTok" class="stat-val">0</div></div>
-          <div class="stat-box" title="行业标准输入缓存命中率 = 缓存读取 / (新输入 + 缓存读取)，不含输出 Token 与连通性 Ping 冷启动"><div class="stat-label">输入缓存命中</div><div id="dshStatCachePct" class="stat-val">0%</div><div id="dshStatCacheSub" style="font-size:9.5px;color:var(--agy-text-sub);margin-top:2px;">不含 Ping</div></div>
+          <div class="stat-box"><div class="stat-label">输入缓存命中</div><div id="dshStatCachePct" class="stat-val">0%</div><div id="dshStatCacheSub" style="font-size:9.5px;color:var(--agy-text-sub);margin-top:2px;">不含 Ping</div></div>
           <div class="stat-box"><div class="stat-label">运行中</div><div id="dshStatRunning" class="stat-val">0</div></div>
         </div>
-        <div style="padding:8px 9px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);margin-bottom:9px;">
-          <div style="font-size:11px;font-weight:700;margin-bottom:6px;color:var(--agy-text);">🎯 手动指定角色与子模型亲自派发</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
-            <select id="selExtRunRole" class="dsh-select"></select>
-            <select id="selExtRunPerm" class="dsh-select">
-              <option value="">权限：跟随上限</option>
-              <option value="read-only">🔒 本次只读</option>
-              <option value="workspace-write">📁 本次可写</option>
-            </select>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr;gap:6px;margin-bottom:6px;">
-            <select id="selExtRunModel" class="dsh-select"></select>
-          </div>
-          <div id="dshResumeTagRow" style="display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:4px 7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.34);font-size:10.5px;">
-            <span id="dshResumeTagTxt">续接会话：</span>
-            <button id="btnExtClearResume" type="button" class="btn" style="padding:2px 6px;font-size:10px;">改为新建</button>
-          </div>
-          <div class="row-actions">
-            <input id="inpExtQuickTask" type="text" placeholder="输入任务指令直接派发给所选子模型（按回车发送）..." />
-            <button id="btnExtQuickRun" type="button" class="btn primary">🚀 派发</button>
-          </div>
-        </div>
-        <div id="dshJobList" class="sub-txt">暂无执行记录。你可以直接在上方选定子模型派发任务，或开启会话开关让主模型自动编排。</div>
+        <div id="dshJobList" class="sub-txt">暂无执行记录。点上方「一键编排配方」填入提示词即可开始协作。</div>
       </div>
 
-      <div class="card" id="dshAttrCard">
+      <!-- Card 3: All Advanced & Geek Controls Neatly Folded Away by Default -->
+      <div class="card">
+        <details class="advanced" style="margin-top:0;border-top:none;padding-top:0;">
+          <summary style="font-weight:700;font-size:12px;">⚙️ 进阶与极客选项（CLI 环境 / 策略 / 并发 / 手动派发 / API Key）</summary>
+
+          <div id="dshConvBindBox" class="dsh-meta-box" style="margin-top:8px;">正在检测当前活跃会话...</div>
+          <div id="dshEnvBox" class="dsh-meta-box" style="margin-top:6px;">正在自动扫描 DeepSeek Harness CLI...</div>
+          <div class="row-actions" style="margin-top:7px;flex-wrap:wrap;">
+            <button id="btnExtDetect" type="button" class="btn">↻ 刷新桌面模型</button>
+            <button id="btnExtLaunchDesktop" type="button" class="btn">🔐 打开 DeepSeek Harness</button>
+          </div>
+
+          <div class="toggle-row" style="margin-top:8px;">
+            <div>
+              <div class="toggle-title">新建会话默认开启（全局模式）</div>
+              <div class="toggle-sub">关闭时需在每个会话手动开启</div>
+            </div>
+            <input id="chkExtGlobalEnabled" type="checkbox" />
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">在对话底栏挂载「🤖 DSH」快捷浮窗</div>
+              <div class="toggle-sub">方便在对话框内快速拨动开关与看实时日志</div>
+            </div>
+            <input id="chkExtModuleEnabled" type="checkbox" />
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">♻️ 自动复用热会话（保持 75%–95% KV 缓存）</div>
+              <div class="toggle-sub" id="dshWarmSessionsTxt">当前无活跃热会话</div>
+            </div>
+            <input id="chkExtAutoReuse" type="checkbox" checked />
+          </div>
+          <div style="margin-top:4px;text-align:right;">
+            <button id="btnExtResetSessions" type="button" class="btn" style="padding:2px 8px;font-size:10.5px;">🧹 清空热会话</button>
+          </div>
+
+          <div class="sub-txt" style="margin:9px 0 4px;">筛选模型来源</div>
+          <div id="dshModelFilterPills" class="filter-pills">
+            <button type="button" class="f-pill" data-mfilter="free">🟢 仅 0x 免费</button>
+            <button type="button" class="f-pill active" data-mfilter="desktop">🖥 全部桌面模型</button>
+            <button type="button" class="f-pill" data-mfilter="all">📦 含官方账号/API</button>
+          </div>
+
+          <div class="sub-txt" style="margin:9px 0 4px;">细粒度沙箱权限上限</div>
+          <div id="segExtPerm" class="seg">
+            <button type="button" data-perm="read-only">🔒 只读</button>
+            <button type="button" data-perm="workspace-write">📁 可写</button>
+            <button type="button" data-perm="danger-full-access">⚡ 自动</button>
+          </div>
+
+          <div class="sub-txt" style="margin:9px 0 4px;">主模型编排模型策略</div>
+          <div id="segExtRouting" class="seg">
+            <button type="button" data-route="orchestrator-free">🤖 免费白名单</button>
+            <button type="button" data-route="user-locked">🔒 严格锁定</button>
+            <button type="button" data-route="orchestrator-any">✨ 桌面全开放</button>
+          </div>
+          <div id="dshRoutingDesc" class="sub-txt" style="margin-top:4px;"></div>
+
+          <div class="sub-txt" style="margin:9px 0 4px;">主模型编排倾向</div>
+          <div id="segExtOrchMode" class="seg">
+            <button type="button" data-omode="balanced">⚖️ 均衡</button>
+            <button type="button" data-omode="aggressive">🚀 极限省流</button>
+            <button type="button" data-omode="manual">🖐️ 按需</button>
+          </div>
+          <div id="dshOrchModeDesc" class="sub-txt" style="margin-top:4px;"></div>
+
+          <div class="slider-row" style="margin-top:9px;">
+            <div class="slider-head"><span>最大并发子代理数</span><span id="valExtConc">2 路</span></div>
+            <input id="rngExtConc" type="range" min="1" max="3" step="1" value="2" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-head"><span>防风控错峰间隔</span><span id="valExtCool">2 s</span></div>
+            <input id="rngExtCool" type="range" min="0" max="15" step="1" value="2" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-head"><span>单次任务超时上限</span><span id="valExtTimeout">360 s</span></div>
+            <input id="rngExtTimeout" type="range" min="60" max="600" step="30" value="360" />
+          </div>
+
+          <div style="margin-top:10px;padding:8px 9px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);">
+            <div style="font-size:11px;font-weight:700;margin-bottom:6px;color:var(--agy-text);">🎯 手动指定角色与子模型直接派发</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
+              <select id="selExtRunRole" class="dsh-select"></select>
+              <select id="selExtRunPerm" class="dsh-select">
+                <option value="">权限：跟随上限</option>
+                <option value="read-only">🔒 本次只读</option>
+                <option value="workspace-write">📁 本次可写</option>
+              </select>
+            </div>
+            <select id="selExtRunModel" class="dsh-select" style="margin-bottom:6px;"></select>
+            <div id="dshResumeTagRow" style="display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;padding:4px 7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.34);font-size:10.5px;">
+              <span id="dshResumeTagTxt">续接会话：</span>
+              <button id="btnExtClearResume" type="button" class="btn" style="padding:2px 6px;font-size:10px;">改为新建</button>
+            </div>
+            <div class="row-actions">
+              <input id="inpExtQuickTask" type="text" placeholder="输入指令直接派发给所选子模型（回车发送）..." />
+              <button id="btnExtQuickRun" type="button" class="btn primary">🚀 派发</button>
+            </div>
+          </div>
+
+          <details class="advanced" style="margin-top:8px;">
+            <summary>✍️ 自定义编排规则 & 🎭 角色专属模型</summary>
+            <textarea id="txtExtDirective" rows="2" style="width:100%;margin-top:6px;border:1px solid var(--agy-border);background:var(--agy-card-alt);color:var(--agy-text);border-radius:8px;padding:6px 8px;font-size:11px;font-family:inherit;resize:vertical;outline:none;" placeholder="留空则使用默认黄金编排协议..."></textarea>
+            <div class="row-actions" style="margin-top:5px;">
+              <button id="btnExtSaveDirective" type="button" class="btn primary">保存规则</button>
+              <span id="dshDirectiveMsg" class="sub-txt"></span>
+            </div>
+            <div id="dshRoleGrid" style="margin-top:8px;"></div>
+          </details>
+
+          <details class="advanced" style="margin-top:8px;">
+            <summary>🔑 独立 DeepSeek API Key & 自定义 CLI 路径</summary>
+            <div class="sub-txt" style="margin:6px 0 4px;">独立 API Key（仅走 deepseek-official 付费通道时需要；桌面免费模型无需填）</div>
+            <div class="row-actions">
+              <input id="inpExtApiKey" type="password" placeholder="sk-...（留空清空）" autocomplete="off" />
+              <button id="btnExtSaveKey" type="button" class="btn primary">保存 Key</button>
+              <button id="btnExtClearKey" type="button" class="btn">清除</button>
+            </div>
+            <div id="dshKeyMsg" class="sub-txt" style="margin-top:4px;"></div>
+            <div class="sub-txt" style="margin:8px 0 4px;">自定义 dsh CLI 或 DeepSeek Harness 安装路径（留空自动探测）</div>
+            <div class="row-actions">
+              <input id="inpExtDshPath" type="text" placeholder="如 E:\\dsh 或 /usr/local/bin/dsh" />
+              <button id="btnExtSavePath" type="button" class="btn">保存路径</button>
+            </div>
+          </details>
+
+          <details class="advanced" style="margin-top:8px;" id="dshAttrCard">
+            <summary>🧭 主模型 vs DSH 协同分工账单（<span id="dshTriggerBadge">等待记录</span>）</summary>
+            <div class="attr-grid" style="margin-top:7px;">
+              <div class="attr-box main">
+                <div class="attr-title"><span>🧠 主模型直做</span><span id="attrMainModel" class="muted" style="font-size:10px;">-</span></div>
+                <div id="attrMainTok" class="attr-num">0 tok</div>
+                <div id="attrMainSub" class="attr-sub">新输入 0 · 输出 0 · $0.0000</div>
+                <div id="attrMainCats" class="attr-chips"></div>
+              </div>
+              <div class="attr-box dsh">
+                <div class="attr-title"><span>🤖 DSH 子代理</span><span id="attrDshRuns" class="muted" style="font-size:10px;">0 次</span></div>
+                <div id="attrDshTok" class="attr-num">0 tok</div>
+                <div id="attrDshSub" class="attr-sub">主动 0 / 手动 0 · 缓存 --</div>
+                <div id="attrDshCats" class="attr-chips"></div>
+              </div>
+            </div>
+            <div class="attr-bar-wrap">
+              <div id="attrBarMain" class="attr-bar-main" style="width:100%;"></div>
+              <div id="attrBarDsh" class="attr-bar-dsh" style="width:0%;"></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.3px;color:var(--agy-text-sub);margin-bottom:5px;">
+              <span id="attrSplitTxt">主模型 100% / DSH 分担 0%</span>
+              <button id="btnCopyTaskMonitor" type="button" class="btn" style="padding:2px 7px;font-size:10.5px;">📋 复制账单</button>
+            </div>
+            <div id="dshAttrTimeline" class="attr-tl"><div class="sub-txt">当前会话尚无记录。</div></div>
+          </details>
+        </details>
+      </div>
+    </section>
+
+    <!-- Tab 4C: Module #14 Zero-Dependency IM Remote Bridge (Feishu & WeCom Smart Robot) -->
+    <section id="tab-remote" class="panel">
+      <div class="card">
         <h3>
-          <span>🧭 主模型 vs DSH 协同分工监控</span>
-          <span id="dshTriggerBadge" class="badge">等待记录</span>
+          <span>📱 手机扫码远程控制 Antigravity</span>
+          <span id="imGlobalBadge" class="badge">未开启</span>
         </h3>
-        <div class="attr-grid">
-          <div class="attr-box main">
-            <div class="attr-title"><span>🧠 主模型直做</span><span id="attrMainModel" class="muted" style="font-size:10px;">-</span></div>
-            <div id="attrMainTok" class="attr-num">0 tok</div>
-            <div id="attrMainSub" class="attr-sub">新输入 0 · 输出 0 · $0.0000</div>
-            <div id="attrMainCats" class="attr-chips"></div>
+        <div class="sub-txt" style="line-height:1.5;">
+          <b>纯原生零依赖 · 后台静默运行 · 免公网 IP</b>：扫码建机器人后，手机发消息直接在<b>后台静默投递</b>，切对话不打扰电脑桌面。支持 <code>/list</code> 查对话、<code>/use 序号</code> 后台静默锁定、<code>/new</code> 后台新建、<code>/shot</code> 截屏与 <code>/approve</code> 审批。
+        </div>
+
+        <div class="qr-btn-grid">
+          <button id="btnImQrFeishu" type="button" class="qr-cta-btn">
+            <span class="qr-cta-title">📷 飞书扫码一键绑定</span>
+            <span class="qr-cta-sub">扫码建机器人 · 自动认主</span>
+          </button>
+          <button id="btnImQrWecom" type="button" class="qr-cta-btn wecom">
+            <span class="qr-cta-title">📷 企微扫码一键绑定</span>
+            <span class="qr-cta-sub">智能机器人 · 免填密钥</span>
+          </button>
+        </div>
+
+        <div class="qr-status-row">
+          <div class="qr-status-pill">
+            <span style="font-weight:600;">🪶 飞书</span>
+            <span id="imFeishuQuickBadge" class="badge">未连接</span>
           </div>
-          <div class="attr-box dsh">
-            <div class="attr-title"><span>🤖 DSH 子代理</span><span id="attrDshRuns" class="muted" style="font-size:10px;">0 次</span></div>
-            <div id="attrDshTok" class="attr-num">0 tok</div>
-            <div id="attrDshSub" class="attr-sub">主动 0 / 手动 0 · 缓存 --</div>
-            <div id="attrDshCats" class="attr-chips"></div>
+          <div class="qr-status-pill">
+            <span style="font-weight:600;">💼 企微</span>
+            <span id="imWecomQuickBadge" class="badge">未连接</span>
           </div>
         </div>
-        <div class="attr-bar-wrap" title="紫色为主模型 Token 占比，绿色为 DSH 外部子代理分担 Token 占比">
-          <div id="attrBarMain" class="attr-bar-main" style="width:100%;"></div>
-          <div id="attrBarDsh" class="attr-bar-dsh" style="width:0%;"></div>
+
+        <div id="imTargetConvBar" style="margin:6px 0 8px;padding:7px 9px;border-radius:10px;background:rgba(99,102,241,0.09);border:1px solid rgba(129,140,248,0.34);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span id="imTargetConvModeLbl" style="font-size:10.5px;font-weight:700;color:var(--agy-text-sub);">🔇 当前后台遥控对话</span>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <span id="imTargetConvMeta" class="badge">检测中</span>
+              <button id="btnImUnpinConv" type="button" class="btn" style="display:none;padding:2px 6px;font-size:10px;">🔓 取消锁定</button>
+            </div>
+          </div>
+          <div id="imTargetConvTitle" style="font-size:12px;font-weight:700;color:var(--agy-text);margin-top:3px;word-break:break-word;">后台静默运行 · 默认跟随桌面当前对话</div>
+          <div class="sub-txt" style="margin-top:2px;line-height:1.4;">
+            手机发 <code>/use 序号</code> 仅在后台静默切换（不切电脑画面） · <code>/new 需求</code> 后台新建 · <code>/use auto</code> 恢复跟随
+          </div>
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.3px;color:var(--agy-text-sub);margin-bottom:6px;">
-          <span id="attrSplitTxt">主模型 100% / DSH 分担 0%</span>
-          <button id="btnCopyTaskMonitor" type="button" class="btn" style="padding:2px 7px;font-size:10.5px;">📋 复制分工账单</button>
+
+        <div id="imQrStage" class="qr-stage">
+          <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:6px;">
+            <span id="imQrTitle" style="font-size:12px;font-weight:700;color:var(--agy-text);">📷 手机扫码绑定</span>
+            <span id="imQrCountdown" class="badge warn">等待扫码</span>
+          </div>
+          <div id="imQrFrame" class="qr-frame" style="display:none;"></div>
+          <div id="imQrMsg" class="sub-txt" style="line-height:1.5;max-width:340px;">正在准备二维码...</div>
+          <div class="row-actions" style="justify-content:center;flex-wrap:wrap;margin-top:8px;">
+            <button id="btnImQrRefresh" type="button" class="btn">↻ 刷新二维码</button>
+            <a id="lnkImQrBackup" class="btn" href="#" target="_blank" rel="noopener" style="display:none;">🔗 浏览器打开</a>
+            <button id="btnImQrCancel" type="button" class="btn">✕ 收起</button>
+          </div>
         </div>
-        <div style="font-size:11px;font-weight:700;color:var(--agy-text);margin-top:4px;">📋 分工明细轨迹（区分主模型直做 vs 委派子代理）</div>
-        <div id="dshAttrTimeline" class="attr-tl">
-          <div class="sub-txt">当前会话尚无工具/子代理操作记录。</div>
+
+        <div id="imFeishuChatBar" style="display:none;margin:6px 0 8px;padding:7px 9px;border-radius:10px;background:rgba(16,185,129,0.09);border:1px solid rgba(52,211,153,0.34);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span style="font-size:11px;font-weight:600;color:var(--agy-text);">🪶 飞书机器人已就绪，扫码直达聊天窗</span>
+            <button id="btnImToggleChatQr" type="button" class="btn" style="padding:3px 8px;font-size:10.5px;">显示聊天码</button>
+          </div>
+          <div id="imFeishuChatQrWrap" style="display:none;text-align:center;margin-top:8px;">
+            <div id="imFeishuChatQrFrame" class="qr-frame"></div>
+            <div class="sub-txt">用手机飞书扫一扫即可直接打开机器人对话窗口</div>
+          </div>
         </div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">启用远程桥接模块（总开关）</div>
+            <div class="toggle-sub">关闭即彻底断开所有长连接与通知推送</div>
+          </div>
+          <input id="chkImBridgeEnabled" type="checkbox" />
+        </div>
+        <div class="toggle-row">
+          <div><div class="toggle-title">✅ 长任务完成时自动推送结果摘要与配额</div></div>
+          <input id="chkImNotifyDone" type="checkbox" checked />
+        </div>
+        <div class="toggle-row">
+          <div><div class="toggle-title">⚠️ 检测到等待审批弹窗时立刻告警（可回复 /approve 放行）</div></div>
+          <input id="chkImNotifyApproval" type="checkbox" checked />
+        </div>
+
+        <div class="row-actions" style="margin-top:8px;flex-wrap:wrap;justify-content:space-between;">
+          <span id="imBoundSummary" class="sub-txt">已绑定账号：飞书 0 · 企微 0</span>
+          <div style="display:flex;gap:6px;">
+            <button id="btnImTestPush" type="button" class="btn">🔔 发测试通知</button>
+            <button id="btnImClearBind" type="button" class="btn">🧹 清空绑定</button>
+          </div>
+        </div>
+        <div id="imActionMsg" class="sub-txt" style="margin-top:5px;"></div>
+      </div>
+
+      <div class="card">
+        <details class="advanced" style="margin-top:0;border-top:none;padding-top:0;">
+          <summary style="font-weight:700;font-size:11.5px;">🔧 已有机器人？手动填写凭据 & 6 位安全配对码</summary>
+
+          <div class="pair-box" style="margin-top:8px;">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:var(--agy-text);">🔑 6 位安全配对码（手动添加/换绑账号）</div>
+              <div id="imPairSub" class="sub-txt" style="margin-top:2px;">点右侧生成 6 位配对码后，直接发给飞书/企微机器人即自动绑定</div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
+              <div id="imPairCodeBox" class="pair-code" style="display:none;">------</div>
+              <button id="btnImGenPair" type="button" class="btn primary" style="white-space:nowrap;">🔑 生成配对码</button>
+            </div>
+          </div>
+
+          <div style="margin-top:10px;padding-top:9px;border-top:1px solid var(--agy-border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+              <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">🪶 飞书机器人（手动凭据）</span>
+              <span id="imFeishuBadge" class="badge">未连接</span>
+            </div>
+            <div class="toggle-row" style="margin-bottom:6px;">
+              <div>
+                <div class="toggle-title">启用飞书双向长连接</div>
+                <div class="toggle-sub">纯 Node 原生解析 <code>pbbp2</code> 长连接帧，免装 SDK</div>
+              </div>
+              <input id="chkImFeishuEnabled" type="checkbox" />
+            </div>
+            <div style="display:grid;grid-template-columns:1fr auto;gap:6px;margin-bottom:6px;">
+              <input id="inpImFeishuAppId" type="text" placeholder="飞书 App ID（cli_xxxxxxxx）" />
+              <select id="selImFeishuDomain" class="dsh-select" style="width:96px;">
+                <option value="feishu">飞书国内</option>
+                <option value="lark">Lark 国际</option>
+              </select>
+            </div>
+            <div class="row-actions">
+              <input id="inpImFeishuSecret" type="password" placeholder="App Secret（本地 0600 独立保存）" autocomplete="off" />
+              <button id="btnImSaveFeishu" type="button" class="btn primary" style="white-space:nowrap;">保存并连接</button>
+            </div>
+            <div id="imFeishuErr" class="sub-txt" style="margin-top:5px;color:var(--agy-err);"></div>
+            <details class="advanced" style="margin-top:6px;">
+              <summary>📖 手动创建飞书机器人 3 步指南</summary>
+              <div class="sub-txt" style="margin-top:5px;line-height:1.55;">
+                1. 前往 <b>open.feishu.cn</b> 创建「企业自建应用」→ 添加「机器人」，复制 <code>App ID</code> 与 <code>App Secret</code>；<br/>
+                2. 权限管理开通 <code>im:message</code>、<code>im:message:send_as_bot</code>、<code>im:resource</code>；<br/>
+                3. 事件与回调选择 <b>「使用长连接接收事件」</b>，订阅 <code>im.message.receive_v1</code> 并发布上线。
+              </div>
+            </details>
+          </div>
+
+          <div style="margin-top:10px;padding-top:9px;border-top:1px solid var(--agy-border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+              <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">💼 企业微信智能机器人（手动凭据）</span>
+              <span id="imWecomBadge" class="badge">未连接</span>
+            </div>
+            <div class="toggle-row" style="margin-bottom:6px;">
+              <div>
+                <div class="toggle-title">启用企业微信智能机器人长连接</div>
+                <div class="toggle-sub">直连 <code>wss://openws.work.weixin.qq.com</code>，免加解密、支持发截屏</div>
+              </div>
+              <input id="chkImWecomEnabled" type="checkbox" />
+            </div>
+            <div style="margin-bottom:6px;">
+              <input id="inpImWecomBotId" type="text" placeholder="智能机器人 Bot ID" style="width:100%;" />
+            </div>
+            <div class="row-actions">
+              <input id="inpImWecomSecret" type="password" placeholder="长连接专用 Secret（本地 0600 独立保存）" autocomplete="off" />
+              <button id="btnImSaveWecom" type="button" class="btn primary" style="white-space:nowrap;">保存并连接</button>
+            </div>
+            <div id="imWecomErr" class="sub-txt" style="margin-top:5px;color:var(--agy-err);"></div>
+            <details class="advanced" style="margin-top:6px;">
+              <summary>📖 手动创建企微智能机器人 3 步指南</summary>
+              <div class="sub-txt" style="margin-top:5px;line-height:1.55;">
+                1. 企业微信「工作台 → 智能机器人」→ 创建机器人 → <b>API 模式创建</b>；<br/>
+                2. 连接方式勾选 <b>「使用长连接」</b>，复制生成的 <code>Bot ID</code> 与 <code>Secret</code>；<br/>
+                3. 保存连接后发 6 位配对码即可绑定（同一 Bot ID 同时仅允许 1 条在线长连接）。
+              </div>
+            </details>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <details class="advanced" style="margin-top:0;border-top:none;padding-top:0;">
+          <summary style="font-weight:700;font-size:11.5px;">🔔 可选：单向群机器人 Webhook & 实时收发日志</summary>
+          <div class="toggle-row" style="margin-top:7px;">
+            <div>
+              <div class="toggle-title">同时推送至群机器人 Webhook</div>
+              <div class="toggle-sub">自动识别飞书 / 企业微信 / 钉钉群机器人 URL（10 秒单向通知）</div>
+            </div>
+            <input id="chkImWebhookEnabled" type="checkbox" />
+          </div>
+          <div class="row-actions" style="margin-top:6px;">
+            <input id="inpImWebhookUrl" type="password" placeholder="粘贴飞书 / 企微 / 钉钉群机器人 Webhook URL" autocomplete="off" />
+            <button id="btnImSaveWebhook" type="button" class="btn primary" style="white-space:nowrap;">保存</button>
+          </div>
+          <div id="imWebhookStatus" class="sub-txt" style="margin-top:4px;"></div>
+
+          <div style="font-size:11px;font-weight:700;margin:10px 0 4px;color:var(--agy-text);">📋 最近桥接日志</div>
+          <div id="imBridgeLogs" class="im-log-box">暂无日志。</div>
+        </details>
       </div>
     </section>
 

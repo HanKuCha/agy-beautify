@@ -655,7 +655,10 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
   const fileCache = new Map();
   let quotaCache = { groups: [], fetchedAt: 0 };
 
-  const readConversationMeta = () => {
+  let convMetaCache = { map: new Map(), at: 0 };
+  const readConversationMeta = (force = false) => {
+    const now = Date.now();
+    if (!force && convMetaCache.at && now - convMetaCache.at < 3000) return convMetaCache.map;
     const meta = new Map();
     if (!DatabaseSync) return meta;
     for (const dir of conversationDirs) {
@@ -676,7 +679,48 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       } catch {}
       finally { try { db?.close(); } catch {} }
     }
+    convMetaCache = { map: meta, at: now };
     return meta;
+  };
+
+  const getConversationMeta = conversationId => {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return null;
+    const m = readConversationMeta().get(cid);
+    if (!m) return null;
+    return { id: cid, ...m };
+  };
+
+  const listRecentConversations = (limit = 15) => {
+    const metaMap = readConversationMeta();
+    const seen = new Map();
+    for (const dir of conversationDirs) {
+      let entries;
+      try { entries = readdirSync(dir); } catch { continue; }
+      for (const file of entries) {
+        if (!file.endsWith('.db')) continue;
+        const p = join(dir, file);
+        const st = statSync(p, { throwIfNoEntry: false });
+        if (!st?.isFile()) continue;
+        const walSt = statSync(p + '-wal', { throwIfNoEntry: false });
+        const updatedAtMs = Math.max(st.mtimeMs || 0, walSt?.mtimeMs || 0);
+        const id = basename(file, '.db');
+        const prev = seen.get(id);
+        if (!prev || updatedAtMs > prev.updatedAtMs) {
+          const meta = metaMap.get(id);
+          seen.set(id, {
+            id,
+            title: meta?.title || '',
+            workspace: meta?.workspace || '全局对话',
+            stepCount: meta?.stepCount || 0,
+            updatedAtMs,
+          });
+        }
+      }
+    }
+    return [...seen.values()]
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .slice(0, Math.max(1, Number(limit) || 15));
   };
 
   const resolveDb = (conversationId, allowLatest = true) => {
@@ -1530,5 +1574,51 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     }
   };
 
-  return { getConversationMetrics, getConversationAttribution, getUsageDashboard, fetchQuota };
+  const getLatestConversationReply = conversationId => {
+    const cid = String(conversationId || '').trim();
+    if (!cid || !DatabaseSync) return null;
+    const dbPath = resolveDb(cid, false);
+    if (!dbPath) return null;
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const agg = db.prepare('SELECT COUNT(*) AS total, MAX(idx) AS maxIdx FROM steps').get() || {};
+      const runningRow = db.prepare('SELECT idx FROM steps WHERE status IN (1, 2) ORDER BY idx DESC LIMIT 1').get();
+      const replyRows = db.prepare(
+        'SELECT idx, status, step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 12',
+      ).all();
+      let replyStepIdx = -1;
+      let replyText = '';
+      for (const row of replyRows) {
+        const parsed = extractThoughtFromStepPayload(row.step_payload);
+        if (parsed.reply) {
+          replyStepIdx = Number(row.idx);
+          replyText = parsed.reply.replace(/\r\n/g, '\n').trim();
+          break;
+        }
+      }
+      return {
+        conversationId: cid,
+        totalSteps: Number(agg.total) || 0,
+        maxStepIdx: Number.isFinite(Number(agg.maxIdx)) ? Number(agg.maxIdx) : -1,
+        hasRunning: Boolean(runningRow),
+        replyStepIdx,
+        replyText,
+      };
+    } catch {
+      return null;
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  };
+
+  return {
+    getConversationMetrics,
+    getConversationAttribution,
+    getConversationMeta,
+    listRecentConversations,
+    getLatestConversationReply,
+    getUsageDashboard,
+    fetchQuota,
+  };
 }

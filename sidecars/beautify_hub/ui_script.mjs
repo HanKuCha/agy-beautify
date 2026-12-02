@@ -962,7 +962,8 @@ function renderSettingsAndWallpapers(data) {
 
 let lastWallpaperSig = '';
 let lastExtSubagentSig = '';
-let extModelFilter = 'free';
+let lastImBridgeSig = '';
+let extModelFilter = 'desktop';
 let extResumeSessionId = '';
 
 function escText(v) {
@@ -1168,6 +1169,23 @@ function renderExtSubagent(data) {
   if (oDesc) {
     const meta = (ext.orchestrationModes || []).find(x => x.id === curOmode);
     oDesc.textContent = meta?.desc || '';
+  }
+
+  // Sync simplified 3-mode selector for most users
+  const simpleMode = ext.permissionMode === 'danger-full-access'
+    ? 'auto'
+    : (ext.permissionMode === 'workspace-write' ? 'code' : 'research');
+  for (const b of document.querySelectorAll('#segExtSimpleMode button')) {
+    b.classList.toggle('active', b.dataset.smode === simpleMode);
+  }
+  const smDesc = document.getElementById('dshSimpleModeDesc');
+  if (smDesc) {
+    const descMap = {
+      research: '最安全：只允许子代理读取代码与调研分析，绝不改文件（省 Token 效果最明显）。',
+      code: '适合写功能与单元测试：允许子代理直接在工作区落盘写文件，避免“代码写两遍”。',
+      auto: '完全放权：允许子代理落盘写代码并直接运行 node --test 等测试验收命令。',
+    };
+    smDesc.textContent = descMap[simpleMode] || '';
   }
 
   const chkAutoReuse = document.getElementById('chkExtAutoReuse');
@@ -1547,12 +1565,268 @@ function renderExtSubagent(data) {
   }
 }
 
+function renderImBridge(data) {
+  const im = data?.imBridge;
+  if (!im) return;
+  const sig = JSON.stringify(im);
+  if (sig === lastImBridgeSig) return;
+  lastImBridgeSig = sig;
+
+  const anyOnline = im.feishu?.state === 'connected' || im.wecom?.state === 'connected';
+  const tabDot = document.getElementById('tabImDot');
+  if (tabDot) {
+    if (anyOnline) {
+      tabDot.textContent = 'ON';
+      tabDot.className = 'tab-dot ok show';
+    } else if (im.enabled) {
+      tabDot.textContent = '·';
+      tabDot.className = 'tab-dot warn show';
+    } else {
+      tabDot.className = 'tab-dot ok';
+    }
+  }
+
+  const gBadge = document.getElementById('imGlobalBadge');
+  if (gBadge) {
+    if (anyOnline) { gBadge.textContent = '✓ 长连接在线'; gBadge.className = 'badge ok'; }
+    else if (im.enabled && im.webhook?.enabled && im.webhook?.hasUrl) { gBadge.textContent = 'Webhook 就绪'; gBadge.className = 'badge ok'; }
+    else if (im.enabled) { gBadge.textContent = '已开启 · 待连线'; gBadge.className = 'badge warn'; }
+    else { gBadge.textContent = '未开启'; gBadge.className = 'badge'; }
+  }
+
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+  setChk('chkImBridgeEnabled', im.enabled);
+  setChk('chkImNotifyDone', im.notifyOnDone);
+  setChk('chkImNotifyApproval', im.notifyOnApproval);
+  setChk('chkImFeishuEnabled', im.feishu?.enabled);
+  setChk('chkImWecomEnabled', im.wecom?.enabled);
+  setChk('chkImWebhookEnabled', im.webhook?.enabled);
+
+  const setInp = (id, v, ph) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (v !== undefined && document.activeElement !== el) el.value = v;
+    if (ph) el.placeholder = ph;
+  };
+  setInp('inpImFeishuAppId', im.feishu?.appId || '');
+  const fDom = document.getElementById('selImFeishuDomain');
+  if (fDom && document.activeElement !== fDom) fDom.value = im.feishu?.domain || 'feishu';
+  setInp('inpImFeishuSecret', undefined, im.feishu?.hasSecret ? ('已保存 (' + im.feishu.secretMask + ')，留空保持不变') : 'App Secret（本地 0600 独立保存）');
+
+  setInp('inpImWecomBotId', im.wecom?.botId || '');
+  setInp('inpImWecomSecret', undefined, im.wecom?.hasSecret ? ('已保存 (' + im.wecom.secretMask + ')，留空保持不变') : '长连接专用 Secret（本地 0600 独立保存）');
+  setInp('inpImWebhookUrl', undefined, im.webhook?.hasUrl ? ('已保存 (' + im.webhook.kind + ': ' + im.webhook.urlMask + ')') : '粘贴飞书 / 企微 / 钉钉群机器人 Webhook URL');
+
+  const setStateBadge = (id, st) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const map = {
+      connected: ['✓ 已在线', 'badge ok'],
+      connecting: ['连接中...', 'badge warn'],
+      reconnecting: ['重连中...', 'badge warn'],
+      error: ['✗ 异常', 'badge err'],
+      disconnected: ['未连接', 'badge'],
+    };
+    const [txt, cls] = map[st] || ['未连接', 'badge'];
+    el.textContent = txt;
+    el.className = cls;
+  };
+  setStateBadge('imFeishuBadge', im.feishu?.state);
+  setStateBadge('imWecomBadge', im.wecom?.state);
+
+  const fQuick = document.getElementById('imFeishuQuickBadge');
+  if (fQuick) {
+    if (im.feishu?.state === 'connected') {
+      fQuick.textContent = (im.feishu?.boundUsers || 0) > 0 ? '✓ 在线 · 已绑本人' : '✓ 在线 · 待绑定';
+      fQuick.className = 'badge ok';
+    } else if (im.feishu?.state === 'connecting' || im.feishu?.state === 'reconnecting') {
+      fQuick.textContent = '连接中...';
+      fQuick.className = 'badge warn';
+    } else if (im.feishu?.state === 'error') {
+      fQuick.textContent = '✗ 连接异常';
+      fQuick.className = 'badge err';
+    } else {
+      fQuick.textContent = '未连接';
+      fQuick.className = 'badge';
+    }
+  }
+
+  const wQuick = document.getElementById('imWecomQuickBadge');
+  if (wQuick) {
+    if (im.wecom?.state === 'connected') {
+      if ((im.wecom?.boundUsers || 0) > 0) {
+        wQuick.textContent = '✓ 在线 · 已绑本人';
+        wQuick.className = 'badge ok';
+      } else if ((im.wecom?.autoClaimRemainSec || 0) > 0) {
+        wQuick.textContent = '⏳ 待首聊认主 (' + im.wecom.autoClaimRemainSec + 's)';
+        wQuick.className = 'badge warn';
+      } else {
+        wQuick.textContent = '✓ 在线 · 待配对';
+        wQuick.className = 'badge warn';
+      }
+    } else if (im.wecom?.state === 'connecting' || im.wecom?.state === 'reconnecting') {
+      wQuick.textContent = '连接中...';
+      wQuick.className = 'badge warn';
+    } else if (im.wecom?.state === 'error') {
+      wQuick.textContent = '✗ 连接异常';
+      wQuick.className = 'badge err';
+    } else {
+      wQuick.textContent = '未连接';
+      wQuick.className = 'badge';
+    }
+  }
+
+  const tMode = document.getElementById('imTargetConvModeLbl');
+  const tTitle = document.getElementById('imTargetConvTitle');
+  const tMeta = document.getElementById('imTargetConvMeta');
+  const btnUnpin = document.getElementById('btnImUnpinConv');
+  if (tTitle || tMeta) {
+    const tgt = im.activeTarget || null;
+    const isPinned = Boolean(tgt && tgt.mode === 'silent-pin' && tgt.pinnedConvId);
+    if (btnUnpin) btnUnpin.style.display = isPinned ? 'inline-flex' : 'none';
+    if (tMode) {
+      tMode.textContent = isPinned
+        ? '🔇 后台静默锁定（不影响电脑桌面）'
+        : (tgt?.backgroundCapable ? '🔇 后台静默就绪 · 默认跟随桌面' : '🎯 当前远程操控对话');
+    }
+    if (tgt && tgt.connected) {
+      if (tTitle) tTitle.textContent = tgt.title || '当前对话';
+      if (tMeta) {
+        const parts = [tgt.workspace || '全局对话', tgt.shortId || ''].filter(Boolean);
+        if (!isPinned && (tgt.pageCount || 0) > 1) parts.push(tgt.pageCount + ' 窗口');
+        tMeta.textContent = parts.join(' · ') || '已连接';
+        tMeta.className = 'badge ok';
+      }
+    } else {
+      if (tTitle) tTitle.textContent = tgt?.title || '等待连接桌面 Antigravity 对话窗口';
+      if (tMeta) {
+        tMeta.textContent = '未连接页面';
+        tMeta.className = 'badge warn';
+      }
+    }
+  }
+
+  // Render active QR onboarding stage
+  const qr = im.qrSession || null;
+  const qrStage = document.getElementById('imQrStage');
+  const qrTitle = document.getElementById('imQrTitle');
+  const qrCd = document.getElementById('imQrCountdown');
+  const qrFrame = document.getElementById('imQrFrame');
+  const qrMsg = document.getElementById('imQrMsg');
+  const qrLnk = document.getElementById('lnkImQrBackup');
+  const qrRef = document.getElementById('btnImQrRefresh');
+  if (qrStage) {
+    if (!qr) {
+      qrStage.className = 'qr-stage';
+    } else {
+      const pName = qr.platform === 'wecom' ? '企业微信智能机器人' : '飞书机器人';
+      qrStage.dataset.platform = qr.platform || 'feishu';
+      qrStage.className = 'qr-stage show' + (qr.status === 'success' ? ' ok' : (qr.status === 'error' || qr.status === 'expired') ? ' err' : '');
+      if (qrTitle) qrTitle.textContent = qr.status === 'success' ? ('✅ ' + pName + ' 已就绪') : ('📷 手机扫码绑定 · ' + pName);
+      if (qrCd) {
+        if (qr.status === 'waiting') {
+          qrCd.textContent = '等待扫码 · ' + (qr.expiresInSec || 0) + 's';
+          qrCd.className = 'badge warn';
+        } else if (qr.status === 'loading') {
+          qrCd.textContent = '申请中...';
+          qrCd.className = 'badge warn';
+        } else if (qr.status === 'success') {
+          qrCd.textContent = '✓ 绑定成功';
+          qrCd.className = 'badge ok';
+        } else {
+          qrCd.textContent = qr.status === 'expired' ? '已过期' : '失败';
+          qrCd.className = 'badge err';
+        }
+      }
+      if (qrFrame) {
+        const svgToShow = qr.status === 'success' && qr.chatQrSvg ? qr.chatQrSvg : (qr.status === 'waiting' ? qr.qrSvg : '');
+        if (svgToShow) {
+          qrFrame.style.display = 'inline-flex';
+          if (qrFrame.dataset.svgLen !== String(svgToShow.length) + ':' + (qr.id || 0) + ':' + (qr.status || '')) {
+            qrFrame.innerHTML = svgToShow;
+            qrFrame.dataset.svgLen = String(svgToShow.length) + ':' + (qr.id || 0) + ':' + (qr.status || '');
+          }
+        } else {
+          qrFrame.style.display = 'none';
+          qrFrame.innerHTML = '';
+          qrFrame.dataset.svgLen = '';
+        }
+      }
+      if (qrMsg) qrMsg.textContent = qr.message || '';
+      if (qrLnk) {
+        const href = qr.status === 'success' && qr.chatUrl ? qr.chatUrl : (qr.status === 'waiting' ? (qr.qrPageUrl || qr.qrUrl || '') : '');
+        if (href) {
+          qrLnk.style.display = 'inline-flex';
+          qrLnk.href = href;
+          qrLnk.textContent = qr.status === 'success' && qr.chatUrl ? '💬 打开飞书机器人聊天' : '🔗 浏览器打开链接';
+        } else {
+          qrLnk.style.display = 'none';
+        }
+      }
+      if (qrRef) {
+        qrRef.style.display = qr.status === 'success' ? 'none' : 'inline-flex';
+      }
+    }
+  }
+
+  // Persistent Feishu Bot AppLink shortcut bar once Feishu is connected
+  const fChatBar = document.getElementById('imFeishuChatBar');
+  const fChatFrame = document.getElementById('imFeishuChatQrFrame');
+  if (fChatBar) {
+    const showBar = Boolean(im.feishu?.state === 'connected' && im.feishu?.chatQrSvg && !(qr && qr.platform === 'feishu' && qr.status === 'success'));
+    fChatBar.style.display = showBar ? 'block' : 'none';
+    if (showBar && fChatFrame && fChatFrame.dataset.appId !== (im.feishu.appId || '')) {
+      fChatFrame.innerHTML = im.feishu.chatQrSvg;
+      fChatFrame.dataset.appId = im.feishu.appId || '';
+    }
+  }
+
+  const fErr = document.getElementById('imFeishuErr');
+  if (fErr) fErr.textContent = im.feishu?.lastError || '';
+  const wErr = document.getElementById('imWecomErr');
+  if (wErr) wErr.textContent = im.wecom?.lastError || '';
+
+  const pBox = document.getElementById('imPairCodeBox');
+  const pSub = document.getElementById('imPairSub');
+  if (im.pairing?.code) {
+    if (pBox) { pBox.style.display = 'block'; pBox.textContent = im.pairing.code.slice(0, 3) + ' ' + im.pairing.code.slice(3); }
+    if (pSub) pSub.textContent = '请 10 分钟内在手机飞书/企微直接发送该 6 位数字给机器人完成绑定（剩余 ' + im.pairing.expiresInSec + 's）';
+  } else {
+    if (pBox) pBox.style.display = 'none';
+    if (pSub) pSub.textContent = '点右侧生成 6 位配对码后，直接发给飞书/企微机器人即自动绑定你的账号';
+  }
+
+  const bSum = document.getElementById('imBoundSummary');
+  if (bSum) {
+    bSum.textContent = '已绑定本人账号：飞书 ' + (im.feishu?.boundUsers || 0) + ' · 企微 ' + (im.wecom?.boundUsers || 0);
+  }
+
+  const whSt = document.getElementById('imWebhookStatus');
+  if (whSt) {
+    whSt.textContent = im.webhook?.hasUrl ? ('已配置 ' + im.webhook.kind + ' 群机器人 Webhook') : '未配置群 Webhook';
+  }
+
+  const logBox = document.getElementById('imBridgeLogs');
+  if (logBox) {
+    const arr = Array.isArray(im.logs) ? im.logs : [];
+    if (!arr.length) {
+      logBox.textContent = '暂无收发日志。';
+    } else {
+      logBox.innerHTML = arr.slice(0, 14).map(it => {
+        const tm = new Date(it.at).toTimeString().slice(0, 8);
+        return '<div>[' + escText(tm) + '] <b>[' + escText(it.source) + ']</b> ' + escText(it.text) + '</div>';
+      }).join('');
+    }
+  }
+}
+
 async function refresh(includeUsage = false) {
   try {
     const convId = window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
     const data = await post('/api/state', { conversationId: convId, includeUsage });
     renderDashboard(data);
     renderExtSubagent(data);
+    renderImBridge(data);
     const sig = JSON.stringify([data.settings, (data.wallpapers || []).map(w => w.id)]);
     if (sig !== lastWallpaperSig) {
       lastWallpaperSig = sig;
@@ -2368,6 +2642,208 @@ document.getElementById('btnCopyTaskMonitor')?.addEventListener('click', async (
       setTimeout(() => { btn.textContent = '📋 复制分工账单'; }, 1500);
     }
   } catch {}
+});
+
+// Simplified 3-mode selector & 1-click prompt recipes on DSH Subagent tab
+const SIDE_DSH_RECIPES = {
+  research: {
+    perm: 'read-only',
+    orch: 'balanced',
+    prompt: '【我的需求】：\\n\\n（编排提示：请将相关文件分成 2 组，用 dsh_run(async=true, role="research") 并行做只读调研，要求子代理只返回精简表格与带行号的证据摘录；你仅对最终报告列出的关键结论各做 1 次小范围代码抽查后汇总输出。）',
+  },
+  'code-test': {
+    perm: 'workspace-write',
+    orch: 'balanced',
+    prompt: '【我的需求】：\\n\\n（编排提示：请你先定好目录结构与导出接口契约，再用 dsh_run(async=true) 并行派发 2 个子代理：1) coder 直接落盘编写核心业务模块且只返回 <2000 字摘要；2) tester 按同一契约落盘编写单元测试。两路完成后由你用 dsh_status 回收并亲自运行测试验收。）',
+  },
+  debug: {
+    perm: 'read-only',
+    orch: 'balanced',
+    prompt: '【报错/问题现象】：\\n\\n（编排提示：请派发 dsh_run(async=true, role="debugger") 在只读模式下追踪相关模块与调用链，定位根因与涉及行号后回传精简结论，再由你核验并给出精准修复方案。）',
+  },
+};
+
+for (const b of document.querySelectorAll('#segExtSimpleMode button')) {
+  b.addEventListener('click', async () => {
+    const m = b.dataset.smode;
+    const patch = m === 'auto'
+      ? { extSubagentPermissionMode: 'danger-full-access', extSubagentOrchestrationMode: 'aggressive', extSubagentRoutingPolicy: 'user-locked' }
+      : m === 'code'
+        ? { extSubagentPermissionMode: 'workspace-write', extSubagentOrchestrationMode: 'balanced', extSubagentRoutingPolicy: 'user-locked' }
+        : { extSubagentPermissionMode: 'read-only', extSubagentOrchestrationMode: 'balanced', extSubagentRoutingPolicy: 'user-locked' };
+    await post('/api/ext-subagent/config', { ...patch, conversationId: getExtConvId() });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  });
+}
+
+for (const rbtn of document.querySelectorAll('[data-side-recipe]')) {
+  rbtn.addEventListener('click', async () => {
+    const rec = SIDE_DSH_RECIPES[rbtn.dataset.sideRecipe];
+    if (!rec) return;
+    const msg = document.getElementById('dshRecipeMsg');
+    if (msg) msg.textContent = '正在切好权限并填入对话框...';
+    const res = await post('/api/ext-subagent/insert-recipe', {
+      conversationId: getExtConvId(),
+      permissionMode: rec.perm,
+      orchestrationMode: rec.orch,
+      prompt: rec.prompt,
+    });
+    if (msg) msg.textContent = res?.ok ? '✓ 已开启子代理并把编排模板填入对话框，补充需求后回车即可！' : ('⚠️ ' + (res?.error || '未能自动填入输入框'));
+    lastExtSubagentSig = '';
+    await refresh(false);
+  });
+}
+
+// Module #14 IM Remote Bridge controls (Feishu + WeCom Smart Robot + Webhook)
+const postImConfig = async payload => {
+  const res = await post('/api/im/config', payload);
+  if (res?.imBridge) {
+    lastImBridgeSig = '';
+    renderImBridge({ imBridge: res.imBridge });
+  }
+  return res;
+};
+
+document.getElementById('chkImBridgeEnabled')?.addEventListener('change', async ev => {
+  await postImConfig({ imBridgeEnabled: Boolean(ev.target.checked) });
+});
+document.getElementById('chkImNotifyDone')?.addEventListener('change', async ev => {
+  await postImConfig({ imNotifyOnDone: Boolean(ev.target.checked) });
+});
+document.getElementById('chkImNotifyApproval')?.addEventListener('change', async ev => {
+  await postImConfig({ imNotifyOnApproval: Boolean(ev.target.checked) });
+});
+document.getElementById('chkImFeishuEnabled')?.addEventListener('change', async ev => {
+  await postImConfig({ imFeishuEnabled: Boolean(ev.target.checked), reconnect: true });
+});
+document.getElementById('chkImWecomEnabled')?.addEventListener('change', async ev => {
+  await postImConfig({ imWecomEnabled: Boolean(ev.target.checked), reconnect: true });
+});
+document.getElementById('chkImWebhookEnabled')?.addEventListener('change', async ev => {
+  await postImConfig({ imWebhookEnabled: Boolean(ev.target.checked) });
+});
+
+document.getElementById('btnImSaveFeishu')?.addEventListener('click', async () => {
+  const appId = document.getElementById('inpImFeishuAppId')?.value?.trim() || '';
+  const secretInp = document.getElementById('inpImFeishuSecret');
+  const appSecret = secretInp?.value?.trim() || '';
+  const domain = document.getElementById('selImFeishuDomain')?.value || 'feishu';
+  const msg = document.getElementById('imActionMsg');
+  if (!appId) { if (msg) msg.textContent = '⚠️ 请先填写飞书 App ID'; return; }
+  await postImConfig({
+    imBridgeEnabled: true,
+    imFeishuEnabled: true,
+    imFeishuAppId: appId,
+    imFeishuDomain: domain,
+    ...(appSecret ? { feishuAppSecret: appSecret } : {}),
+    reconnect: true,
+  });
+  if (secretInp) secretInp.value = '';
+  if (msg) msg.textContent = '✓ 已保存飞书配置，正在建立免公网 WebSocket 长连接...';
+});
+
+document.getElementById('btnImSaveWecom')?.addEventListener('click', async () => {
+  const botId = document.getElementById('inpImWecomBotId')?.value?.trim() || '';
+  const secretInp = document.getElementById('inpImWecomSecret');
+  const botSecret = secretInp?.value?.trim() || '';
+  const msg = document.getElementById('imActionMsg');
+  if (!botId) { if (msg) msg.textContent = '⚠️ 请先填写企业微信智能机器人 Bot ID'; return; }
+  await postImConfig({
+    imBridgeEnabled: true,
+    imWecomEnabled: true,
+    imWecomBotId: botId,
+    ...(botSecret ? { wecomBotSecret: botSecret } : {}),
+    reconnect: true,
+  });
+  if (secretInp) secretInp.value = '';
+  if (msg) msg.textContent = '✓ 已保存企业微信智能机器人配置，正在建立免公网长连接...';
+});
+
+document.getElementById('btnImSaveWebhook')?.addEventListener('click', async () => {
+  const whInp = document.getElementById('inpImWebhookUrl');
+  const url = whInp?.value?.trim() || '';
+  const msg = document.getElementById('imActionMsg');
+  await postImConfig({
+    imBridgeEnabled: true,
+    imWebhookEnabled: true,
+    ...(url ? { webhookUrl: url } : {}),
+  });
+  if (whInp) whInp.value = '';
+  if (msg) msg.textContent = '✓ 已保存群机器人 Webhook，点击上方「发测试通知」即可验证';
+});
+
+document.getElementById('btnImQrFeishu')?.addEventListener('click', async () => {
+  const msg = document.getElementById('imActionMsg');
+  const domain = document.getElementById('selImFeishuDomain')?.value || 'feishu';
+  if (msg) msg.textContent = '正在申请飞书扫码一键绑定二维码...';
+  const res = await post('/api/im/qr/start', { platform: 'feishu', domain });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  if (msg) msg.textContent = res?.ok ? '' : ('⚠️ ' + (res?.error || '申请飞书二维码失败'));
+});
+
+document.getElementById('btnImQrWecom')?.addEventListener('click', async () => {
+  const msg = document.getElementById('imActionMsg');
+  if (msg) msg.textContent = '正在申请企业微信智能机器人扫码二维码...';
+  const res = await post('/api/im/qr/start', { platform: 'wecom' });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  if (msg) msg.textContent = res?.ok ? '' : ('⚠️ ' + (res?.error || '申请企微二维码失败'));
+});
+
+document.getElementById('btnImQrRefresh')?.addEventListener('click', async () => {
+  const plat = document.getElementById('imQrStage')?.dataset?.platform || 'feishu';
+  const domain = document.getElementById('selImFeishuDomain')?.value || 'feishu';
+  const res = await post('/api/im/qr/start', { platform: plat, domain });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+});
+
+document.getElementById('btnImQrCancel')?.addEventListener('click', async () => {
+  const res = await post('/api/im/qr/cancel', {});
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+});
+
+document.getElementById('btnImToggleChatQr')?.addEventListener('click', () => {
+  const wrap = document.getElementById('imFeishuChatQrWrap');
+  const btn = document.getElementById('btnImToggleChatQr');
+  if (!wrap) return;
+  const open = wrap.style.display === 'none' || !wrap.style.display;
+  wrap.style.display = open ? 'block' : 'none';
+  if (btn) btn.textContent = open ? '收起聊天码' : '显示聊天码';
+});
+
+document.getElementById('btnImGenPair')?.addEventListener('click', async () => {
+  const res = await post('/api/im/pair', {});
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  const msg = document.getElementById('imActionMsg');
+  if (msg && res?.pairing?.code) {
+    msg.textContent = '🔑 已生成配对码 ' + res.pairing.code + '，请在手机飞书/企微直接发送这 6 位数字给机器人！';
+  }
+});
+
+document.getElementById('btnImUnpinConv')?.addEventListener('click', async () => {
+  const res = await post('/api/im/pin', { platform: 'all', convId: '' });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  const msg = document.getElementById('imActionMsg');
+  if (msg) msg.textContent = '🔓 已取消后台静默锁定，后续消息将默认跟随桌面当前对话';
+});
+
+document.getElementById('btnImClearBind')?.addEventListener('click', async () => {
+  const res = await post('/api/im/clear-bindings', { platform: 'all' });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  const msg = document.getElementById('imActionMsg');
+  if (msg) msg.textContent = '🧹 已清空全部远程绑定账号，如需继续遥控请重新配对';
+});
+
+document.getElementById('btnImTestPush')?.addEventListener('click', async () => {
+  const msg = document.getElementById('imActionMsg');
+  if (msg) msg.textContent = '正在发送测试通知...';
+  const res = await post('/api/im/test', { target: 'all' });
+  if (res?.imBridge) { lastImBridgeSig = ''; renderImBridge({ imBridge: res.imBridge }); }
+  if (msg) {
+    msg.textContent = res?.ok
+      ? ('✓ 测试通知发送成功！' + (res.results || []).map(r => r.target + (r.ok ? '✓' : '✗')).join(' '))
+      : ('⚠️ 发送未成功：' + (res?.error || (res?.results || []).map(r => r.target + ':' + r.error).join(' ; ') || '请先连线或填写 Webhook'));
+  }
 });
 
 refresh(true);

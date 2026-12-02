@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.1.0-10b981?style=flat-square" alt="Version 2.1.0" />
+    <img src="https://img.shields.io/badge/Version-2.2.0-10b981?style=flat-square" alt="Version 2.2.0" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,9 +17,18 @@
 
 ---
 
-**AGY Beautify v2.1.0** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **13 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+**AGY Beautify v2.2.0** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
 
-## v2.1.0 重磅更新（对比 v2.0.1 全量变更总览）
+## v2.2.0 重磅更新（对比 v2.1.0）
+
+| 变更维度 | v2.1.0 | v2.2.0 升级内容 |
+| --- | --- | --- |
+| **📱 手机扫码远程控制（模块 #14）** | 无移动端远程交互 | **全新上线「飞书 & 企业微信智能机器人远程桥接」**：纯原生零依赖、**免公网 IP、免进开发者后台**——点击按钮用手机扫码即自动创建机器人、自动认主并建立长连接（纯 JS ISO 二维码生成 `qr_svg.mjs` + 国内直连与纯 Node RFC 6455 `DirectWebSocket` 绕过本地代理与 Undici 兼容限制） |
+| **🔇 真正后台静默模式** | — | 基于 Antigravity 官方 `agentapi send-message` 与 `ConversationService`（`ListConversations` / `CreateConversation` / `GetConversation`）：手机端 `/list` 查全部对话、`/use 序号或关键词` **后台静默锁定任意对话（电脑桌面完全不动、不抢焦点）**、`/new 需求` 后台静默新建对话、`/open` 按需桌面打开、`/use auto` 恢复跟随桌面；任务完成后后台轮询自动从 SQLite 提取干净回复与 5h/周配额推送，且锁定对话时自动过滤其他桌面对话防打扰 |
+| **🤖 DSH 子代理面板极简重构** | 按钮与高级项偏多、门槛较高 | 侧边栏「子代理」页与聊天底栏 `🤖 DSH` 抽屉全面瘦身：首屏只留 **3 步（总开关 → 选模型+测通 → 3 档大白话模式 + 3 大一键编排配方）**，专业参数全部收进可折叠「高级设置」，新手与进阶玩家一目了然 |
+| **官方版本适配 & 测试** | 已验证 `2.36.0` · 29 项单测 | 已实测适配 **Antigravity `2.37.0`**，单测扩展至 **33 项零依赖 Node 原生测试** |
+
+## v2.1.0 更新回顾
 
 | 变更维度 | v2.0.1 | v2.1.0 升级内容 |
 | --- | --- | --- |
@@ -56,11 +65,12 @@
 
 ---
 
-## 13 项独立模块一览（支持自由 DIY）
+## 14 项独立模块一览（支持自由 DIY）
 
 | 分类 | 模块 | 功能亮点 |
 | --- | --- | --- |
-| **智能协作** | **🤖 外部 CLI 子代理编排** | 复用本机 DeepSeek Harness 桌面端内置 CLI 与免费模型池，支持会话级硬开关、四场景主动派发、真·2 路并行、140s 安全提前返回、权限上限控制与主-子协同分工监控 |
+| **远程控制** | **📱 飞书 & 企微智能机器人远程桥接** | 手机扫码一键建机器人并自动认主，免公网 IP；接入官方 `agentapi` 与 `ConversationService` 实现**真正后台静默对话**（`/list`、`/use 序号`、`/new`、`/status`、`/shot`、`/approve`、`/cancel`、`/dsh on\|off`），切换对话不打扰电脑桌面，完成自动推回干净正文与配额 |
+| **智能协作** | **🤖 外部 CLI 子代理编排** | 复用本机 DeepSeek Harness 桌面端内置 CLI 与免费模型池；v2.2.0 极简重构为「开关 + 选模型测通 + 3 档大白话模式 + 3 大一键编排配方」，支持真·2 路并行、140s 安全提前返回与主-子分工监控 |
 | **视觉美学** | **🎨 液态玻璃与壁纸美化** | `跟随系统 / 浅色 / 深色` 一键切换，6 套精选氛围预设（含赛博霓虹高清夜城壁纸、森屿自然与 8 档自动配对字体包）；`液态玻璃 / 轻柔磨砂 / 纯净实体` 材质、宽表防溢出、支持选图/拖拽/`Ctrl+V / ⌘V` 与 `~/` 路径导入；关闭即 100% 零样式残留 |
 | **视觉美学** | **🔤 全界面自动汉化** | 覆盖顶部菜单、设置全分页、自定义与自动化任务的实时简体中文汉化（跳过对话正文与代码块，关闭即刻还原英文） |
 | **交互增强** | **✦ Gemini 星尘模型滑条** | 输入框正上方悬浮星尘滑条切思考深度与模型家族（`Shift+点击` 开原生菜单） |

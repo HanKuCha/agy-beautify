@@ -1,12 +1,12 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "2.1.0",
-  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.1.0): 13 independent DIY modules including Embedded DeepSeek Harness CLI External Subagent Orchestrator (Desktop free models, proactive 4-scenario delegation, async 2-way fan-out, 140s safe sync return, anti-false-positive verification & live main-vs-DSH attribution monitor), 6 curated atmosphere presets (Cyberpunk Neon Night City HD wallpaper + Organic Biophilic) with auto-matched font packs, pure decode speed & TTFT telemetry fix (#8), Linux hardening (loopbackFetch proxy bypass, /proc CDP discovery, AppImage/Flatpak, pure-Node ZIP), dual-layer Plugin Conflict Detection, Official Version Status, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
+  "version": "2.2.0",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.2.0): 14 independent DIY modules including Zero-Dependency Feishu & WeCom Smart Robot QR-Pairing Background Silent Remote Control (scan-to-pair QR codes, silent background agentapi & ConversationService routing with /list, /use, /new, /open, /status, /shot, /approve, zero public IP & zero desktop disturbance), Simplified 3-Step DeepSeek Harness CLI External Subagent Orchestrator (1-click prompt recipes & folded advanced settings), Antigravity 2.37.0 verified compatibility, 6 curated atmosphere presets & 8 font packs, pure decode speed & TTFT telemetry, Linux hardening, Plugin Conflict Detection, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/agy-beautify 打开 AGY Beautify 模块 DIY 与美化控制台",
-    "/agy-beautify 配置外部 DeepSeek Harness CLI 子代理并查看分工监控",
+    "/agy-beautify 打开 AGY Beautify 控制台并用手机扫码绑定飞书/企业微信远程控制",
+    "/agy-beautify 启用精简版 DeepSeek Harness CLI 子代理并一键套用编排配方",
     "/agy-beautify 查看监控台的调用明细、首字速度与美元统计",
     "/agy-beautify 切换赛博霓虹夜城壁纸或扫描插件冲突"
   ]
