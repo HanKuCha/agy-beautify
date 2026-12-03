@@ -679,12 +679,100 @@ export async function sendGroupWebhook(url, title, markdown, fetchImpl = fetch) 
 }
 
 // ----------------------------------------------------------------------------
+// 2b. Interactive Card Builders (Feishu Interactive Card + WeCom Template Card)
+// ----------------------------------------------------------------------------
+
+function stripMarkdownPlain(md, maxLen = 150) {
+  return String(md || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[*_`#>]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function buildFeishuInteractiveCard({ title = 'AGY Beautify', markdown = '', buttons = [] } = {}) {
+  const cleanTitle = String(title || 'AGY Beautify').slice(0, 80);
+  const elements = [{ tag: 'markdown', content: String(markdown || '').slice(0, 11_000) }];
+  const validBtns = (Array.isArray(buttons) ? buttons : []).filter(b => b && b.label && b.value);
+  if (validBtns.length) {
+    elements.push({ tag: 'hr' });
+    for (let i = 0; i < validBtns.length; i += 3) {
+      const chunk = validBtns.slice(i, i + 3);
+      elements.push({
+        tag: 'action',
+        actions: chunk.map(b => ({
+          tag: 'button',
+          text: { tag: 'plain_text', content: String(b.label).slice(0, 22) },
+          type: b.kind === 'primary' ? 'primary' : b.kind === 'danger' ? 'danger' : 'default',
+          value: b.value,
+        })),
+      });
+    }
+  }
+  const template = /审批|告警|异常|中止|失败/.test(cleanTitle)
+    ? 'orange'
+    : /已后台|已锁定|完成|放行|已切换|已恢复/.test(cleanTitle)
+      ? 'green'
+      : 'indigo';
+  return {
+    config: { wide_screen_mode: true, update_multi: true },
+    header: {
+      title: { tag: 'plain_text', content: cleanTitle },
+      template,
+    },
+    elements,
+  };
+}
+
+export function encodeWecomActionKey(value = {}) {
+  const act = String(value?.act || '').trim();
+  if (!act) return 'noop';
+  if (act === 'pick_project') return `pp:${String(value.pid || '').slice(0, 48)}`;
+  if (act === 'pick_conv') return `pc:${String(value.cid || '').slice(0, 48)}`;
+  if (act === 'new_in_project') return `np:${String(value.pid || '').slice(0, 48)}`;
+  return `a:${act.slice(0, 48)}`;
+}
+
+export function decodeWecomActionKey(rawKey = '') {
+  const k = String(rawKey || '').trim();
+  if (k.startsWith('pp:')) return { act: 'pick_project', pid: k.slice(3) };
+  if (k.startsWith('pc:')) return { act: 'pick_conv', cid: k.slice(3) };
+  if (k.startsWith('np:')) return { act: 'new_in_project', pid: k.slice(3) };
+  if (k.startsWith('a:')) return { act: k.slice(2) };
+  return { act: k };
+}
+
+export function buildWecomButtonCard({ title = 'AGY Beautify', desc = '', markdown = '', buttons = [], taskId = '' } = {}) {
+  const validBtns = (Array.isArray(buttons) ? buttons : [])
+    .filter(b => b && b.label && (b.key || b.value))
+    .slice(0, 6);
+  const sub = stripMarkdownPlain(markdown, 160);
+  return {
+    card_type: 'button_interaction',
+    main_title: {
+      title: String(title || 'AGY Beautify').slice(0, 36),
+      desc: String(desc || 'AGY Beautify 后台静默遥控').slice(0, 44),
+    },
+    ...(sub ? { sub_title_text: sub } : {}),
+    task_id: String(taskId || makeReqId('agy_card')).slice(0, 120),
+    button_list: validBtns.map(b => ({
+      text: String(b.label).slice(0, 18),
+      style: b.kind === 'primary' ? 1 : b.kind === 'danger' ? 3 : 2,
+      key: String(b.key || encodeWecomActionKey(b.value)).slice(0, 64),
+    })),
+  };
+}
+
+// ----------------------------------------------------------------------------
 // 3. Feishu Long-Connection Client (Zero-Dep WebSocket + REST Reply/Image)
 // ----------------------------------------------------------------------------
 
 class FeishuWsBridge {
-  constructor({ onInbound, onStateChange, log, fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket }) {
+  constructor({ onInbound, onCardAction, onStateChange, log, fetchImpl = fetch, WebSocketImpl = globalThis.WebSocket }) {
     this.onInbound = onInbound;
+    this.onCardAction = onCardAction;
     this.onStateChange = onStateChange;
     this.log = log;
     this.fetchImpl = fetchImpl;
@@ -890,7 +978,7 @@ class FeishuWsBridge {
       return;
     }
 
-    if (frame.method !== 1 || hMap.type !== 'event') return;
+    if (frame.method !== 1 || (hMap.type !== 'event' && hMap.type !== 'card')) return;
 
     const merged = this.assembler.merge({
       messageId: hMap.message_id,
@@ -900,26 +988,73 @@ class FeishuWsBridge {
     });
     if (!merged) return;
 
-    // Immediately ACK within 3s window so Feishu never retries delivery!
     const t0 = Date.now();
-    try {
-      if (this.ws && this.ws.readyState === 1) {
-        const ackBin = encodePbbp2Frame({
-          ...frame,
-          headers: [...(frame.headers || []), { key: 'biz_rt', value: String(Date.now() - t0) }],
-          payload: Buffer.from(JSON.stringify({ code: 200 }), 'utf8'),
-        });
-        this.ws.send(ackBin);
-      }
-    } catch {}
+    const sendFrameAck = ackPayloadObj => {
+      try {
+        if (this.ws && this.ws.readyState === 1) {
+          const ackBin = encodePbbp2Frame({
+            ...frame,
+            headers: [...(frame.headers || []), { key: 'biz_rt', value: String(Date.now() - t0) }],
+            payload: Buffer.from(JSON.stringify(ackPayloadObj || { code: 200 }), 'utf8'),
+          });
+          this.ws.send(ackBin);
+        }
+      } catch {}
+    };
 
     let evt;
     try {
       evt = JSON.parse(merged.toString('utf8'));
     } catch {
+      sendFrameAck({ code: 200 });
       return;
     }
+
     const eventType = evt?.header?.event_type || '';
+    const isCardCallback = hMap.type === 'card' || eventType === 'card.action.trigger';
+
+    if (isCardCallback) {
+      const cbId = evt?.header?.event_id || evt?.token || hMap.message_id || '';
+      if (cbId && this.dedup.hasOrAdd(`card:${cbId}`)) {
+        sendFrameAck({ code: 200 });
+        return;
+      }
+      const userId = evt?.event?.operator?.open_id || evt?.event?.operator?.user_id || evt?.open_id || '';
+      const chatId = evt?.event?.context?.open_chat_id || evt?.open_chat_id || '';
+      const actionValue = evt?.event?.action?.value || evt?.action?.value || {};
+      let cardRes = null;
+      try {
+        const handlerPromise = Promise.resolve(this.onCardAction?.({
+          platform: 'feishu',
+          eventId: cbId,
+          userId,
+          chatId,
+          actionValue,
+        }));
+        cardRes = await Promise.race([
+          handlerPromise,
+          new Promise(r => setTimeout(() => r({ toast: { type: 'info', content: '正在处理，请稍候…' } }), 2400)),
+        ]);
+      } catch (err) {
+        this.log?.('feishu', `处理飞书卡片点击异常: ${err?.message || err}`);
+        cardRes = { toast: { type: 'error', content: '处理卡片操作失败' } };
+      }
+      const cbBody = {};
+      if (cardRes?.toast) cbBody.toast = cardRes.toast;
+      if (cardRes?.feishuCard) cbBody.card = { type: 'raw', data: cardRes.feishuCard };
+      const ackObj = Object.keys(cbBody).length
+        ? { code: 200, headers: {}, data: Buffer.from(JSON.stringify(cbBody), 'utf8').toString('base64') }
+        : { code: 200 };
+      sendFrameAck(ackObj);
+      const targetChat = chatId || cardRes?.fallbackChatId || '';
+      if (cardRes?.imageJpeg && targetChat) {
+        void this.sendImage(targetChat, cardRes.imageJpeg, 'chat_id').catch(() => {});
+      }
+      return;
+    }
+
+    // Standard event frame: immediately ACK within 3s window so Feishu never retries delivery!
+    sendFrameAck({ code: 200 });
     if (eventType !== 'im.message.receive_v1') return;
 
     const msg = evt?.event?.message;
@@ -947,18 +1082,22 @@ class FeishuWsBridge {
     }
     if (!text) return;
 
-    await this.onInbound?.({
-      platform: 'feishu',
-      msgId,
-      userId,
-      chatId,
-      chatType,
-      text,
-      reply: async (replyText, { title = '', imageJpeg = null } = {}) => {
-        if (replyText) await this.sendMarkdown(chatId, replyText, { title, receiveIdType: 'chat_id' });
-        if (imageJpeg) await this.sendImage(chatId, imageJpeg, 'chat_id');
-      },
-    });
+    try {
+      await this.onInbound?.({
+        platform: 'feishu',
+        msgId,
+        userId,
+        chatId,
+        chatType,
+        text,
+        reply: async (replyText, { title = '', imageJpeg = null, buttons = [] } = {}) => {
+          if (replyText) await this.sendMarkdown(chatId, replyText, { title, receiveIdType: 'chat_id', buttons });
+          if (imageJpeg) await this.sendImage(chatId, imageJpeg, 'chat_id');
+        },
+      });
+    } catch (err) {
+      this.log?.('feishu', `处理飞书消息异常: ${err?.message || err}`);
+    }
   }
 
   async getTenantAccessToken() {
@@ -979,18 +1118,11 @@ class FeishuWsBridge {
     return this.tenantToken;
   }
 
-  async sendMarkdown(receiveId, markdown, { title = 'AGY Beautify', receiveIdType = '' } = {}) {
+  async sendMarkdown(receiveId, markdown, { title = 'AGY Beautify', receiveIdType = '', buttons = [] } = {}) {
     if (!receiveId || !this.appId || !this.appSecret) return { ok: false, error: '未配置飞书会话或凭据' };
     const effectiveIdType = receiveIdType || (String(receiveId).startsWith('ou_') ? 'open_id' : 'chat_id');
     const token = await this.getTenantAccessToken();
-    const cardObj = {
-      config: { wide_screen_mode: true },
-      header: {
-        title: { tag: 'plain_text', content: title || 'AGY Beautify' },
-        template: /审批|告警|异常|中止/.test(title) ? 'orange' : 'indigo',
-      },
-      elements: [{ tag: 'markdown', content: String(markdown || '').slice(0, 12_000) }],
-    };
+    const cardObj = buildFeishuInteractiveCard({ title, markdown, buttons });
     const res = await this.fetchImpl(
       `${this.baseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(effectiveIdType)}`,
       {
@@ -1082,8 +1214,9 @@ class FeishuWsBridge {
 // ----------------------------------------------------------------------------
 
 class WeComAiBotBridge {
-  constructor({ onInbound, onStateChange, log, WebSocketImpl = globalThis.WebSocket }) {
+  constructor({ onInbound, onCardAction, onStateChange, log, WebSocketImpl = globalThis.WebSocket }) {
     this.onInbound = onInbound;
+    this.onCardAction = onCardAction;
     this.onStateChange = onStateChange;
     this.log = log;
     this.WebSocketImpl = WebSocketImpl;
@@ -1294,9 +1427,48 @@ class WeComAiBotBridge {
           headers: { req_id: reqId },
           body: {
             msgtype: 'text',
-            text: { content: '你好！已连接 AGY Beautify 远程桥接。发送 /help 查看全部遥控指令，首次使用请发送侧边栏显示的 6 位配对码完成绑定。' },
+            text: { content: '你好！已连接 AGY Beautify 远程桥接。发送「项目」或「对话」打开交互卡片点选切换，发送 /help 查看全部指令。' },
           },
         });
+      } else if (evType === 'template_card_event') {
+        const body = frame.body || {};
+        const evId = body.eventid || body.msgid || reqId;
+        if (evId && this.dedup.hasOrAdd(`wcard:${evId}`)) return;
+        const userId = body.from?.userid || '';
+        const chatType = body.chattype === 'group' ? 'group' : 'single';
+        const chatId = chatType === 'group' ? (body.chatid || userId) : userId;
+        const tce = body.event?.template_card_event || {};
+        const eventKey = String(tce.event_key || '').trim();
+        const taskId = String(tce.task_id || '').trim();
+        const actionValue = decodeWecomActionKey(eventKey);
+        try {
+          const cardRes = await this.onCardAction?.({
+            platform: 'wecom',
+            eventId: evId,
+            userId,
+            chatId,
+            actionValue,
+            eventKey,
+            taskId,
+          });
+          if (cardRes?.wecomCard && reqId) {
+            const upd = await this.sendWithAck({
+              cmd: 'aibot_respond_update_msg',
+              headers: { req_id: reqId },
+              body: {
+                response_type: 'update_template_card',
+                template_card: { ...cardRes.wecomCard, ...(taskId ? { task_id: taskId } : {}) },
+              },
+            });
+            if (upd && Number(upd.errcode) !== 0 && chatId && cardRes.markdown) {
+              await this.sendProactive(chatId, cardRes.markdown, cardRes.title || '');
+            }
+          } else if (chatId && cardRes?.markdown) {
+            await this.sendProactive(chatId, cardRes.markdown, cardRes.title || '', { buttons: cardRes.buttons || [] });
+          }
+        } catch (err) {
+          this.log?.('wecom', `处理企微卡片点击异常: ${err?.message || err}`);
+        }
       }
       return;
     }
@@ -1322,44 +1494,70 @@ class WeComAiBotBridge {
     if (!text) return;
 
     const streamId = makeReqId('stream');
-    await this.onInbound?.({
-      platform: 'wecom',
-      msgId,
-      userId,
-      chatId,
-      chatType,
-      text,
-      reply: async (replyText, { title = '', imageJpeg = null } = {}) => {
-        const md = title ? `### ${title}\n${replyText}` : replyText;
-        const streamBody = {
-          id: streamId,
-          finish: true,
-          content: String(md || '').slice(0, 18_000),
-        };
-        if (imageJpeg?.length) {
-          streamBody.msg_item = [{
-            msgtype: 'image',
-            image: {
-              base64: imageJpeg.toString('base64'),
-              md5: md5Hex(imageJpeg),
-            },
-          }];
-        }
-        const ack = await this.sendWithAck({
-          cmd: 'aibot_respond_msg',
-          headers: { req_id: reqId },
-          body: { msgtype: 'stream', stream: streamBody },
-        });
-        if (ack && Number(ack.errcode) !== 0 && chatId) {
-          await this.sendProactive(chatId, md);
-        }
-      },
-    });
+    try {
+      await this.onInbound?.({
+        platform: 'wecom',
+        msgId,
+        userId,
+        chatId,
+        chatType,
+        text,
+        reply: async (replyText, { title = '', imageJpeg = null, buttons = [] } = {}) => {
+          const md = title ? `### ${title}\n${replyText}` : replyText;
+          if (Array.isArray(buttons) && buttons.length > 0 && !imageJpeg?.length) {
+            const tc = buildWecomButtonCard({ title: title || 'AGY Beautify', markdown: replyText, buttons });
+            const cardAck = await this.sendWithAck({
+              cmd: 'aibot_respond_msg',
+              headers: { req_id: reqId },
+              body: { msgtype: 'template_card', template_card: tc },
+            });
+            if (cardAck && Number(cardAck.errcode) === 0) return;
+          }
+          const streamBody = {
+            id: streamId,
+            finish: true,
+            content: String(md || '').slice(0, 18_000),
+          };
+          if (imageJpeg?.length) {
+            streamBody.msg_item = [{
+              msgtype: 'image',
+              image: {
+                base64: imageJpeg.toString('base64'),
+                md5: md5Hex(imageJpeg),
+              },
+            }];
+          }
+          const ack = await this.sendWithAck({
+            cmd: 'aibot_respond_msg',
+            headers: { req_id: reqId },
+            body: { msgtype: 'stream', stream: streamBody },
+          });
+          if (ack && Number(ack.errcode) !== 0 && chatId) {
+            await this.sendProactive(chatId, md);
+          }
+        },
+      });
+    } catch (err) {
+      this.log?.('wecom', `处理企微消息异常: ${err?.message || err}`);
+    }
   }
 
-  async sendProactive(chatid, markdown, title = '') {
+  async sendProactive(chatid, markdown, title = '', { buttons = [] } = {}) {
     if (!chatid) return { ok: false, error: '未绑定企业微信接收会话（请先发配对码）' };
     if (this.state !== 'connected') return { ok: false, error: '企业微信智能机器人未在线' };
+    if (Array.isArray(buttons) && buttons.length > 0) {
+      const tc = buildWecomButtonCard({ title: title || 'AGY Beautify', markdown, buttons });
+      const cardAck = await this.sendWithAck({
+        cmd: 'aibot_send_msg',
+        headers: { req_id: makeReqId('aibot_send_msg') },
+        body: {
+          chatid,
+          msgtype: 'template_card',
+          template_card: tc,
+        },
+      });
+      if (cardAck && Number(cardAck.errcode) === 0) return { ok: true, error: '' };
+    }
     const content = (title ? `### ${title}\n${markdown}` : markdown).slice(0, 18_000);
     const ack = await this.sendWithAck({
       cmd: 'aibot_send_msg',
@@ -1405,7 +1603,9 @@ export function createImBridgeManager({
   let cachedChatQrAppId = '';
   let cachedChatQrSvg = '';
   const lastListedConvs = new Map();
-  const pendingNewConv = new Map();
+  const lastListedProjects = new Map();
+  const activePickMenu = new Map(); // platform -> { kind: 'projects'|'convs'|'project_convs', projectId?, projectName?, items, expiresAt }
+  const pendingNewConv = new Map(); // platform -> { projectId, projectName }
   const recentTurnNotified = new Map();
   let logs = [];
   let lastApprovalNotifiedAt = 0;
@@ -1469,6 +1669,7 @@ export function createImBridgeManager({
 
   const feishu = new FeishuWsBridge({
     onInbound: msg => handleInboundMessage(msg),
+    onCardAction: ev => handleCardAction(ev),
     onStateChange: () => onChanged?.(),
     log: addLog,
     fetchImpl,
@@ -1477,6 +1678,7 @@ export function createImBridgeManager({
 
   const wecom = new WeComAiBotBridge({
     onInbound: msg => handleInboundMessage(msg),
+    onCardAction: ev => handleCardAction(ev),
     onStateChange: () => onChanged?.(),
     log: addLog,
     WebSocketImpl,
@@ -1892,6 +2094,320 @@ export function createImBridgeManager({
     }
   }
 
+  const QUICK_NAV_BUTTONS = [
+    { label: '📂 切换项目', kind: 'default', value: { act: 'show_projects' } },
+    { label: '💬 切换对话', kind: 'default', value: { act: 'show_convs' } },
+    { label: '📊 运行状态', kind: 'default', value: { act: 'show_status' } },
+  ];
+
+  async function buildProjectsCardSpec(platform, rt) {
+    const b = bindings[platform] || bindings.feishu;
+    if (typeof rt.listProjects !== 'function') {
+      return await buildConvsCardSpec(platform, rt);
+    }
+    const res = await rt.listProjects({ pinnedConvId: b.pinnedConvId || '' });
+    const projects = Array.isArray(res?.projects) ? res.projects : [];
+    lastListedProjects.set(platform, projects);
+    activePickMenu.set(platform, { kind: 'projects', items: projects, expiresAt: Date.now() + 3 * 60_000 });
+    if (!projects.length) {
+      return {
+        title: '📂 Antigravity 项目列表',
+        markdown: '暂未扫描到 Antigravity 项目，可直接发 `/new 你的需求` 在后台静默新建对话。',
+        buttons: [{ label: '✨ 新建对话', kind: 'primary', value: { act: 'new_in_project', pid: '', pname: '全局对话' } }],
+      };
+    }
+    const modeTag = b.pinnedConvId ? '🔇 后台静默锁定（不影响桌面）' : '🖥️ 默认跟随桌面（静默投递）';
+    const activeLine = res?.active?.convId
+      ? `🎯 **当前连接**：${formatConvBadge(res.active)}\n📡 **模式**：${modeTag}\n\n`
+      : '';
+    const rows = projects.map((p, idx) => {
+      const icon = p.isGlobal ? '🌐' : '📂';
+      const curMark = p.isCurrent ? '👉 ' : '';
+      const runTag = p.runningCount > 0 ? ` · ⚡${p.runningCount}运行中` : '';
+      const sample = p.latestConvTitle ? ` · 最近：${p.latestConvTitle.slice(0, 22)}` : '';
+      return `${curMark}**${idx + 1}.** ${icon} **${p.name}**（${p.convCount} 个对话${runTag}${sample}）`;
+    });
+    const projBtns = projects.slice(0, 6).map((p, idx) => ({
+      label: `${idx + 1}. ${p.isGlobal ? '🌐' : '📂'} ${p.name}`.slice(0, 20),
+      kind: p.isCurrent ? 'primary' : 'default',
+      value: { act: 'pick_project', pid: p.projectId },
+    }));
+    const footerBtns = [
+      { label: '💬 全部对话', kind: 'default', value: { act: 'show_convs' } },
+      ...(b.pinnedConvId ? [{ label: '🔓 跟随桌面', kind: 'default', value: { act: 'use_auto' } }] : []),
+    ];
+    return {
+      title: `📂 选择 Antigravity 项目 (${projects.length})`,
+      markdown:
+        `${activeLine}${rows.join('\n')}\n\n` +
+        `💡 直接**点击下方项目按钮**展开该项目对话或新建对话；也可直接回复序号 \`1\`–\`${projects.length}\`。`,
+      buttons: [...projBtns, ...footerBtns],
+    };
+  }
+
+  async function buildProjectDetailCardSpec(platform, rt, projectId) {
+    const b = bindings[platform] || bindings.feishu;
+    const pid = String(projectId || '').trim() || 'outside-of-project';
+    let projList = lastListedProjects.get(platform);
+    if (!Array.isArray(projList) || !projList.length) {
+      const pr = typeof rt.listProjects === 'function' ? await rt.listProjects({ pinnedConvId: b.pinnedConvId || '' }) : null;
+      projList = Array.isArray(pr?.projects) ? pr.projects : [];
+      lastListedProjects.set(platform, projList);
+    }
+    const proj = projList.find(p => p.projectId === pid || p.projectId.startsWith(pid)) || {
+      projectId: pid,
+      isGlobal: pid === 'outside-of-project',
+      name: pid === 'outside-of-project' ? '全局对话' : `项目 ${pid.slice(0, 8)}`,
+      pathHint: '',
+    };
+    const resolvedPid = proj.projectId;
+    const res = typeof rt.listConversations === 'function'
+      ? await rt.listConversations({ pinnedConvId: b.pinnedConvId || '', projectId: resolvedPid })
+      : { conversations: proj.conversations || [] };
+    const convs = Array.isArray(res?.conversations) ? res.conversations : [];
+    lastListedConvs.set(platform, convs);
+    activePickMenu.set(platform, {
+      kind: 'project_convs',
+      projectId: resolvedPid,
+      projectName: proj.name,
+      items: convs,
+      expiresAt: Date.now() + 3 * 60_000,
+    });
+    const pathLine = proj.pathHint ? `📁 **工作区**：\`${proj.pathHint}\`\n\n` : '';
+    const rows = convs.length
+      ? convs.map((c, idx) => {
+        const mark = c.isPinned ? '🔇👉 ' : c.isActive ? '👉 ' : '';
+        const runTag = c.running ? ' · ⚡运行中' : '';
+        return `${mark}**${idx + 1}.** ${c.title}（\`${c.shortId || c.id.slice(0, 8)}\`${runTag}）`;
+      }).join('\n')
+      : '该项目下暂无最近对话，可直接点击下方按钮在此项目新建后台对话。';
+
+    const convBtns = convs.slice(0, 4).map((c, idx) => ({
+      label: `${idx + 1}. ${c.title}`.slice(0, 18),
+      kind: c.isPinned ? 'primary' : 'default',
+      value: { act: 'pick_conv', cid: c.id },
+    }));
+    const actionBtns = [
+      { label: '✨ 在此项目新建对话', kind: 'primary', value: { act: 'new_in_project', pid: resolvedPid, pname: proj.name } },
+      { label: '⬅️ 返回项目列表', kind: 'default', value: { act: 'show_projects' } },
+      ...(b.pinnedConvId ? [{ label: '🔓 跟随桌面', kind: 'default', value: { act: 'use_auto' } }] : []),
+    ];
+    return {
+      title: `${proj.isGlobal ? '🌐' : '📂'} ${proj.name} (${convs.length} 个对话)`,
+      markdown:
+        `${pathLine}${rows}\n\n` +
+        `💡 点击对话按钮即可**后台静默锁定**（不切电脑桌面），或点「在此项目新建对话」；也可直接回复序号 \`1\`–\`${Math.max(1, convs.length)}\`。`,
+      buttons: [...convBtns, ...actionBtns],
+    };
+  }
+
+  async function buildConvsCardSpec(platform, rt) {
+    const b = bindings[platform] || bindings.feishu;
+    const res = await rt.listConversations({ pinnedConvId: b.pinnedConvId || '' });
+    const convs = Array.isArray(res?.conversations) ? res.conversations : [];
+    lastListedConvs.set(platform, convs);
+    activePickMenu.set(platform, { kind: 'convs', items: convs, expiresAt: Date.now() + 3 * 60_000 });
+    if (!convs.length) {
+      return {
+        title: '💬 Antigravity 对话列表',
+        markdown: '暂未扫描到 Antigravity 对话记录，发 `/new 你的需求` 可直接在后台静默新建对话。',
+        buttons: [{ label: '✨ 新建对话', kind: 'primary', value: { act: 'new_in_project', pid: '', pname: '全局对话' } }],
+      };
+    }
+    const modeTag = b.pinnedConvId ? '🔇 后台静默锁定（不影响桌面）' : '🖥️ 默认跟随桌面（静默投递）';
+    const activeLine = res?.active?.convId
+      ? `🎯 **当前连接**：${formatConvBadge(res.active)}\n📡 **模式**：${modeTag}\n\n`
+      : '';
+    const rows = convs.map((c, idx) => {
+      const mark = c.isPinned ? '🔇👉 ' : c.isActive ? '👉 ' : '';
+      const tags = [];
+      if (c.isDesktopActive && b.pinnedConvId && !c.isPinned) tags.push('🖥️桌面打开中');
+      if (c.running) tags.push('⚡运行中');
+      const extra = tags.length ? ` · ${tags.join(' · ')}` : '';
+      return `${mark}**${idx + 1}.** ${c.title}（${c.workspace || '全局对话'} · \`${c.shortId || c.id.slice(0, 8)}\`${extra}）`;
+    });
+    const convBtns = convs.slice(0, 6).map((c, idx) => ({
+      label: `${idx + 1}. ${c.title}`.slice(0, 18),
+      kind: c.isPinned ? 'primary' : 'default',
+      value: { act: 'pick_conv', cid: c.id },
+    }));
+    const footerBtns = [
+      { label: '📂 按项目选', kind: 'default', value: { act: 'show_projects' } },
+      { label: '✨ 新建对话', kind: 'default', value: { act: 'new_in_project', pid: '', pname: '全局对话' } },
+      ...(b.pinnedConvId ? [{ label: '🔓 跟随桌面', kind: 'default', value: { act: 'use_auto' } }] : []),
+    ];
+    return {
+      title: `💬 Antigravity 对话列表 (${convs.length})`,
+      markdown:
+        `${activeLine}${rows.join('\n')}\n\n` +
+        `💡 直接**点击下方按钮**或回复序号 \`1\`–\`${convs.length}\` 即可**后台静默锁定**（不切电脑界面）；点「按项目选」可按工作区浏览并新建。`,
+      buttons: [...convBtns, ...footerBtns],
+    };
+  }
+
+  async function pinConversationAndBuildSpec(platform, rt, targetId, hint = null) {
+    const b = bindings[platform] || bindings.feishu;
+    b.pinnedConvId = targetId;
+    pendingNewConv.delete(platform);
+    activePickMenu.delete(platform);
+    saveBindings();
+    onChanged?.();
+    const resolved = typeof rt.resolveConversation === 'function'
+      ? await rt.resolveConversation(targetId).catch(() => null)
+      : null;
+    const title = resolved?.title || hint?.title || '';
+    const workspace = resolved?.workspace || hint?.workspace || '';
+    const labelMd = formatConvBadge({ convId: targetId, title, workspace });
+    addLog(platform, `已后台静默锁定对话 ${title || targetId.slice(0, 8)}`);
+    return {
+      toastText: `🔇 已后台锁定：${(title || targetId.slice(0, 8)).slice(0, 20)}`,
+      title: '✅ 已后台静默切换对话',
+      markdown:
+        `🔇 **已在后台静默锁定目标对话**（电脑桌面保持当前画面不变）\n\n` +
+        `📌 当前连线：${labelMd}\n\n` +
+        `接下来直接发文字会静默投递给该对话在后台执行，完成后自动推送回复给你。`,
+      buttons: [
+        { label: '📂 换项目', kind: 'default', value: { act: 'show_projects' } },
+        { label: '🖥️ 桌面打开', kind: 'default', value: { act: 'open_desktop' } },
+        { label: '🔓 跟随桌面', kind: 'default', value: { act: 'use_auto' } },
+      ],
+    };
+  }
+
+  async function handleCardAction({ platform = 'feishu', userId = '', chatId = '', actionValue = {} } = {}) {
+    const b = bindings[platform];
+    if (!b) return { toast: { type: 'error', content: '未知平台' } };
+    if (b.allowedUserIds.length > 0 && userId && !b.allowedUserIds.includes(userId)) {
+      return { toast: { type: 'warning', content: '无权操作：仅限已配对的机主点击' } };
+    }
+    if (chatId && b.pushChatId !== chatId) {
+      b.pushChatId = chatId;
+      saveBindings();
+    }
+    const rt = getRemoteRuntime?.();
+    if (!rt) {
+      return { toast: { type: 'error', content: 'Sidecar 遥控桥接尚未就绪' } };
+    }
+    const val = (actionValue && typeof actionValue === 'object') ? actionValue : {};
+    const act = String(val.act || '').trim();
+    const packCard = (spec, toastType = 'success', toastMsg = '') => ({
+      toast: toastMsg ? { type: toastType, content: toastMsg } : undefined,
+      title: spec.title,
+      markdown: spec.markdown,
+      buttons: spec.buttons || [],
+      feishuCard: buildFeishuInteractiveCard(spec),
+      wecomCard: buildWecomButtonCard(spec),
+      fallbackChatId: b.pushChatId || '',
+    });
+
+    if (act === 'show_projects') {
+      const spec = await buildProjectsCardSpec(platform, rt);
+      return packCard(spec, 'info', '已加载项目列表');
+    }
+    if (act === 'pick_project') {
+      const pid = String(val.pid || '').trim() || 'outside-of-project';
+      const spec = await buildProjectDetailCardSpec(platform, rt, pid);
+      return packCard(spec, 'info', '已打开项目对话');
+    }
+    if (act === 'show_convs') {
+      const spec = await buildConvsCardSpec(platform, rt);
+      return packCard(spec, 'info', '已加载对话列表');
+    }
+    if (act === 'pick_conv') {
+      const rawCid = String(val.cid || '').trim();
+      let cid = rawCid;
+      const list = lastListedConvs.get(platform) || [];
+      const found = list.find(c => c.id === rawCid || c.id.startsWith(rawCid));
+      if (found?.id) cid = found.id;
+      if (!cid) return { toast: { type: 'warning', content: '未找到目标对话' } };
+      const spec = await pinConversationAndBuildSpec(platform, rt, cid, found || null);
+      return packCard(spec, 'success', spec.toastText);
+    }
+    if (act === 'new_in_project') {
+      const rawPid = String(val.pid || '').trim();
+      let pid = rawPid === 'outside-of-project' ? '' : rawPid;
+      let pname = String(val.pname || '').trim();
+      if (pid) {
+        const plist = lastListedProjects.get(platform) || [];
+        const pfound = plist.find(p => p.projectId === pid || p.projectId.startsWith(pid));
+        if (pfound) {
+          pid = pfound.isGlobal ? '' : pfound.projectId;
+          if (!pname) pname = pfound.name;
+        }
+      }
+      if (!pname) pname = pid ? `项目 ${pid.slice(0, 8)}` : '全局对话';
+      pendingNewConv.set(platform, { projectId: pid, projectName: pname });
+      activePickMenu.delete(platform);
+      const spec = {
+        title: `✨ 准备在「${pname}」新建后台对话`,
+        markdown:
+          `🔇 **已进入「${pname}」后台静默新建模式**（不会切换电脑桌面画面）\n\n` +
+          `请直接发送你的第一条任务或问题，我会在 **${pname}** 下自动创建全新对话并锁定连接，完成后推回结果。`,
+        buttons: [
+          { label: '⬅️ 返回项目列表', kind: 'default', value: { act: 'show_projects' } },
+          { label: '💬 返回对话列表', kind: 'default', value: { act: 'show_convs' } },
+        ],
+      };
+      return packCard(spec, 'success', `请直接发送首条消息（${pname}）`);
+    }
+    if (act === 'use_auto') {
+      b.pinnedConvId = '';
+      pendingNewConv.delete(platform);
+      activePickMenu.delete(platform);
+      saveBindings();
+      onChanged?.();
+      const cur = typeof rt.getActiveConversation === 'function' ? await rt.getActiveConversation({ targetConvId: '' }).catch(() => null) : null;
+      const curLine = cur?.convId ? `\n📌 当前桌面对话：${formatConvBadge(cur)}` : '';
+      const spec = {
+        title: '🔓 已恢复跟随桌面对话',
+        markdown: `🔓 **已取消后台锁定**，后续消息将默认静默投递到电脑当前激活的对话。${curLine}`,
+        buttons: QUICK_NAV_BUTTONS,
+      };
+      return packCard(spec, 'success', '已恢复跟随桌面对话');
+    }
+    if (act === 'open_desktop') {
+      const targetId = b.pinnedConvId || '';
+      if (!targetId) return { toast: { type: 'info', content: '当前已在跟随桌面对话' } };
+      if (typeof rt.openConversationOnDesktop !== 'function') return { toast: { type: 'warning', content: '暂不支持桌面打开' } };
+      const sw = await rt.openConversationOnDesktop(targetId);
+      if (!sw?.ok) return { toast: { type: 'error', content: sw?.error || '桌面打开失败' } };
+      return { toast: { type: 'success', content: `已在桌面打开：${(sw.title || targetId.slice(0, 8)).slice(0, 20)}` } };
+    }
+    if (act === 'show_status') {
+      const st = await rt.getStatusMarkdown({ targetConvId: b.pinnedConvId || '' });
+      const spec = {
+        title: '📊 Antigravity 实时状态',
+        markdown: st,
+        buttons: [
+          { label: '📂 切换项目', kind: 'default', value: { act: 'show_projects' } },
+          { label: '💬 切换对话', kind: 'default', value: { act: 'show_convs' } },
+          { label: '📸 桌面截屏', kind: 'default', value: { act: 'shot' } },
+        ],
+      };
+      return packCard(spec, 'info', '已刷新实时状态');
+    }
+    if (act === 'approve') {
+      const res = await rt.triggerAction('approve', { targetConvId: b.pinnedConvId || '' });
+      if (!res?.ok) return { toast: { type: 'warning', content: (res?.error || '未检测到待审批按钮').slice(0, 40) } };
+      const spec = {
+        title: '✅ 远程审批已放行',
+        markdown: `✅ 已在桌面端点击审批按钮：**${res.label || '允许/继续'}**，任务继续执行中。`,
+        buttons: QUICK_NAV_BUTTONS,
+      };
+      return packCard(spec, 'success', `已放行：${res.label || '允许'}`);
+    }
+    if (act === 'shot') {
+      const shot = await rt.captureScreenshot();
+      if (!shot?.ok || !shot.buffer) return { toast: { type: 'error', content: shot?.error || '截屏失败' } };
+      return {
+        toast: { type: 'success', content: '📸 已捕获桌面画面，正在发送图片…' },
+        imageJpeg: shot.buffer,
+        fallbackChatId: b.pushChatId || '',
+      };
+    }
+    return { toast: { type: 'info', content: '已收到操作' } };
+  }
+
   async function handleInboundMessage(msg) {
     const { platform, userId, chatId, text, reply } = msg;
     const label = platform === 'feishu' ? '飞书' : '企微';
@@ -1926,7 +2442,7 @@ export function createImBridgeManager({
         `- \`/approve\` / \`/cancel\`：远程审批放行 / 中止任务\n` +
         `- \`/shot\`：截一张桌面实时画面发回\n` +
         `- \`/dsh on|off\`：开关外部 DSH 子代理`,
-        { title: 'AGY Beautify 远程绑定成功' },
+        { title: 'AGY Beautify 远程绑定成功', buttons: platform === 'feishu' ? QUICK_NAV_BUTTONS : [] },
       );
       return;
     }
@@ -1942,12 +2458,13 @@ export function createImBridgeManager({
         `✅ **自动认主绑定成功！** 本机 Antigravity 现已安全绑定到你的${label}账号（后续其他陌生人消息将被自动拦截）。\n\n` +
         `常用指令：\n` +
         `- 直接发文字：投递到桌面当前对话执行\n` +
-        `- \`/list\` / \`/use 序号\` / \`/new\`：查看、切换或新建对话\n` +
+        `- \`项目\` / \`对话\`：打开交互卡片，点按钮或回数字切换项目/对话\n` +
+        `- \`/new [需求]\`：后台静默新建对话\n` +
         `- \`/status\`：查看当前对话、运行状态、花费与配额\n` +
         `- \`/approve\` / \`/cancel\`：远程审批放行 / 中止任务\n` +
         `- \`/shot\`：截一张桌面实时画面发回\n` +
         `- \`/dsh on|off\`：开关外部 DSH 子代理`,
-        { title: 'AGY Beautify 远程绑定成功' },
+        { title: 'AGY Beautify 远程绑定成功', buttons: platform === 'feishu' ? QUICK_NAV_BUTTONS : [] },
       );
       if (!text.trim().startsWith('/')) return;
     }
@@ -1982,7 +2499,8 @@ export function createImBridgeManager({
     if (lower === '/help' || lower === '帮助' || lower === '?') {
       await reply(
         `- **直接发任意文本**：**后台静默投递**到当前锁定对话执行（不切电脑桌面窗口、不抢焦点）\n` +
-        `- \`/list\`（或 \`对话\` / \`列表\`）：列出最近对话，标出手机静默锁定目标与桌面当前对话\n` +
+        `- \`项目\`（或 \`/projects\` / \`/p\`）：弹出**项目交互卡片**，点按钮切换项目或在指定项目下新建对话\n` +
+        `- \`对话\`（或 \`/list\` / \`列表\`）：弹出**对话交互卡片**，点按钮或直接回复数字 \`1/2/3\` 后台静默切换\n` +
         `- \`/use 序号或关键词\`（或 \`切换 2\`）：**仅在后台静默切换**手机连线目标，电脑界面保持不动\n` +
         `- \`/use auto\`（或 \`跟随桌面\`）：取消后台锁定，默认跟随电脑当前对话\n` +
         `- \`/new [首条指令]\`（或 \`新建 ...\`）：**后台静默新建对话**并自动锁定（不切电脑桌面）\n` +
@@ -1993,55 +2511,65 @@ export function createImBridgeManager({
         `- \`/cancel\`（或 \`停止\`）：中止桌面正在执行的任务\n` +
         `- \`/compact\`：触发 \`/compact\` 上下文压缩\n` +
         `- \`/dsh on\` / \`/dsh off\`：开启或关闭当前会话外部子代理`,
-        { title: 'AGY Beautify 远程指令手册（后台静默版）' },
+        {
+          title: 'AGY Beautify 远程指令手册（交互卡片 + 后台静默）',
+          buttons: platform === 'feishu' ? QUICK_NAV_BUTTONS : [],
+        },
       );
       return;
     }
 
-    // /list — inspect current conversation & list recent Antigravity conversations
+    // /projects | 项目 | 切项目 | 选择项目 — interactive project picker card!
+    if (lower === '/projects' || lower === '/project' || lower === '/p' || lower === '项目' || lower === '切项目' || lower === '切换项目' || lower === '选择项目' || lower === '项目列表') {
+      const spec = await buildProjectsCardSpec(platform, rt);
+      await reply(spec.markdown, { title: spec.title, buttons: spec.buttons });
+      return;
+    }
+
+    // /list — interactive conversation picker card!
     if (lower === '/list' || lower === '/convs' || lower === '对话' || lower === '列表' || lower === '会话' || lower === '查看对话') {
       if (typeof rt.listConversations !== 'function') {
         await reply('当前版本暂不支持对话列表查询，请升级重启侧边栏。', { title: '对话列表' });
         return;
       }
-      const res = await rt.listConversations({ pinnedConvId: b.pinnedConvId || '' });
-      const convs = Array.isArray(res?.conversations) ? res.conversations : [];
-      lastListedConvs.set(platform, convs);
-      if (!convs.length) {
-        await reply('暂未扫描到 Antigravity 对话记录，发 `/new 你的需求` 可直接在后台静默新建对话。', { title: 'Antigravity 对话列表' });
-        return;
-      }
-      const modeTag = b.pinnedConvId ? '🔇 后台静默锁定（不影响桌面）' : '🖥️ 默认跟随桌面（静默投递）';
-      const activeLine = res?.active?.convId
-        ? `🎯 **当前连接**：${formatConvBadge(res.active)}\n📡 **模式**：${modeTag}\n\n`
-        : '';
-      const rows = convs.map((c, idx) => {
-        const mark = c.isPinned ? '🔇👉 ' : c.isActive ? '👉 ' : '';
-        const tags = [];
-        if (c.isDesktopActive && b.pinnedConvId && !c.isPinned) tags.push('🖥️桌面打开中');
-        if (c.running) tags.push('⚡运行中');
-        const extra = tags.length ? ` · ${tags.join(' · ')}` : '';
-        return `${mark}**${idx + 1}.** ${c.title}（${c.workspace || '全局对话'} · \`${c.shortId || c.id.slice(0, 8)}\`${extra}）`;
-      });
-      await reply(
-        `${activeLine}${rows.join('\n')}\n\n` +
-        `💡 回复 \`/use 2\`（或 \`切换 2\` / \`切到 关键词\`）**后台静默锁定**（不会切换电脑界面）；回复 \`/new 你的需求\` 后台静默新建对话；回复 \`/use auto\` 恢复跟随桌面。`,
-        { title: `Antigravity 对话列表 (${convs.length})` },
-      );
+      const spec = await buildConvsCardSpec(platform, rt);
+      await reply(spec.markdown, { title: spec.title, buttons: spec.buttons });
       return;
+    }
+
+    // Direct numeric reply (1..9) right after viewing a Project or Conversation card (zero-friction fallback!)
+    if (/^[1-9]\d?$/.test(trimmed)) {
+      const menu = activePickMenu.get(platform);
+      if (menu && Date.now() < menu.expiresAt && Array.isArray(menu.items)) {
+        const idx = Number(trimmed) - 1;
+        if (idx >= 0 && idx < menu.items.length) {
+          const picked = menu.items[idx];
+          if (menu.kind === 'projects' && picked?.projectId) {
+            const spec = await buildProjectDetailCardSpec(platform, rt, picked.projectId);
+            await reply(spec.markdown, { title: spec.title, buttons: spec.buttons });
+            return;
+          }
+          if ((menu.kind === 'convs' || menu.kind === 'project_convs') && picked?.id) {
+            const spec = await pinConversationAndBuildSpec(platform, rt, picked.id, picked);
+            await reply(spec.markdown, { title: spec.title, buttons: spec.buttons });
+            return;
+          }
+        }
+      }
     }
 
     // /use auto | 跟随桌面 | 取消锁定 — return to follow-desktop mode
     if (/^(?:\/use\s+(?:auto|desktop|none|reset|off)|跟随桌面|取消锁定|解除锁定)$/i.test(trimmed)) {
       b.pinnedConvId = '';
       pendingNewConv.delete(platform);
+      activePickMenu.delete(platform);
       saveBindings();
       onChanged?.();
       const cur = typeof rt.getActiveConversation === 'function' ? await rt.getActiveConversation({ targetConvId: '' }).catch(() => null) : null;
       const curLine = cur?.convId ? `\n📌 当前桌面对话：${formatConvBadge(cur)}` : '';
       await reply(
         `🔓 **已取消后台锁定**，后续消息将默认静默投递到电脑当前激活的对话。${curLine}`,
-        { title: '已恢复跟随桌面对话' },
+        { title: '已恢复跟随桌面对话', buttons: QUICK_NAV_BUTTONS },
       );
       return;
     }
@@ -2069,28 +2597,14 @@ export function createImBridgeManager({
       }
       const targetId = target?.id || (/^[0-9a-f-]{8,64}$/i.test(query) ? query : '');
       if (!targetId) {
-        await reply(`未找到匹配「${query}」的对话。请先发 \`/list\` 查看编号列表，再回复 \`/use 编号\`。`, { title: '未找到目标对话' });
+        await reply(`未找到匹配「${query}」的对话。可点下方按钮或发送 \`项目\` / \`对话\` 选择。`, {
+          title: '未找到目标对话',
+          buttons: QUICK_NAV_BUTTONS,
+        });
         return;
       }
-      b.pinnedConvId = targetId;
-      pendingNewConv.delete(platform);
-      saveBindings();
-      onChanged?.();
-      const resolved = typeof rt.resolveConversation === 'function'
-        ? await rt.resolveConversation(targetId).catch(() => null)
-        : null;
-      const labelMd = formatConvBadge({
-        convId: targetId,
-        title: resolved?.title || target?.title || '',
-        workspace: resolved?.workspace || target?.workspace || '',
-      });
-      addLog(platform, `已后台静默锁定对话 ${resolved?.title || target?.title || targetId.slice(0, 8)}`);
-      await reply(
-        `🔇 **已在后台静默锁定目标对话**（电脑桌面保持当前画面不变）\n\n` +
-        `📌 当前连线：${labelMd}\n\n` +
-        `接下来直接发文字会静默投递给该对话在后台执行，完成后自动推送回复给你（如需把该对话切到电脑屏幕查看，可发 \`/open\`；发 \`/use auto\` 解除锁定）。`,
-        { title: '已后台静默切换对话' },
-      );
+      const spec = await pinConversationAndBuildSpec(platform, rt, targetId, target);
+      await reply(spec.markdown, { title: spec.title, buttons: spec.buttons });
       return;
     }
 
@@ -2126,11 +2640,17 @@ export function createImBridgeManager({
       }
       const initPrompt = (newMatch[1] || '').trim();
       if (!initPrompt) {
-        pendingNewConv.set(platform, true);
+        pendingNewConv.set(platform, { projectId: '', projectName: '全局对话' });
         await reply(
           `✨ **已进入后台静默新建模式**（不会切换电脑桌面画面）\n\n` +
-          `请直接发送你的第一条任务或问题，我会在后台创建全新的 Antigravity 对话并自动锁定连接，完成后把回复推回给你。`,
-          { title: '准备后台新建对话' },
+          `请直接发送你的第一条任务或问题，我会在后台创建全新的 Antigravity 对话并自动锁定连接；如果想在指定项目下新建，可先点下方「按项目选」。`,
+          {
+            title: '准备后台新建对话',
+            buttons: [
+              { label: '📂 按项目选再新建', kind: 'primary', value: { act: 'show_projects' } },
+              { label: '💬 返回对话列表', kind: 'default', value: { act: 'show_convs' } },
+            ],
+          },
         );
         return;
       }
@@ -2163,7 +2683,16 @@ export function createImBridgeManager({
     // /status
     if (lower === '/status' || lower === '状态') {
       const st = await rt.getStatusMarkdown({ targetConvId: b.pinnedConvId || '' });
-      await reply(st, { title: 'Antigravity 实时状态' });
+      await reply(st, {
+        title: '📊 Antigravity 实时状态',
+        buttons: platform === 'feishu'
+          ? [
+            { label: '📂 切换项目', kind: 'default', value: { act: 'show_projects' } },
+            { label: '💬 切换对话', kind: 'default', value: { act: 'show_convs' } },
+            { label: '📸 桌面截屏', kind: 'default', value: { act: 'shot' } },
+          ]
+          : [],
+      });
       return;
     }
 
@@ -2188,7 +2717,7 @@ export function createImBridgeManager({
 
     // /approve
     if (lower === '/approve' || lower === '同意' || lower === '批准' || lower === '放行') {
-      const res = await rt.triggerAction('approve');
+      const res = await rt.triggerAction('approve', { targetConvId: b.pinnedConvId || '' });
       await reply(res?.ok ? `✅ 已在桌面端点击审批按钮：**${res.label || '允许/继续'}**` : `⚠️ ${res?.error || '当前页面未检测到待审批按钮'}`, {
         title: res?.ok ? '远程审批已放行' : '未发现待审批弹窗',
       });
@@ -2197,7 +2726,7 @@ export function createImBridgeManager({
 
     // /cancel
     if (lower === '/cancel' || lower === '停止' || lower === '取消') {
-      const res = await rt.triggerAction('cancel');
+      const res = await rt.triggerAction('cancel', { targetConvId: b.pinnedConvId || '' });
       await reply(res?.ok ? '🛑 已发送中止指令停止当前任务。' : `⚠️ ${res?.error || '当前没有正在运行的任务'}`, {
         title: '远程任务控制',
       });
@@ -2206,7 +2735,7 @@ export function createImBridgeManager({
 
     // /compact
     if (lower === '/compact' || lower === '压缩') {
-      const res = await rt.triggerAction('compact');
+      const res = await rt.triggerAction('compact', { targetConvId: b.pinnedConvId || '' });
       await reply(res?.ok ? '⚡ 已触发 `/compact` 上下文压缩。' : `⚠️ ${res?.error || '当前无法触发压缩（可能正在回复或有草稿）'}`, {
         title: '上下文压缩',
       });
@@ -2224,10 +2753,13 @@ export function createImBridgeManager({
       return;
     }
 
-    // If user previously ran bare `/new`, create the background conversation with this first prompt!
-    if (pendingNewConv.get(platform) && typeof rt.newConversation === 'function') {
+    // If user previously ran bare `/new` or clicked "在此项目新建对话", create the background conversation with this first prompt!
+    const pendingNew = pendingNewConv.get(platform);
+    if (pendingNew && typeof rt.newConversation === 'function') {
       pendingNewConv.delete(platform);
-      const nw = await rt.newConversation(trimmed, { platform });
+      const targetPid = typeof pendingNew === 'object' ? String(pendingNew.projectId || '').trim() : '';
+      const targetPname = typeof pendingNew === 'object' ? String(pendingNew.projectName || '').trim() : '';
+      const nw = await rt.newConversation(trimmed, { projectId: targetPid, platform });
       if (!nw?.ok) {
         await reply(`⚠️ 后台新建对话失败：${nw?.error || '未能创建后台对话'}`, { title: '新建对话失败' });
         return;
@@ -2240,14 +2772,17 @@ export function createImBridgeManager({
       const labelMd = formatConvBadge({
         convId: nw.convId || '',
         title: nw.title || '新后台对话',
-        workspace: nw.workspace || '',
+        workspace: nw.workspace || targetPname || '',
       });
       await reply(
         `🔇 **已在后台静默新建对话并开始执行**（电脑桌面不受影响）\n\n` +
         `📌 已自动锁定：${labelMd}\n` +
         `> ${trimmed.slice(0, 300)}${trimmed.length > 300 ? '…' : ''}\n\n` +
         `本轮完成后会自动把回复推回给你。`,
-        { title: '已后台新建对话并执行' },
+        {
+          title: '已后台新建对话并执行',
+          buttons: platform === 'feishu' ? QUICK_NAV_BUTTONS : [],
+        },
       );
       return;
     }
@@ -2255,7 +2790,7 @@ export function createImBridgeManager({
     // Default: deliver silently in background to pinned conversation (or desktop active if unpinned)
     const sendRes = await rt.sendPrompt(trimmed, { targetConvId: b.pinnedConvId || '', platform });
     if (!sendRes?.ok) {
-      await reply(`⚠️ 投递失败：${sendRes?.error || '未能投递到目标 Antigravity 对话'}`, { title: '指令投递失败' });
+      await reply(`⚠️ 投递失败：${sendRes?.error || '未能投递到目标 Antigravity 对话'}`, { title: '指令投递失败', buttons: QUICK_NAV_BUTTONS });
       return;
     }
     const targetBadge = formatConvBadge({
@@ -2267,12 +2802,15 @@ export function createImBridgeManager({
     await reply(
       `📌 **目标对话**：${targetBadge}\n` +
       `${modeNote}：\n> ${trimmed.slice(0, 300)}${trimmed.length > 300 ? '…' : ''}\n\n` +
-      `本轮完成后会自动把结果推回给你（发 \`/list\` 查看全部对话，\`/use 序号\` 后台静默切换）。`,
-      { title: sendRes.mode === 'background' ? '已后台静默投递' : '已开始执行' },
+      `本轮完成后会自动把结果推回给你（点下方按钮或发 \`项目\` / \`对话\` 可随时切换目标）。`,
+      {
+        title: sendRes.mode === 'background' ? '已后台静默投递' : '已开始执行',
+        buttons: platform === 'feishu' ? QUICK_NAV_BUTTONS : [],
+      },
     );
   }
 
-  async function pushNotification({ event = 'turn_done', title, markdown, convId = '' }) {
+  async function pushNotification({ event = 'turn_done', title, markdown, convId = '', buttons = [], feishuOnlyButtons = false }) {
     const s = getSettings?.() || {};
     if (!s.imBridgeEnabled) return { ok: false, skipped: 'module-off' };
     if (event === 'turn_done' && s.imNotifyOnDone === false) return { ok: false, skipped: 'notify-done-off' };
@@ -2287,11 +2825,12 @@ export function createImBridgeManager({
 
     const results = [];
     if (feishu.state === 'connected' && bindings.feishu.pushChatId && matchesPlatformPin('feishu')) {
-      const r = await feishu.sendMarkdown(bindings.feishu.pushChatId, markdown, { title }).catch(e => ({ ok: false, error: e.message }));
+      const r = await feishu.sendMarkdown(bindings.feishu.pushChatId, markdown, { title, buttons }).catch(e => ({ ok: false, error: e.message }));
       results.push({ target: 'feishu', ...r });
     }
     if (wecom.state === 'connected' && bindings.wecom.pushChatId && matchesPlatformPin('wecom')) {
-      const r = await wecom.sendProactive(bindings.wecom.pushChatId, markdown, title).catch(e => ({ ok: false, error: e.message }));
+      const wecomBtns = feishuOnlyButtons ? [] : buttons;
+      const r = await wecom.sendProactive(bindings.wecom.pushChatId, markdown, title, { buttons: wecomBtns }).catch(e => ({ ok: false, error: e.message }));
       results.push({ target: 'wecom', ...r });
     }
     if (s.imWebhookEnabled && secrets.webhookUrl) {
@@ -2321,7 +2860,14 @@ export function createImBridgeManager({
       : '';
     const meta = [costLine, quotaLine].filter(Boolean).join(' · ');
     const md = `${convHead}${excerpt}${meta ? `\n\n---\n📊 ${meta}` : ''}`;
-    return await pushNotification({ event: 'turn_done', title: '✅ Antigravity 任务已完成', markdown: md, convId });
+    return await pushNotification({
+      event: 'turn_done',
+      title: '✅ Antigravity 任务已完成',
+      markdown: md,
+      convId,
+      buttons: QUICK_NAV_BUTTONS,
+      feishuOnlyButtons: true,
+    });
   }
 
   async function handleApprovalPendingEvent({ convId = '', convTitle = '', convWorkspace = '', label = '', promptHint = '' } = {}) {
@@ -2333,27 +2879,36 @@ export function createImBridgeManager({
     const md =
       `${convHead}桌面端 Antigravity 正在等待你确认操作：**${label || '命令/工具授权'}**\n` +
       (promptHint ? `> ${promptHint.slice(0, 260)}\n\n` : '\n') +
-      `直接回复 \`/approve\` 即可远程放行，或回复 \`/shot\` 查看当前屏幕。`;
-    return await pushNotification({ event: 'approval', title: '⚠️ Antigravity 等待审批确认', markdown: md, convId });
+      `点击下方「远程放行」或回复 \`/approve\` 即可放行，点「查看桌面」或回复 \`/shot\` 可截屏确认。`;
+    return await pushNotification({
+      event: 'approval',
+      title: '⚠️ Antigravity 等待审批确认',
+      markdown: md,
+      convId,
+      buttons: [
+        { label: '✅ 远程放行', kind: 'primary', value: { act: 'approve' } },
+        { label: '📸 查看桌面', kind: 'default', value: { act: 'shot' } },
+      ],
+    });
   }
 
   async function sendTestNotification(target = 'all') {
     const title = '🔔 AGY Beautify 远程桥接连通测试';
-    const md = `如果你看到这条消息，说明本机 **Antigravity ↔ AGY Beautify** 远程通道已经打通！\n- 发送 \`/status\` 可随时查询实时状态与配额\n- 发送 \`/shot\` 可查看桌面实时画面`;
+    const md = `如果你看到这条消息，说明本机 **Antigravity ↔ AGY Beautify** 远程通道已经打通！\n- 点击下方按钮（或发送 \`项目\` / \`对话\`）可随时在后台静默切换项目与对话\n- 发送 \`/status\` 可查询实时状态与配额，发送 \`/shot\` 可查看桌面画面`;
     const results = [];
     if ((target === 'all' || target === 'webhook') && secrets.webhookUrl) {
       results.push({ target: 'webhook', ...(await sendGroupWebhook(secrets.webhookUrl, title, md, fetchImpl)) });
     }
     if ((target === 'all' || target === 'feishu') && feishu.state === 'connected') {
       if (bindings.feishu.pushChatId) {
-        results.push({ target: 'feishu', ...(await feishu.sendMarkdown(bindings.feishu.pushChatId, md, { title })) });
+        results.push({ target: 'feishu', ...(await feishu.sendMarkdown(bindings.feishu.pushChatId, md, { title, buttons: QUICK_NAV_BUTTONS })) });
       } else {
         results.push({ target: 'feishu', ok: false, error: '飞书已连线，但尚未发送 6 位配对码绑定接收会话' });
       }
     }
     if ((target === 'all' || target === 'wecom') && wecom.state === 'connected') {
       if (bindings.wecom.pushChatId) {
-        results.push({ target: 'wecom', ...(await wecom.sendProactive(bindings.wecom.pushChatId, md, title)) });
+        results.push({ target: 'wecom', ...(await wecom.sendProactive(bindings.wecom.pushChatId, md, title, { buttons: QUICK_NAV_BUTTONS })) });
       } else {
         results.push({ target: 'wecom', ok: false, error: '企微已连线，但尚未发送 6 位配对码绑定接收会话' });
       }
@@ -2440,5 +2995,6 @@ export function createImBridgeManager({
     stopAll,
     // Exposed for unit testing protocol framing & inbound command routing
     _handleInboundForTest: handleInboundMessage,
+    _handleCardActionForTest: handleCardAction,
   };
 }

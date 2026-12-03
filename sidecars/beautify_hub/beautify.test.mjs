@@ -38,15 +38,19 @@ import { handleMcpJsonRpc } from '../../mcp/dsh_mcp_server.mjs';
 import { translateUiText } from './i18n_dict.mjs';
 import { encodeQrMatrix, renderQrSvg } from './qr_svg.mjs';
 import {
+  buildFeishuInteractiveCard,
   buildWebhookPayload,
+  buildWecomButtonCard,
   createImBridgeManager,
   decodePbbp2Frame,
   decodePbbp2Header,
   decodeVarint,
+  decodeWecomActionKey,
   DirectWebSocket,
   encodePbbp2Frame,
   encodePbbp2Header,
   encodeVarint,
+  encodeWecomActionKey,
   FeishuFragmentAssembler,
 } from './im_bridge.mjs';
 import {
@@ -114,6 +118,7 @@ import {
   detectModelProvider,
   estimatePostCompactContext,
   estimateRequestCostUsd,
+  evaluateTurnCompletion,
   extractPrimaryCommand,
   extractThoughtFromStepPayload,
   formatToolStepLabel,
@@ -3488,6 +3493,327 @@ test('IM remote bridge: awaitPromise CDP fix, silent background pinning (/list /
     assert.equal(latest.replyStepIdx, 3);
     assert.equal(latest.replyText, '后台静默第二轮回复');
     assert.equal(latest.hasRunning, false);
+
+    mgr.stopAll();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test('IM completion gate blocks premature notifications across background tasks, mid-turn tools, subagents and desktop switches', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-done-gate-'));
+  const convDir = join(root, 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const encV = n => { const o = []; let v = BigInt(n); while (v >= 0x80n) { o.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; } o.push(Number(v)); return Buffer.from(o); };
+  const pbB = (fn, b) => { const buf = Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8'); return Buffer.concat([encV((fn << 3) | 2), encV(buf.length), buf]); };
+
+  try {
+    const cid = 'conv-premature-test-1';
+    const dbPath = join(convDir, `${cid}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, metadata blob, step_payload blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);');
+    const te = createTelemetryEngine({ conversationDirs: [convDir] });
+
+    // 1) Mid-turn planner reply WITH tool calls (field 7 present) must NOT be treated as final reply
+    db.prepare('INSERT INTO steps VALUES (0, 14, 3, NULL, NULL)').run();
+    db.prepare('INSERT INTO steps VALUES (1, 15, 3, NULL, ?)').run(
+      Buffer.concat([pbB(20, Buffer.concat([pbB(1, '我先帮你查一下代码...'), pbB(7, 'call_1 run_command')]))]),
+    );
+    let latest = te.getLatestConversationReply(cid);
+    assert.equal(latest.lastStepToolCalls, 1);
+    assert.equal(latest.awaitingPlanner, true);
+    assert.equal(latest.isFinalReply, false);
+    let v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, false);
+    assert.equal(v.busy, true);
+    assert.equal(v.reason, 'awaiting-planner');
+
+    // 2) Trailing completed tool step (step_type=132, status=3) after interim text -> still awaiting planner
+    db.prepare('INSERT INTO steps VALUES (2, 132, 3, NULL, ?)').run(Buffer.from('run_command {"CommandLine":"npm test"}'));
+    latest = te.getLatestConversationReply(cid);
+    assert.equal(latest.awaitingPlanner, true);
+    assert.equal(latest.isFinalReply, false);
+    v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, false);
+    assert.equal(v.reason, 'awaiting-planner');
+
+    // 3) Backgrounded run_command (<cid>/task-3) followed by interim status reply (toolCalls=0) while LS reports RUN_STATE_IDLE!
+    db.prepare('INSERT INTO steps VALUES (3, 132, 3, NULL, ?)').run(
+      Buffer.from(`run_command {"CommandLine":"node --test"} ${cid}/task-3`),
+    );
+    db.prepare('INSERT INTO steps VALUES (4, 15, 3, NULL, ?)').run(pbB(20, pbB(1, '正在跑单元测试，完成后回报...')));
+    latest = te.getLatestConversationReply(cid);
+    assert.deepEqual(latest.pendingBackgroundTasks, [`${cid}/task-3`]);
+    assert.equal(latest.isFinalReply, false);
+    v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, false);
+    assert.equal(v.busy, true);
+    assert.equal(v.reason, 'pending-bg-tasks');
+
+    // 3b) NotificationTimeoutSeconds "still running" ping must NOT clear the pending background task
+    db.prepare('INSERT INTO steps VALUES (5, 101, 3, NULL, ?)').run(
+      Buffer.from(`[Message] sender=${cid}/task-3 content=Task id "${cid}/task-3" is still running`),
+    );
+    latest = te.getLatestConversationReply(cid);
+    assert.deepEqual(latest.pendingBackgroundTasks, [`${cid}/task-3`]);
+    v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, false);
+    assert.equal(v.reason, 'pending-bg-tasks');
+
+    // 4) Background task finishes (step_type=101 finished) -> task clears, still awaits final planner reply
+    db.prepare('INSERT INTO steps VALUES (6, 101, 3, NULL, ?)').run(
+      Buffer.from(`[Message] sender=${cid}/task-3 content=Task id "${cid}/task-3" finished with result: exit 0`),
+    );
+    latest = te.getLatestConversationReply(cid);
+    assert.deepEqual(latest.pendingBackgroundTasks, []);
+    assert.equal(latest.awaitingPlanner, true);
+    v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, false);
+    assert.equal(v.reason, 'awaiting-planner');
+
+    // 5) Daemon server (IsDaemon: true) and future timer (DurationSeconds) must NOT block completion
+    db.prepare('INSERT INTO steps VALUES (7, 132, 3, NULL, ?)').run(
+      Buffer.from(`run_command {"CommandLine":"npm run dev","IsDaemon":true} ${cid}/task-7`),
+    );
+    db.prepare('INSERT INTO steps VALUES (8, 132, 3, NULL, ?)').run(
+      Buffer.from(`schedule {"DurationSeconds":600,"Prompt":"喝水"} ${cid}/task-8`),
+    );
+    db.prepare('INSERT INTO steps VALUES (9, 15, 3, NULL, ?)').run(pbB(20, pbB(1, '全部 34 项测试通过，开发服务器已就绪！')));
+    latest = te.getLatestConversationReply(cid);
+    assert.deepEqual(latest.pendingBackgroundTasks, []);
+    assert.equal(latest.isFinalReply, true);
+    assert.equal(latest.replyStepIdx, 9);
+    assert.equal(latest.replyText, '全部 34 项测试通过，开发服务器已就绪！');
+    v = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest });
+    assert.equal(v.ready, true);
+    assert.equal(v.busy, false);
+    assert.equal(v.reason, 'final-reply');
+
+    // 6) Running child subagents, running DSH subagents, approval prompt, or LS running all block completion
+    assert.equal(evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest, runningChildCount: 1 }).reason, 'running-subagents');
+    assert.equal(evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest, runningDshCount: 2 }).reason, 'running-dsh');
+    assert.equal(evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest, waitingApproval: true }).reason, 'waiting-approval');
+    assert.equal(evaluateTurnCompletion({ officialRunState: 'RUN_STATE_RUNNING', latest }).reason, 'ls-running');
+
+    // 7) manage_task kill clears an active background task
+    db.prepare('INSERT INTO steps VALUES (10, 132, 3, NULL, ?)').run(
+      Buffer.from(`run_command {"CommandLine":"sleep 999"} ${cid}/task-10`),
+    );
+    assert.deepEqual(te.getLatestConversationReply(cid).pendingBackgroundTasks, [`${cid}/task-10`]);
+    db.prepare('INSERT INTO steps VALUES (11, 132, 3, NULL, ?)').run(
+      Buffer.from(`manage_task {"Action":"kill","TaskId":"${cid}/task-10"}`),
+    );
+    assert.deepEqual(te.getLatestConversationReply(cid).pendingBackgroundTasks, []);
+
+    // 8) Cancelled tail step (status=7) reports isCancelled=true and ready=false
+    db.prepare('INSERT INTO steps VALUES (12, 132, 7, NULL, ?)').run(Buffer.from('run_command {"CommandLine":"long"}'));
+    const cancelLatest = te.getLatestConversationReply(cid);
+    const cancelVerdict = evaluateTurnCompletion({ officialRunState: 'RUN_STATE_IDLE', latest: cancelLatest });
+    assert.equal(cancelVerdict.ready, false);
+    assert.equal(cancelVerdict.isCancelled, true);
+
+    db.close();
+
+    // 9) Static verification of injector & server guards (no TDZ api call before declaration, no conv-switch false trigger, approval block, consecutive-idle debounce)
+    const injSrc = readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8');
+    assert.match(injSrc, /let lastObservedConvId = null;/);
+    assert.match(injSrc, /if \(curConvIdNow !== lastObservedConvId\)/);
+    assert.match(injSrc, /if \(snap\.busy \|\| snap\.waitingApproval\) return;/);
+    // Ensure top-level page init (2-space indent) before `const api = {` never invokes `api.` synchronously
+    const apiDeclIdx = injSrc.indexOf('const api = {');
+    assert.ok(apiDeclIdx > 0);
+    const beforeApi = injSrc.slice(0, apiDeclIdx);
+    assert.doesNotMatch(beforeApi, /^  (?:const|let|var)\s+\w+\s*=\s*api\./m);
+
+    const srvSrc = readFileSync(join(import.meta.dirname, 'server.mjs'), 'utf8');
+    assert.match(srvSrc, /async function countRunningChildConversations/);
+    assert.match(srvSrc, /if \(bgWatchPollBusy\) return;/);
+    assert.match(srvSrc, /w\.stableIdleHits >= 2/);
+    assert.match(srvSrc, /source: 'desktop-handoff'/);
+    assert.match(srvSrc, /baselineMaxStepIdx/);
+    assert.match(srvSrc, /if \(bgWatchedConvs\.has\(cid\)\) continue;/);
+    assert.match(srvSrc, /pushRes\?\.ok \|\| pushRes\?\.skipped === 'dedup'/);
+    assert.match(srvSrc, /为避免误操作桌面/);
+    assert.match(injSrc, /let lastApprovalConvId = null;/);
+    assert.match(injSrc, /rejectRe\.test\(ot\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('IM interactive project/conversation cards: Feishu/WeCom card builders, button clicks, project-scoped /new, numeric fallback and allowlist', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-cards-'));
+  try {
+    // 1) Feishu interactive card chunks buttons into rows of <= 3
+    const fCard = buildFeishuInteractiveCard({
+      title: '📂 选择 Antigravity 项目 (4)',
+      markdown: '**1.** G_read',
+      buttons: [
+        { label: '1. 📂 G_read', kind: 'primary', value: { act: 'pick_project', pid: 'proj-1' } },
+        { label: '2. 📂 pipe', kind: 'default', value: { act: 'pick_project', pid: 'proj-2' } },
+        { label: '3. 🌐 全局', kind: 'default', value: { act: 'pick_project', pid: 'outside-of-project' } },
+        { label: '💬 全部对话', kind: 'default', value: { act: 'show_convs' } },
+      ],
+    });
+    assert.equal(fCard.config.update_multi, true);
+    const actionBlocks = fCard.elements.filter(e => e.tag === 'action');
+    assert.equal(actionBlocks.length, 2);
+    assert.equal(actionBlocks[0].actions.length, 3);
+    assert.equal(actionBlocks[1].actions.length, 1);
+    assert.deepEqual(actionBlocks[0].actions[0].value, { act: 'pick_project', pid: 'proj-1' });
+
+    // 2) WeCom button_interaction card & compact key codec round-trip
+    const wCard = buildWecomButtonCard({
+      title: '📂 选择项目',
+      markdown: '**1.** G_read',
+      buttons: [
+        { label: '1. G_read', kind: 'primary', value: { act: 'pick_project', pid: 'proj-1' } },
+        { label: '✨ 新建', kind: 'default', value: { act: 'new_in_project', pid: 'proj-1' } },
+      ],
+    });
+    assert.equal(wCard.card_type, 'button_interaction');
+    assert.equal(wCard.button_list.length, 2);
+    assert.deepEqual(decodeWecomActionKey(wCard.button_list[0].key), { act: 'pick_project', pid: 'proj-1' });
+    assert.deepEqual(decodeWecomActionKey(encodeWecomActionKey({ act: 'pick_conv', cid: 'conv-abc' })), { act: 'pick_conv', cid: 'conv-abc' });
+    assert.deepEqual(decodeWecomActionKey(encodeWecomActionKey({ act: 'use_auto' })), { act: 'use_auto' });
+
+    // 3) Full interactive manager flow (projects card -> button click -> project-scoped new conv -> numeric fallback -> approval click)
+    const createdCalls = [];
+    const actionCalls = [];
+    const projectsFixture = [
+      {
+        projectId: 'proj-1',
+        isGlobal: false,
+        name: 'G_read',
+        pathHint: 'e:/gemini/G_read',
+        convCount: 1,
+        runningCount: 0,
+        isCurrent: true,
+        latestConvId: 'conv-g1',
+        latestConvTitle: '开发鸿蒙电子书',
+        conversations: [{ id: 'conv-g1', shortId: 'conv-g1', title: '开发鸿蒙电子书', workspace: 'G_read', projectId: 'proj-1', isPinned: false, isActive: true }],
+      },
+      {
+        projectId: 'proj-2',
+        isGlobal: false,
+        name: 'Desktop/pipe',
+        pathHint: 'c:/Users/demo/Desktop/pipe',
+        convCount: 1,
+        runningCount: 1,
+        isCurrent: false,
+        latestConvId: 'conv-p1',
+        latestConvTitle: '电缆监测硬件方案',
+        conversations: [{ id: 'conv-p1', shortId: 'conv-p1', title: '电缆监测硬件方案', workspace: 'pipe', projectId: 'proj-2', isPinned: false, isActive: false, running: true }],
+      },
+    ];
+    const mgr = createImBridgeManager({
+      configDir: root,
+      getSettings: () => ({ imBridgeEnabled: true, imNotifyOnDone: true, imNotifyOnApproval: true }),
+      getRemoteRuntime: () => ({
+        listProjects: async () => ({ active: { convId: 'conv-g1', title: '开发鸿蒙电子书', workspace: 'G_read' }, isPinned: false, projects: projectsFixture }),
+        listConversations: async ({ projectId = '' } = {}) => {
+          const all = projectsFixture.flatMap(p => p.conversations);
+          return {
+            active: { convId: 'conv-g1', title: '开发鸿蒙电子书', workspace: 'G_read' },
+            conversations: projectId ? all.filter(c => c.projectId === projectId) : all,
+          };
+        },
+        resolveConversation: async cid => {
+          const all = projectsFixture.flatMap(p => p.conversations);
+          const hit = all.find(c => c.id === cid);
+          return { convId: cid, title: hit?.title || cid, workspace: hit?.workspace || '' };
+        },
+        newConversation: async (prompt, opts) => {
+          createdCalls.push({ prompt, opts });
+          return { ok: true, mode: 'background', convId: 'conv-new-g1', title: '新任务', workspace: 'G_read' };
+        },
+        triggerAction: async (kind, opts) => {
+          actionCalls.push({ kind, opts });
+          return { ok: true, label: '允许运行' };
+        },
+        sendPrompt: async () => ({ ok: true, mode: 'background', convId: 'conv-g1', title: '开发鸿蒙电子书' }),
+        getStatusMarkdown: async () => '- 状态：空闲',
+      }),
+    });
+
+    const pair = mgr.generatePairingCode();
+    const replies = [];
+    const send = text => mgr._handleInboundForTest({
+      platform: 'feishu',
+      userId: 'ou_owner_card',
+      chatId: 'oc_chat_card',
+      text,
+      reply: async (t, meta) => { replies.push({ text: t, meta }); },
+    });
+    await send(pair.code);
+    replies.length = 0;
+
+    // A) Send "项目" -> returns interactive project card with clickable buttons
+    await send('项目');
+    assert.equal(replies.length, 1);
+    assert.match(replies[0].meta.title, /选择 Antigravity 项目/);
+    assert.ok(Array.isArray(replies[0].meta.buttons) && replies[0].meta.buttons.length >= 2);
+    assert.equal(replies[0].meta.buttons[0].value.act, 'pick_project');
+    assert.equal(replies[0].meta.buttons[0].value.pid, 'proj-1');
+
+    // B) Unauthorized user clicking card button is rejected
+    const denyRes = await mgr._handleCardActionForTest({
+      platform: 'feishu',
+      userId: 'ou_intruder',
+      chatId: 'oc_chat_card',
+      actionValue: { act: 'pick_project', pid: 'proj-1' },
+    });
+    assert.equal(denyRes.toast.type, 'warning');
+    assert.match(denyRes.toast.content, /无权操作/);
+
+    // C) Owner clicks project button -> receives in-place project detail card with "在此项目新建对话"
+    const detailRes = await mgr._handleCardActionForTest({
+      platform: 'feishu',
+      userId: 'ou_owner_card',
+      chatId: 'oc_chat_card',
+      actionValue: { act: 'pick_project', pid: 'proj-1' },
+    });
+    assert.ok(detailRes.feishuCard);
+    assert.match(detailRes.title, /G_read/);
+    const newBtn = detailRes.buttons.find(b => b.value?.act === 'new_in_project');
+    assert.ok(newBtn);
+    assert.equal(newBtn.value.pid, 'proj-1');
+
+    // D) Owner clicks "在此项目新建对话" -> next text message creates background conv with projectId='proj-1'!
+    const prepNewRes = await mgr._handleCardActionForTest({
+      platform: 'feishu',
+      userId: 'ou_owner_card',
+      chatId: 'oc_chat_card',
+      actionValue: newBtn.value,
+    });
+    assert.match(prepNewRes.title, /G_read/);
+    replies.length = 0;
+    await send('帮我优化阅读器翻页动画');
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].prompt, '帮我优化阅读器翻页动画');
+    assert.equal(createdCalls[0].opts.projectId, 'proj-1');
+    assert.equal(mgr.getSnapshot().feishu.pinnedConvId, 'conv-new-g1');
+
+    // E) Direct numeric fallback (zero /use prefix): "项目" -> "2" -> "1" locks conv-p1!
+    replies.length = 0;
+    await send('项目');
+    await send('2');
+    assert.match(replies[1].meta.title, /Desktop\/pipe/);
+    await send('1');
+    assert.equal(mgr.getSnapshot().feishu.pinnedConvId, 'conv-p1');
+    assert.match(replies[2].meta.title, /已后台静默切换对话/);
+
+    // F) One-tap approval button click calls rt.triggerAction('approve', { targetConvId })
+    const apprRes = await mgr._handleCardActionForTest({
+      platform: 'feishu',
+      userId: 'ou_owner_card',
+      chatId: 'oc_chat_card',
+      actionValue: { act: 'approve' },
+    });
+    assert.equal(actionCalls.length, 1);
+    assert.equal(actionCalls[0].kind, 'approve');
+    assert.equal(actionCalls[0].opts.targetConvId, 'conv-p1');
+    assert.equal(apprRes.toast.type, 'success');
 
     mgr.stopAll();
   } finally {

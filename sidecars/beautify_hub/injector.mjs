@@ -2962,6 +2962,8 @@ function pageInstallBeautifyRuntime(
 
   const isControlBusy = ctrl => Boolean(ctrl && (ctrl.isRunning || ctrl.hasActiveBackgroundWork || ctrl.queuedCount > 0));
   let wasAgentBusy = isControlBusy(readComposerControl());
+  let lastObservedConvId = null;
+  let imDoneTimer = null;
 
   const triggerCompactContext = async ({ auto = false } = {}) => {
     if (compactSubmitting) return false;
@@ -3081,7 +3083,22 @@ function pageInstallBeautifyRuntime(
     if (disposed) return;
     const ctrl = readComposerControl();
     if (!ctrl) return;
+    const curConvIdNow = api.readConversationId() || '';
     const busyNow = isControlBusy(ctrl);
+    if (lastObservedConvId === null) {
+      lastObservedConvId = curConvIdNow;
+      wasAgentBusy = busyNow;
+      return;
+    }
+    if (curConvIdNow !== lastObservedConvId) {
+      lastObservedConvId = curConvIdNow;
+      wasAgentBusy = busyNow;
+      if (imDoneTimer) {
+        clearTimeout(imDoneTimer);
+        imDoneTimer = null;
+      }
+      return;
+    }
     const justFinishedTurn = wasAgentBusy && !busyNow;
     wasAgentBusy = busyNow;
 
@@ -3090,6 +3107,10 @@ function pageInstallBeautifyRuntime(
         clearTimeout(autoCompactTimer);
         autoCompactTimer = null;
         autoCompactTimerKind = '';
+      }
+      if (imDoneTimer) {
+        clearTimeout(imDoneTimer);
+        imDoneTimer = null;
       }
       return;
     }
@@ -3125,18 +3146,22 @@ function pageInstallBeautifyRuntime(
 
     // 2b. Proactive IM Remote Bridge notification when turn finishes (Feishu / WeCom / Webhook)
     if (settings.imBridgeEnabled && settings.imNotifyOnDone !== false) {
-      const doneConvId = api.readConversationId() || '';
-      setTimeout(() => {
+      const doneConvId = curConvIdNow;
+      if (imDoneTimer) clearTimeout(imDoneTimer);
+      imDoneTimer = setTimeout(() => {
+        imDoneTimer = null;
         if (disposed) return;
+        const activeNow = api.readConversationId() || '';
+        if (doneConvId && activeNow && activeNow !== doneConvId) return;
         const snap = readRemoteSnapshot();
-        if (snap.busy) return;
+        if (snap.busy || snap.waitingApproval) return;
         invokeSidecar({
           action: 'imNotifyTurnFinished',
           convId: doneConvId || snap.convId,
           convTitle: snap.title || '',
           replyExcerpt: snap.lastReplyExcerpt,
         });
-      }, 1500);
+      }, 2200);
     }
 
     if (settings.contextCompactEnabled === false || !settings.autoCompactEnabled) return;
@@ -4335,24 +4360,49 @@ function pageInstallBeautifyRuntime(
 
   const findPendingApprovalButton = () => {
     const scope = document.querySelector('[data-testid="conversation-view"]') || document.body;
-    const btns = [...scope.querySelectorAll('button')].filter(b => {
-      if (b.disabled || b.closest('#agy-beautify-dsh-drawer-host, #agy-beautify-studio-host, #agy-beautify-monitor-overlay')) return false;
-      const r = b.getBoundingClientRect();
+    const approveRe = /^(Allow|Approve|Accept|Confirm|Run|Yes|允许|同意|批准|继续|确认|运行|放行|执行)(\b|\s|$)/i;
+    const rejectRe = /^(Deny|Reject|Decline|Cancel|Dismiss|Skip|No|拒绝|取消|不允许|跳过|否|中止)(\b|\s|$)/i;
+    const approvalBoxSel = '[role="dialog"], [role="alertdialog"], [data-testid*="approval" i], [data-testid*="permission" i], [data-testid*="confirm" i], [data-testid*="consent" i]';
+    const isVis = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
       if (r.width < 28 || r.height < 18 || r.top < 50 || r.bottom > window.innerHeight - 60) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || '1') > 0;
+    };
+    const btns = [...scope.querySelectorAll('button')].filter(b => {
+      if (b.disabled || b.closest('[id^="agy-beautify-"], [data-testid="planner-response-text"], pre, code')) return false;
+      if (!isVis(b)) return false;
       const txt = (b.textContent || '').trim();
-      return /^(Allow|Approve|Accept|Proceed|Confirm|Run|Yes|允许|同意|批准|继续|确认|运行|放行|执行)(\b|\s|$)/i.test(txt) && txt.length <= 28;
+      if (!approveRe.test(txt) || txt.length > 28) return false;
+      if (b.closest(approvalBoxSel)) return true;
+      // Require a paired reject/deny/cancel sibling button in the immediate action bar so ordinary "Run"/"Confirm" buttons never false-trigger
+      const bar = b.parentElement?.parentElement || b.parentElement;
+      if (!bar) return false;
+      return [...bar.querySelectorAll('button')].some(other => {
+        if (other === b || other.disabled) return false;
+        const ot = (other.textContent || '').trim();
+        return ot.length <= 28 && rejectRe.test(ot) && isVis(other);
+      });
     });
     return btns.length ? btns[btns.length - 1] : null;
   };
 
   let wasApprovalVisible = false;
+  let lastApprovalConvId = null;
   const checkImApprovalTick = () => {
     if (disposed || !settings.imBridgeEnabled || settings.imNotifyOnApproval === false) {
       wasApprovalVisible = false;
       return;
     }
+    const curCid = api.readConversationId() || '';
     const btn = findPendingApprovalButton();
     const hasNow = Boolean(btn);
+    if (lastApprovalConvId === null || curCid !== lastApprovalConvId) {
+      lastApprovalConvId = curCid;
+      wasApprovalVisible = hasNow;
+      return;
+    }
     if (hasNow && !wasApprovalVisible) {
       const label = (btn.textContent || '').trim();
       const card = btn.closest('[data-testid], section, article, div');
@@ -4360,7 +4410,7 @@ function pageInstallBeautifyRuntime(
       const tInfo = readCurrentConvTitle();
       invokeSidecar({
         action: 'imNotifyApprovalPending',
-        convId: api.readConversationId() || '',
+        convId: curCid,
         convTitle: tInfo.title || '',
         label,
         promptHint: hint,
@@ -9300,6 +9350,7 @@ function pageInstallBeautifyRuntime(
       clearInterval(syncTimer);
       clearInterval(compactWatchTimer);
       clearTimeout(autoCompactTimer);
+      clearTimeout(imDoneTimer);
       clearTimeout(toastTimer);
       clearTimeout(wizardOpenTimer);
       if (i18nRaf) cancelAnimationFrame(i18nRaf);

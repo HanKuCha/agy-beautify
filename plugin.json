@@ -1,8 +1,8 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "2.2.0",
-  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.2.0): 14 independent DIY modules including Zero-Dependency Feishu & WeCom Smart Robot QR-Pairing Background Silent Remote Control (scan-to-pair QR codes, silent background agentapi & ConversationService routing with /list, /use, /new, /open, /status, /shot, /approve, zero public IP & zero desktop disturbance), Simplified 3-Step DeepSeek Harness CLI External Subagent Orchestrator (1-click prompt recipes & folded advanced settings), Antigravity 2.37.0 verified compatibility, 6 curated atmosphere presets & 8 font packs, pure decode speed & TTFT telemetry, Linux hardening, Plugin Conflict Detection, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
+  "version": "2.2.1",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.2.1): 14 independent DIY modules including Zero-Dependency Feishu & WeCom Smart Robot Interactive Cards & Silent Background Remote Control (scan-to-pair QR codes, clickable project/conversation interactive cards with 1-tap approval/status/project-scoped /new + direct numeric fallback, verified completion gate preventing premature notifications across background tasks/subagents/mid-turn tools, zero public IP & zero desktop disturbance), Simplified 3-Step DeepSeek Harness CLI External Subagent Orchestrator, Antigravity 2.37.0 verified compatibility, 6 curated atmosphere presets & 8 font packs, pure decode speed & TTFT telemetry, Plugin Conflict Detection, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/agy-beautify 打开 AGY Beautify 控制台并用手机扫码绑定飞书/企业微信远程控制",

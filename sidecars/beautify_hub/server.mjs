@@ -26,7 +26,7 @@ import {
   resolveWallpaperDataUri,
   saveCustomWallpaper,
 } from './settings.mjs';
-import { createTelemetryEngine, getConversationDirs } from './telemetry.mjs';
+import { createTelemetryEngine, evaluateTurnCompletion, getConversationDirs } from './telemetry.mjs';
 import { createSidebarHtml } from './ui_html.mjs';
 import { createSidebarScript } from './ui_script.mjs';
 import { createPluginUpdater } from './updater.mjs';
@@ -305,6 +305,29 @@ async function getOfficialConversation(convId) {
   }
 }
 
+async function countRunningChildConversations(parentConvId) {
+  const cid = String(parentConvId || '').trim();
+  const svc = buildConvServiceHeaders();
+  if (!cid || !svc) return 0;
+  try {
+    const res = await loopbackFetch(`${svc.baseUrl}/ListConversations`, {
+      method: 'POST',
+      headers: svc.headers,
+      body: JSON.stringify({ parentConversationId: cid, pageSize: 20, includeArchived: false }),
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) return 0;
+    const data = await res.json().catch(() => ({}));
+    const list = Array.isArray(data?.conversations) ? data.conversations : [];
+    return list.filter(c => {
+      const st = c?.state?.runState || '';
+      return st === 'RUN_STATE_RUNNING' || st === 'RUN_STATE_CANCELLING';
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+
 async function createOfficialConversation({ prompt = '', title = '', projectId = '', model = '' } = {}) {
   const svc = buildConvServiceHeaders();
   if (!svc) return { ok: false, error: '未检测到 Antigravity 本地服务地址 (ANTIGRAVITY_LS_ADDRESS)' };
@@ -339,82 +362,220 @@ async function createOfficialConversation({ prompt = '', title = '', projectId =
   }
 }
 
-// Lightweight background completion watcher for silent remote turns (runs ONLY while a background remote turn is active)
+// Lightweight background completion watcher for silent remote turns & deferred desktop turns
 const bgWatchedConvs = new Map();
+const desktopVerifyPending = new Set();
+const lastNotifiedStepIdxByConv = new Map();
 let bgWatchTimer = null;
+let bgWatchPollBusy = false;
 
 function stopAllBackgroundWatches() {
   bgWatchedConvs.clear();
+  desktopVerifyPending.clear();
   if (bgWatchTimer) {
     clearInterval(bgWatchTimer);
     bgWatchTimer = null;
   }
 }
 
+async function evaluateConversationState(cid, { checkDesktopApproval = false } = {}) {
+  const [official, latest, runningChildCount] = await Promise.all([
+    getOfficialConversation(cid),
+    Promise.resolve(telemetryEngine.getLatestConversationReply(cid)),
+    countRunningChildConversations(cid),
+  ]);
+  const dshSnap = extSubagent.getSnapshot(cid);
+  const runningDshCount = Number(dshSnap?.runningCount) || 0;
+  let waitingApproval = false;
+  if (checkDesktopApproval && injectorRef) {
+    try {
+      const activeDeskCid = injectorRef.getActiveTarget?.()?.convId || '';
+      if (activeDeskCid && activeDeskCid === cid) {
+        const snap = await injectorRef.readRemoteSnapshot();
+        if (snap && snap.convId === cid && snap.waitingApproval) waitingApproval = true;
+      }
+    } catch {}
+  }
+  const verdict = evaluateTurnCompletion({
+    officialRunState: official?.state?.runState || '',
+    latest,
+    runningChildCount,
+    runningDshCount,
+    waitingApproval,
+  });
+  return { official, latest, runningChildCount, runningDshCount, waitingApproval, verdict };
+}
+
+async function emitVerifiedTurnFinished(cid, {
+  official = null,
+  latest = null,
+  baselineReplyIdx = -1,
+  fallbackTitle = '',
+  fallbackExcerpt = '',
+  source = 'background',
+} = {}) {
+  const replyIdx = Number.isFinite(Number(latest?.replyStepIdx)) ? Number(latest.replyStepIdx) : -1;
+  if (replyIdx >= 0 && lastNotifiedStepIdxByConv.get(cid) === replyIdx) {
+    return { ok: false, skipped: 'step-dedup' };
+  }
+  const hasFreshDbReply = Boolean(latest && replyIdx > baselineReplyIdx && latest.replyText);
+  const replyText = hasFreshDbReply
+    ? latest.replyText
+    : (latest ? '' : String(fallbackExcerpt || ''));
+  const officialTitle = official?.annotations?.title || official?.state?.summary || fallbackTitle || '';
+  const label = resolveConversationLabel(cid, officialTitle);
+  const ctx = telemetryEngine.getConversationMetrics(cid);
+  const costLine = ctx?.contextPct !== undefined ? `上下文 ${Math.round(ctx.contextPct)}%` : '';
+  const quotas = await telemetryEngine.fetchQuota().catch(() => null);
+  const qText = formatQuotaLine(quotas);
+  const qLine = qText ? `配额 ${qText}` : '';
+  const pushRes = await imBridge.handleTurnFinishedEvent({
+    convId: cid,
+    convTitle: label.title,
+    convWorkspace: label.workspace,
+    replyExcerpt: replyText,
+    costLine,
+    quotaLine: qLine,
+    source,
+  });
+  if (replyIdx >= 0 && (pushRes?.ok || pushRes?.skipped === 'dedup')) {
+    lastNotifiedStepIdxByConv.set(cid, replyIdx);
+    if (lastNotifiedStepIdxByConv.size > 120) {
+      const firstKey = lastNotifiedStepIdxByConv.keys().next().value;
+      if (firstKey) lastNotifiedStepIdxByConv.delete(firstKey);
+    }
+  }
+  return pushRes;
+}
+
 async function pollBackgroundWatchesOnce() {
+  if (bgWatchPollBusy) return;
   if (!bgWatchedConvs.size) {
     if (bgWatchTimer) { clearInterval(bgWatchTimer); bgWatchTimer = null; }
     return;
   }
-  const now = Date.now();
-  for (const [cid, w] of [...bgWatchedConvs.entries()]) {
-    if (now - w.startedAt > 20 * 60_000) {
-      bgWatchedConvs.delete(cid);
-      continue;
-    }
-    try {
-      const [official, latest] = await Promise.all([
-        getOfficialConversation(cid),
-        Promise.resolve(telemetryEngine.getLatestConversationReply(cid)),
-      ]);
-      const runState = official?.state?.runState || '';
-      if (runState === 'RUN_STATE_RUNNING' || latest?.hasRunning) {
-        w.seenRunning = true;
-      }
-      const isIdle = runState ? runState === 'RUN_STATE_IDLE' : !latest?.hasRunning;
-      const hasNewReply = Boolean(latest && latest.replyStepIdx > w.baselineReplyIdx && latest.replyText);
-      const finishedAfterRun = isIdle && w.seenRunning && (now - w.startedAt > 3000);
-      if (isIdle && (hasNewReply || finishedAfterRun)) {
+  bgWatchPollBusy = true;
+  try {
+    const now = Date.now();
+    for (const [cid, w] of [...bgWatchedConvs.entries()]) {
+      if (now - w.startedAt > 30 * 60_000) {
         bgWatchedConvs.delete(cid);
-        // Short settle delay so SQLite WAL flushes the final step_payload cleanly
-        await new Promise(r => setTimeout(r, 250));
-        const finalLatest = telemetryEngine.getLatestConversationReply(cid) || latest;
-        const officialTitle = official?.annotations?.title || official?.state?.summary || '';
-        const label = resolveConversationLabel(cid, officialTitle);
-        const ctx = telemetryEngine.getConversationMetrics(cid);
-        const costLine = ctx?.contextPct !== undefined ? `上下文 ${Math.round(ctx.contextPct)}%` : '';
-        const quotas = await telemetryEngine.fetchQuota().catch(() => null);
-        const qText = formatQuotaLine(quotas);
-        const qLine = qText ? `配额 ${qText}` : '';
-        const replyText = (finalLatest && finalLatest.replyStepIdx > w.baselineReplyIdx && finalLatest.replyText)
-          ? finalLatest.replyText
-          : (finalLatest?.replyText || '');
-        await imBridge.handleTurnFinishedEvent({
-          convId: cid,
-          convTitle: label.title,
-          convWorkspace: label.workspace,
-          replyExcerpt: replyText,
-          costLine,
-          quotaLine: qLine,
-          source: 'background',
-        });
+        continue;
       }
-    } catch {}
-  }
-  if (!bgWatchedConvs.size && bgWatchTimer) {
-    clearInterval(bgWatchTimer);
-    bgWatchTimer = null;
+      try {
+        const st = await evaluateConversationState(cid, { checkDesktopApproval: true });
+        const { latest, verdict } = st;
+        if (verdict.busy) {
+          w.seenRunning = true;
+          w.stableIdleHits = 0;
+          w.fallbackIdleHits = 0;
+          w.stableMaxStepIdx = -1;
+          w.stableReplyIdx = -1;
+          continue;
+        }
+
+        const maxStepIdx = Number.isFinite(Number(latest?.maxStepIdx)) ? Number(latest.maxStepIdx) : -1;
+        const replyStepIdx = Number.isFinite(Number(latest?.replyStepIdx)) ? Number(latest.replyStepIdx) : -1;
+        const hasNewFinalReply = Boolean(verdict.ready && replyStepIdx > w.baselineReplyIdx && latest?.replyText);
+
+        if (hasNewFinalReply) {
+          if (w.stableMaxStepIdx === maxStepIdx && w.stableReplyIdx === replyStepIdx) {
+            w.stableIdleHits++;
+          } else {
+            w.stableMaxStepIdx = maxStepIdx;
+            w.stableReplyIdx = replyStepIdx;
+            w.stableIdleHits = 1;
+            w.fallbackIdleHits = 0;
+          }
+          // Require 2 consecutive clean idle polls (~3s sustained idle) with unchanged step indices
+          if (w.stableIdleHits >= 2) {
+            bgWatchedConvs.delete(cid);
+            // Short settle delay so SQLite WAL flushes cleanly, then final sanity re-check
+            await new Promise(r => setTimeout(r, 250));
+            // If a brand-new remote turn already replaced the watch during the settle window, yield to it!
+            if (bgWatchedConvs.has(cid)) continue;
+            const recheck = await evaluateConversationState(cid, { checkDesktopApproval: true });
+            if (bgWatchedConvs.has(cid)) continue;
+            if (recheck.verdict.busy || !recheck.verdict.ready || recheck.latest?.maxStepIdx !== maxStepIdx) {
+              w.seenRunning = true;
+              w.stableIdleHits = 0;
+              w.fallbackIdleHits = 0;
+              w.stableMaxStepIdx = -1;
+              w.stableReplyIdx = -1;
+              bgWatchedConvs.set(cid, w);
+              continue;
+            }
+            await emitVerifiedTurnFinished(cid, {
+              official: recheck.official || st.official,
+              latest: recheck.latest || latest,
+              baselineReplyIdx: w.baselineReplyIdx,
+              fallbackTitle: w.fallbackTitle,
+              fallbackExcerpt: w.fallbackExcerpt,
+              source: w.source || 'background',
+            });
+          }
+          continue;
+        }
+
+        // Not a new final reply yet (still waiting for turn start, cancelled, or tool-only completion)
+        w.stableIdleHits = 0;
+        if (!w.seenRunning) continue;
+        if (w.stableMaxStepIdx === maxStepIdx) {
+          w.fallbackIdleHits++;
+        } else {
+          w.stableMaxStepIdx = maxStepIdx;
+          w.fallbackIdleHits = 1;
+        }
+        if (verdict.isCancelled && w.fallbackIdleHits >= 3) {
+          bgWatchedConvs.delete(cid);
+          continue;
+        }
+        // Only fall back after ~9s of uninterrupted clean idle (6 polls * 1.5s)
+        if (!verdict.isCancelled && w.fallbackIdleHits >= 6) {
+          bgWatchedConvs.delete(cid);
+          if (maxStepIdx > w.baselineMaxStepIdx || replyStepIdx > w.baselineReplyIdx) {
+            await emitVerifiedTurnFinished(cid, {
+              official: st.official,
+              latest,
+              baselineReplyIdx: w.baselineReplyIdx,
+              fallbackTitle: w.fallbackTitle,
+              fallbackExcerpt: w.fallbackExcerpt,
+              source: w.source || 'background',
+            });
+          }
+        }
+      } catch {}
+    }
+  } finally {
+    bgWatchPollBusy = false;
+    if (!bgWatchedConvs.size && bgWatchTimer) {
+      clearInterval(bgWatchTimer);
+      bgWatchTimer = null;
+    }
   }
 }
 
-function watchBackgroundConversation(convId, baselineReplyIdx = -1) {
+function watchBackgroundConversation(convId, optsOrBaseline = -1) {
   const cid = String(convId || '').trim();
   if (!cid) return;
+  const opts = (optsOrBaseline && typeof optsOrBaseline === 'object')
+    ? optsOrBaseline
+    : { baselineReplyIdx: optsOrBaseline };
+  const baselineReplyIdx = Number.isFinite(Number(opts.baselineReplyIdx)) ? Number(opts.baselineReplyIdx) : -1;
+  const baselineMaxStepIdx = Number.isFinite(Number(opts.baselineMaxStepIdx)) ? Number(opts.baselineMaxStepIdx) : baselineReplyIdx;
   bgWatchedConvs.set(cid, {
     convId: cid,
-    baselineReplyIdx: Number.isFinite(Number(baselineReplyIdx)) ? Number(baselineReplyIdx) : -1,
+    baselineReplyIdx,
+    baselineMaxStepIdx,
     startedAt: Date.now(),
-    seenRunning: false,
+    seenRunning: Boolean(opts.seenRunning),
+    stableIdleHits: 0,
+    fallbackIdleHits: 0,
+    stableMaxStepIdx: -1,
+    stableReplyIdx: -1,
+    fallbackTitle: String(opts.fallbackTitle || ''),
+    fallbackExcerpt: String(opts.fallbackExcerpt || ''),
+    source: String(opts.source || 'background'),
   });
   if (!bgWatchTimer) {
     bgWatchTimer = setInterval(() => { void pollBackgroundWatchesOnce(); }, 1500);
@@ -435,7 +596,10 @@ async function sendSilentBackgroundMessage(convId, text, { platform = 'feishu' }
   if (!sendRes.ok) {
     return { ok: false, error: sendRes.error || 'agentapi 后台投递失败' };
   }
-  watchBackgroundConversation(cid, before?.replyStepIdx ?? -1);
+  watchBackgroundConversation(cid, {
+    baselineReplyIdx: before?.replyStepIdx ?? -1,
+    baselineMaxStepIdx: before?.maxStepIdx ?? -1,
+  });
   const label = resolveConversationLabel(cid, official?.annotations?.title || official?.state?.summary || '');
   return {
     ok: true,
@@ -445,25 +609,28 @@ async function sendSilentBackgroundMessage(convId, text, { platform = 'feishu' }
   };
 }
 
-async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {}) {
+async function buildRemoteConversationList(limit = 10, { pinnedConvId = '', projectId = '' } = {}) {
   const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
   const desktopConvId = snap?.convId || injectorRef?.getActiveTarget?.()?.convId || extSubagent.readState().activeConversationId || '';
   const effectiveActiveId = String(pinnedConvId || '').trim() || desktopConvId;
-  const official = await listOfficialConversations(limit + 4);
-  const recentLocal = telemetryEngine.listRecentConversations(limit + 6);
+  const filterPid = String(projectId || '').trim();
+  const fetchSize = filterPid ? 40 : Math.max(12, limit + 6);
+  const official = await listOfficialConversations(fetchSize);
+  const recentLocal = telemetryEngine.listRecentConversations(fetchSize + 6);
   const localById = new Map(recentLocal.map(x => [x.id, x]));
   const sidebarList = Array.isArray(snap?.sidebarConversations) ? snap.sidebarConversations : [];
   const sidebarById = new Map(sidebarList.map(x => [x.id, x]));
 
   const merged = [];
   const seen = new Set();
-  const pushConv = ({ id, title = '', workspace = '', runState = '', projectId = '', updatedAtMs = 0 }) => {
+  const pushConv = ({ id, title = '', workspace = '', runState = '', projectId: pid = '', updatedAtMs = 0 }) => {
     const cid = String(id || '').trim();
     if (!cid || seen.has(cid)) return;
     seen.add(cid);
     const local = localById.get(cid);
     const sb = sidebarById.get(cid);
     const meta = telemetryEngine.getConversationMeta(cid);
+    const resolvedPid = String(pid || meta?.projectId || local?.projectId || '').trim() || 'outside-of-project';
     const resolvedTitle = (title || meta?.title || local?.title || sb?.title || (cid === desktopConvId ? snap?.title : '') || `未命名对话 (${cid.slice(0, 8)})`).trim();
     const resolvedWs = (workspace || meta?.workspace || local?.workspace || (cid === desktopConvId ? snap?.workspaceHint : '') || '全局对话').trim();
     const running = runState === 'RUN_STATE_RUNNING' || (cid === desktopConvId && Boolean(snap?.busy));
@@ -472,7 +639,9 @@ async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {
       shortId: cid.slice(0, 8),
       title: resolvedTitle.slice(0, 60),
       workspace: resolvedWs,
-      projectId: projectId || '',
+      workspaceParentLabel: meta?.workspaceParentLabel || local?.workspaceParentLabel || resolvedWs,
+      workspacePath: meta?.workspacePath || local?.workspacePath || '',
+      projectId: resolvedPid,
       running,
       isActive: Boolean(effectiveActiveId && cid === effectiveActiveId),
       isPinned: Boolean(pinnedConvId && cid === pinnedConvId),
@@ -491,7 +660,7 @@ async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {
     });
   }
   for (const r of recentLocal) {
-    pushConv({ id: r.id, title: r.title, workspace: r.workspace, updatedAtMs: r.updatedAtMs });
+    pushConv({ id: r.id, title: r.title, workspace: r.workspace, projectId: r.projectId || '', updatedAtMs: r.updatedAtMs });
   }
   for (const s of sidebarList) {
     pushConv({ id: s.id, title: s.title });
@@ -503,9 +672,13 @@ async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {
     pushConv({ id: pinnedConvId });
   }
 
-  let items = merged.slice(0, limit);
-  if (effectiveActiveId && !items.some(x => x.id === effectiveActiveId)) {
-    const activeItem = merged.find(x => x.id === effectiveActiveId);
+  const filtered = filterPid
+    ? merged.filter(c => (c.projectId || 'outside-of-project') === filterPid)
+    : merged;
+
+  let items = filtered.slice(0, limit);
+  if (!filterPid && effectiveActiveId && !items.some(x => x.id === effectiveActiveId)) {
+    const activeItem = filtered.find(x => x.id === effectiveActiveId);
     if (activeItem) items = [activeItem, ...items.slice(0, limit - 1)];
   }
   const activeLabel = resolveConversationLabel(effectiveActiveId, effectiveActiveId === desktopConvId ? (snap?.title || '') : '', effectiveActiveId === desktopConvId ? (snap?.workspaceHint || '') : '');
@@ -513,7 +686,81 @@ async function buildRemoteConversationList(limit = 10, { pinnedConvId = '' } = {
     active: activeLabel,
     isPinned: Boolean(pinnedConvId),
     desktopConvId,
+    projectId: filterPid,
     conversations: items,
+  };
+}
+
+async function buildRemoteProjectList(limit = 8, { pinnedConvId = '' } = {}) {
+  const full = await buildRemoteConversationList(50, { pinnedConvId });
+  const convs = Array.isArray(full?.conversations) ? full.conversations : [];
+  const activeConvId = full?.active?.convId || '';
+  const byPid = new Map();
+
+  for (const c of convs) {
+    const pid = String(c.projectId || '').trim() || 'outside-of-project';
+    const isGlobal = pid === 'outside-of-project';
+    const baseName = isGlobal ? '全局对话' : (c.workspace && c.workspace !== '全局对话' ? c.workspace : `项目 ${pid.slice(0, 8)}`);
+    const parentName = isGlobal ? '全局对话' : (c.workspaceParentLabel && c.workspaceParentLabel !== '全局对话' ? c.workspaceParentLabel : baseName);
+    let grp = byPid.get(pid);
+    if (!grp) {
+      grp = {
+        projectId: pid,
+        isGlobal,
+        baseName,
+        parentName,
+        name: baseName,
+        pathHint: c.workspacePath || '',
+        convCount: 0,
+        runningCount: 0,
+        isCurrent: false,
+        updatedAtMs: c.updatedAtMs || 0,
+        latestConvId: c.id,
+        latestConvTitle: c.title,
+        conversations: [],
+      };
+      byPid.set(pid, grp);
+    }
+    grp.convCount++;
+    if (c.running) grp.runningCount++;
+    if (activeConvId && c.id === activeConvId) grp.isCurrent = true;
+    if ((c.updatedAtMs || 0) > grp.updatedAtMs) {
+      grp.updatedAtMs = c.updatedAtMs || 0;
+      grp.latestConvId = c.id;
+      grp.latestConvTitle = c.title;
+    }
+    if (!grp.pathHint && c.workspacePath) grp.pathHint = c.workspacePath;
+    if (grp.baseName.startsWith('项目 ') && baseName && !baseName.startsWith('项目 ')) {
+      grp.baseName = baseName;
+      grp.parentName = parentName;
+      grp.name = baseName;
+    }
+    if (grp.conversations.length < 6) {
+      grp.conversations.push(c);
+    }
+  }
+
+  // Disambiguate projects sharing the same folder basename (e.g. gemini/pipe vs Desktop/pipe)
+  const nameCounts = new Map();
+  for (const g of byPid.values()) {
+    const k = g.baseName.toLowerCase();
+    nameCounts.set(k, (nameCounts.get(k) || 0) + 1);
+  }
+  for (const g of byPid.values()) {
+    if (!g.isGlobal && (nameCounts.get(g.baseName.toLowerCase()) || 0) > 1 && g.parentName) {
+      g.name = g.parentName;
+    }
+  }
+
+  const projects = [...byPid.values()]
+    .sort((a, b) => ((b.updatedAtMs || 0) - (a.updatedAtMs || 0)) || (b.convCount - a.convCount))
+    .slice(0, Math.max(1, Number(limit) || 8));
+
+  return {
+    active: full.active,
+    isPinned: full.isPinned,
+    desktopConvId: full.desktopConvId,
+    projects,
   };
 }
 
@@ -567,7 +814,8 @@ const imBridge = createImBridgeManager({
       const cid = snap?.convId || injectorRef?.getActiveTarget?.()?.convId || '';
       return { ...resolveConversationLabel(cid, snap?.title || '', snap?.workspaceHint || ''), mode: 'desktop' };
     },
-    listConversations: async ({ pinnedConvId = '' } = {}) => await buildRemoteConversationList(10, { pinnedConvId }),
+    listConversations: async ({ pinnedConvId = '', projectId = '' } = {}) => await buildRemoteConversationList(10, { pinnedConvId, projectId }),
+    listProjects: async ({ pinnedConvId = '' } = {}) => await buildRemoteProjectList(8, { pinnedConvId }),
     openConversationOnDesktop: async convId => {
       if (!injectorRef) return { ok: false, error: '页面桥接未就绪' };
       const res = await injectorRef.switchRemoteConversation(convId);
@@ -623,7 +871,22 @@ const imBridge = createImBridgeManager({
       const label = resolveConversationLabel(res.convId || '', res.title || '', res.workspaceHint || '');
       return { ...res, mode: 'desktop', ...label };
     },
-    triggerAction: async kind => (injectorRef ? await injectorRef.triggerRemoteAction(kind) : { ok: false, error: '页面桥接未就绪' }),
+    triggerAction: async (kind, { targetConvId = '' } = {}) => {
+      if (!injectorRef) return { ok: false, error: '页面桥接未就绪' };
+      const pinned = String(targetConvId || '').trim();
+      if (pinned) {
+        const desktopCid = injectorRef.getActiveTarget?.()?.convId || '';
+        if (desktopCid && desktopCid !== pinned) {
+          const pinLabel = resolveConversationLabel(pinned);
+          const deskLabel = resolveConversationLabel(desktopCid);
+          return {
+            ok: false,
+            error: `当前手机后台锁定的是「${pinLabel.title}」，而桌面显示的是「${deskLabel.title}」；为避免误操作桌面，请先发 /open 在桌面打开锁定对话，或发 /use auto 解除锁定后再执行`,
+          };
+        }
+      }
+      return await injectorRef.triggerRemoteAction(kind);
+    },
     captureScreenshot: async () => (injectorRef ? await injectorRef.captureRemoteScreenshot() : { ok: false, error: '页面桥接未就绪' }),
     toggleDsh: async (wantOn, { targetConvId = '' } = {}) => {
       const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
@@ -647,6 +910,8 @@ const imBridge = createImBridgeManager({
       const desktopCid = snap?.convId || extSubagent.readState().activeConversationId || '';
       const cid = pinned || desktopCid;
       const official = cid ? await getOfficialConversation(cid) : null;
+      const latest = cid ? telemetryEngine.getLatestConversationReply(cid) : null;
+      const runningChildCount = cid ? await countRunningChildConversations(cid) : 0;
       const label = resolveConversationLabel(
         cid,
         official?.annotations?.title || official?.state?.summary || (cid === desktopCid ? snap?.title : '') || '',
@@ -656,14 +921,24 @@ const imBridge = createImBridgeManager({
       const quotas = await telemetryEngine.fetchQuota();
       const usage = readUsageCached(false);
       const dsh = extSubagent.getSnapshot(cid);
+      const pendingBgCount = latest?.pendingBackgroundTasks?.length || 0;
+      const runningDshCount = Number(dsh?.runningCount) || 0;
       const isRunning = official?.state?.runState === 'RUN_STATE_RUNNING'
         || Boolean(ctx?.activity?.running)
+        || Boolean(latest?.hasRunning)
+        || pendingBgCount > 0
+        || runningChildCount > 0
+        || runningDshCount > 0
         || (cid === desktopCid && Boolean(snap?.busy));
       const waitingApproval = cid === desktopCid && Boolean(snap?.waitingApproval);
+      const busyDetail = ctx?.activity?.activeTool?.label
+        || (pendingBgCount > 0 ? `等待 ${pendingBgCount} 个后台任务` : '')
+        || (runningChildCount > 0 ? `等待 ${runningChildCount} 个内置子代理` : '')
+        || (runningDshCount > 0 ? `等待 ${runningDshCount} 个 DSH 子代理` : '');
       const stLabel = waitingApproval
         ? `⚠️ 等待审批 (${snap.approvalLabel || '请确认'})`
         : isRunning
-          ? `⚡ 正在后台执行${ctx?.activity?.activeTool?.label ? `（${ctx.activity.activeTool.label}）` : ''}`
+          ? `⚡ 正在后台执行${busyDetail ? `（${busyDetail}）` : ''}`
           : '✅ 空闲待命';
       const modeLabel = pinned
         ? '🔇 后台静默锁定（不切换、不打扰电脑桌面）'
@@ -1210,22 +1485,80 @@ function handleInvoke(payload = {}) {
   }
   if (action === 'imNotifyTurnFinished') {
     const cid = String(payload.convId || '').trim();
-    const label = resolveConversationLabel(cid, payload.convTitle || '');
-    const ctx = telemetryEngine.getConversationMetrics(cid);
-    const costLine = ctx?.contextPct !== undefined ? `上下文 ${Math.round(ctx.contextPct)}%` : '';
+    if (!cid) return { ok: true, silent: true };
+    // If already owned by the unified background watcher or another verification is in flight, skip duplicate
+    if (bgWatchedConvs.has(cid) || desktopVerifyPending.has(cid)) {
+      return { ok: true, silent: true };
+    }
+    desktopVerifyPending.add(cid);
     void (async () => {
-      const quotas = await telemetryEngine.fetchQuota().catch(() => null);
-      const qText = formatQuotaLine(quotas);
-      const qLine = qText ? `配额 ${qText}` : '';
-      await imBridge.handleTurnFinishedEvent({
-        convId: cid,
-        convTitle: label.title,
-        convWorkspace: label.workspace,
-        replyExcerpt: payload.replyExcerpt || '',
-        costLine,
-        quotaLine: qLine,
-      });
-    })().catch(() => {});
+      try {
+        const st1 = await evaluateConversationState(cid, { checkDesktopApproval: true });
+        if (st1.verdict.isCancelled) return;
+        const dbMissingButIdle = !st1.latest && !st1.verdict.busy;
+        if (st1.verdict.busy || (!st1.verdict.ready && !dbMissingButIdle)) {
+          // Task is NOT truly done yet (mid-tool call, background run_command, running subagent/DSH, or waiting approval).
+          // Hand off to the unified background completion watcher so the final notification fires only when truly finished!
+          const waitForPostInterimReply = Boolean(
+            (st1.latest?.pendingBackgroundTasks?.length || 0) > 0
+            || st1.runningChildCount > 0
+            || st1.runningDshCount > 0
+            || st1.latest?.awaitingPlanner,
+          );
+          const baselineReplyIdx = waitForPostInterimReply
+            ? (Number.isFinite(Number(st1.latest?.replyStepIdx)) ? Number(st1.latest.replyStepIdx) : -1)
+            : (lastNotifiedStepIdxByConv.has(cid) ? lastNotifiedStepIdxByConv.get(cid) : -1);
+          watchBackgroundConversation(cid, {
+            baselineReplyIdx,
+            baselineMaxStepIdx: Number.isFinite(Number(st1.latest?.maxStepIdx)) ? Number(st1.latest.maxStepIdx) : baselineReplyIdx,
+            seenRunning: true,
+            fallbackTitle: payload.convTitle || '',
+            fallbackExcerpt: payload.replyExcerpt || '',
+            source: 'desktop-handoff',
+          });
+          return;
+        }
+
+        // Additional 1.2s settle re-check (combined with desktop 2.2s debounce = ~3.4s sustained clean idle)
+        await new Promise(r => setTimeout(r, 1200));
+        if (bgWatchedConvs.has(cid)) return;
+        const st2 = await evaluateConversationState(cid, { checkDesktopApproval: true });
+        if (st2.verdict.isCancelled) return;
+        const st2DbMissingIdle = !st2.latest && !st2.verdict.busy;
+        const stepMoved = Boolean(st1.latest && st2.latest && st2.latest.maxStepIdx !== st1.latest.maxStepIdx);
+        if (st2.verdict.busy || stepMoved || (!st2.verdict.ready && !st2DbMissingIdle)) {
+          const waitForPostInterimReply = Boolean(
+            (st2.latest?.pendingBackgroundTasks?.length || 0) > 0
+            || st2.runningChildCount > 0
+            || st2.runningDshCount > 0
+            || st2.latest?.awaitingPlanner,
+          );
+          const baselineReplyIdx = waitForPostInterimReply
+            ? (Number.isFinite(Number(st2.latest?.replyStepIdx)) ? Number(st2.latest.replyStepIdx) : -1)
+            : (lastNotifiedStepIdxByConv.has(cid) ? lastNotifiedStepIdxByConv.get(cid) : -1);
+          watchBackgroundConversation(cid, {
+            baselineReplyIdx,
+            baselineMaxStepIdx: Number.isFinite(Number(st2.latest?.maxStepIdx)) ? Number(st2.latest.maxStepIdx) : baselineReplyIdx,
+            seenRunning: true,
+            fallbackTitle: payload.convTitle || '',
+            fallbackExcerpt: payload.replyExcerpt || '',
+            source: 'desktop-handoff',
+          });
+          return;
+        }
+
+        await emitVerifiedTurnFinished(cid, {
+          official: st2.official || st1.official,
+          latest: st2.latest || st1.latest,
+          baselineReplyIdx: lastNotifiedStepIdxByConv.has(cid) ? lastNotifiedStepIdxByConv.get(cid) : -1,
+          fallbackTitle: payload.convTitle || '',
+          fallbackExcerpt: payload.replyExcerpt || '',
+          source: 'desktop',
+        });
+      } finally {
+        desktopVerifyPending.delete(cid);
+      }
+    })().catch(() => { desktopVerifyPending.delete(cid); });
     return { ok: true, silent: true };
   }
   if (action === 'imNotifyApprovalPending') {

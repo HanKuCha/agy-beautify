@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.2.0-10b981?style=flat-square" alt="Version 2.2.0" />
+    <img src="https://img.shields.io/badge/Version-2.2.1-10b981?style=flat-square" alt="Version 2.2.1" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,22 @@
 
 ---
 
-**AGY Beautify v2.2.0** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **14 modules** with zero CSS/event residue.
+**AGY Beautify v2.2.1** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **14 modules** with zero CSS/event residue.
+
+## What's New in v2.2.1 (Interactive Cards + Verified Completion Gate)
+
+- **📱 Interactive Project & Conversation Cards (Feishu & WeCom)**:
+  - Send **`项目`** (or `/projects` / `/p`) to browse workspace projects via **clickable interactive cards** (disambiguating shared folder basenames like `gemini/pipe` vs `Desktop/pipe`), expand project conversations, or click **「✨ New Conversation in Project」** to silently spin up a background session bound to that exact `projectId`;
+  - Send **`对话`** (`/list`) for 1-tap background session pinning, plus 1-tap `Approve` / `Screenshot` / `Switch Project` / `Status` buttons on Feishu cards (while keeping full Markdown on WeCom long messages to avoid truncation);
+  - **Zero-config numeric fallback**: Reply `1`–`9` within 3 minutes of any project/conversation card to select without needing `card.action.trigger` enabled.
+- **✅ Fixed Premature Bot Completion Notifications**:
+  - Introduces `evaluateTurnCompletion()` combining official `runState`, SQLite step stream, active background tasks (`<convId>/task-<idx>`, ignoring `IsDaemon: true` servers & future timers), mid-turn tool calls (`step_type=15`), running built-in child subagents (`ListConversations(parentConversationId)`), and external DSH subagents;
+  - Adds **2-consecutive-idle debounce + 250ms WAL settle check**, automatic desktop-to-background handoff when a turn isn't truly idle yet, and silent cancellation filtering (`status=7`).
+- **🛡️ Reliability & Safety Hardening**:
+  - Eliminates a top-level `injector.mjs` TDZ crash (`api.readConversationId()` before `api` initialization);
+  - Hardens approval-button detection against prose/plugin UI false positives and conversation-switch alerts;
+  - Guards `/cancel`, `/approve`, and `/compact` against affecting the wrong desktop session when mobile is silently pinned elsewhere;
+  - Expands native Node unit tests to **35 passing tests** (`node --test`).
 
 ## What's New in v2.2.0 (vs v2.1.0)
 
@@ -141,7 +156,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### Option 2: Release ZIP
 
-1. Download **`agy-beautify-v2.1.0.zip`** from **Releases**.
+1. Download **`agy-beautify-v2.2.1.zip`** from **Releases**.
 2. Extract into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 

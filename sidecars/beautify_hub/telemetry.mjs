@@ -389,18 +389,28 @@ export function extractSkillName(pathStr) {
   return fallback ? fallback[1] : '';
 }
 
-function parseWorkspaceLabel(workspaceUrisRaw) {
-  if (!workspaceUrisRaw || typeof workspaceUrisRaw !== 'string') return '全局对话';
+function parseWorkspaceInfo(workspaceUrisRaw) {
+  if (!workspaceUrisRaw || typeof workspaceUrisRaw !== 'string') {
+    return { label: '全局对话', parentLabel: '全局对话', pathHint: '' };
+  }
   try {
     const arr = JSON.parse(workspaceUrisRaw);
     const first = Array.isArray(arr) ? String(arr[0] || '') : '';
-    if (!first) return '全局对话';
-    const clean = decodeURIComponent(first.replace(/^file:\/\/(?:localhost)?/i, '')).replace(/[\\/]+$/, '');
+    if (!first) return { label: '全局对话', parentLabel: '全局对话', pathHint: '' };
+    const clean = decodeURIComponent(first.replace(/^file:\/\/(?:localhost)?/i, ''))
+      .replace(/^\/([a-zA-Z]:)/, '$1')
+      .replace(/[\\/]+$/, '');
     const parts = clean.split(/[\\/]+/).filter(Boolean);
-    return parts[parts.length - 1] || '全局对话';
+    const label = parts[parts.length - 1] || '全局对话';
+    const parentLabel = parts.length >= 2 ? `${parts[parts.length - 2]}/${label}` : label;
+    return { label, parentLabel, pathHint: clean.replace(/\\/g, '/') };
   } catch {
-    return '全局对话';
+    return { label: '全局对话', parentLabel: '全局对话', pathHint: '' };
   }
+}
+
+function parseWorkspaceLabel(workspaceUrisRaw) {
+  return parseWorkspaceInfo(workspaceUrisRaw).label;
 }
 
 export function getConversationDirs(dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
@@ -527,11 +537,11 @@ export function classifyToolCategory(tc) {
 }
 
 export function extractThoughtFromStepPayload(payloadBuf) {
-  if (!payloadBuf) return { thought: '', reply: '' };
+  if (!payloadBuf) return { thought: '', reply: '', toolCallCount: 0 };
   try {
     const top = parsePbMap(Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf));
     const f20raw = top.get(20)?.[0];
-    if (!Buffer.isBuffer(f20raw)) return { thought: '', reply: '' };
+    if (!Buffer.isBuffer(f20raw)) return { thought: '', reply: '', toolCallCount: 0 };
     const f20 = parsePbMap(f20raw);
     const readStr = fn => {
       const b = f20.get(fn)?.[0];
@@ -540,11 +550,57 @@ export function extractThoughtFromStepPayload(payloadBuf) {
       return txt;
     };
     const thought = readStr(3);
-    const reply = readStr(1) || readStr(2);
-    return { thought, reply };
+    const reply = readStr(8) || readStr(1) || readStr(2);
+    const toolCallCount = Array.isArray(f20.get(7)) ? f20.get(7).length : 0;
+    return { thought, reply, toolCallCount };
   } catch {
-    return { thought: '', reply: '' };
+    return { thought: '', reply: '', toolCallCount: 0 };
   }
+}
+
+export function evaluateTurnCompletion({
+  officialRunState = '',
+  latest = null,
+  runningChildCount = 0,
+  runningDshCount = 0,
+  waitingApproval = false,
+} = {}) {
+  const runState = String(officialRunState || '').trim();
+  const pendingBgCount = Array.isArray(latest?.pendingBackgroundTasks) ? latest.pendingBackgroundTasks.length : 0;
+  if (waitingApproval) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'waiting-approval', isCancelled: false, isFinalReply: false };
+  }
+  if (runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'ls-running', isCancelled: false, isFinalReply: false };
+  }
+  if (latest?.hasRunning) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'step-running', isCancelled: false, isFinalReply: false };
+  }
+  if (pendingBgCount > 0) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'pending-bg-tasks', isCancelled: false, isFinalReply: false };
+  }
+  if (Number(runningChildCount) > 0) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'running-subagents', isCancelled: false, isFinalReply: false };
+  }
+  if (Number(runningDshCount) > 0) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'running-dsh', isCancelled: false, isFinalReply: false };
+  }
+  if (runState && runState !== 'RUN_STATE_IDLE') {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: `ls-state:${runState}`, isCancelled: false, isFinalReply: false };
+  }
+  const isCancelled = latest?.lastStepStatus === 7;
+  if (latest?.awaitingPlanner && latest.lastStepStatus !== 6 && latest.lastStepStatus !== 7) {
+    return { ready: false, busy: true, idleWithoutFinalReply: false, reason: 'awaiting-planner', isCancelled: false, isFinalReply: false };
+  }
+  const isFinalReply = Boolean(latest?.isFinalReply);
+  return {
+    ready: isFinalReply,
+    busy: false,
+    idleWithoutFinalReply: !isFinalReply,
+    reason: isCancelled ? 'cancelled' : (isFinalReply ? 'final-reply' : 'idle-no-final-reply'),
+    isCancelled,
+    isFinalReply,
+  };
 }
 
 export function formatToolStepLabel(tc) {
@@ -667,12 +723,22 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
       let db;
       try {
         db = new DatabaseSync(sumPath, { readOnly: true });
-        for (const row of db.prepare('SELECT conversation_id, title, preview, step_count, workspace_uris FROM conversation_summaries').all()) {
+        let rows;
+        try {
+          rows = db.prepare('SELECT conversation_id, title, preview, step_count, workspace_uris, project_id FROM conversation_summaries').all();
+        } catch {
+          rows = db.prepare('SELECT conversation_id, title, preview, step_count, workspace_uris FROM conversation_summaries').all();
+        }
+        for (const row of rows) {
           if (!row?.conversation_id) continue;
           const id = String(row.conversation_id);
+          const wsInfo = parseWorkspaceInfo(row.workspace_uris);
           meta.set(id, {
             title: String(row.title || row.preview || '').trim(),
-            workspace: parseWorkspaceLabel(row.workspace_uris),
+            workspace: wsInfo.label,
+            workspaceParentLabel: wsInfo.parentLabel,
+            workspacePath: wsInfo.pathHint,
+            projectId: String(row.project_id || '').trim(),
             stepCount: Number(row.step_count) || 0,
           });
         }
@@ -712,6 +778,9 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
             id,
             title: meta?.title || '',
             workspace: meta?.workspace || '全局对话',
+            workspaceParentLabel: meta?.workspaceParentLabel || meta?.workspace || '全局对话',
+            workspacePath: meta?.workspacePath || '',
+            projectId: meta?.projectId || '',
             stepCount: meta?.stepCount || 0,
             updatedAtMs,
           });
@@ -1583,25 +1652,117 @@ export function createTelemetryEngine({ conversationDirs = getConversationDirs()
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
       const agg = db.prepare('SELECT COUNT(*) AS total, MAX(idx) AS maxIdx FROM steps').get() || {};
-      const runningRow = db.prepare('SELECT idx FROM steps WHERE status IN (1, 2) ORDER BY idx DESC LIMIT 1').get();
+      const runningRow = db.prepare('SELECT idx FROM steps WHERE status IN (1, 2, 4) ORDER BY idx DESC LIMIT 1').get();
+      const recentDesc = db.prepare(
+        'SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx DESC LIMIT 120',
+      ).all();
+      const recentAsc = [...recentDesc].reverse();
+
+      const escapedCid = cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const taskIdRe = new RegExp(`${escapedCid}/task-\\d+`, 'g');
+      const activeBgTasks = new Map();
+      const nowMs = Date.now();
+
+      for (const row of recentAsc) {
+        const s = row.step_payload ? Buffer.from(row.step_payload).toString('utf8') : '';
+        if (row.step_type === 132) {
+          const selfTaskId = `${cid}/task-${row.idx}`;
+          const selfTaskRe = new RegExp(`${escapedCid}/task-${row.idx}(?!\\d)`);
+          const isDaemonOrTimer = /"IsDaemon"\s*:\s*true/i.test(s)
+            || /"CronExpression"\s*:/i.test(s)
+            || /"DurationSeconds"\s*:/i.test(s);
+          if (row.status !== 6 && row.status !== 7 && !isDaemonOrTimer && selfTaskRe.test(s)) {
+            const ts = readStepTimestamps(row.metadata);
+            activeBgTasks.set(selfTaskId, ts.endMs || ts.startMs || 0);
+          }
+          if (/manage_task/i.test(s) && /"Action"\s*:\s*"kill"/i.test(s)) {
+            const killed = s.match(taskIdRe) || [];
+            for (const tid of killed) activeBgTasks.delete(tid);
+          }
+        } else if (row.step_type === 101) {
+          if (/background tasks have been stopped due to server restart/i.test(s)) {
+            activeBgTasks.clear();
+          }
+          const matched = s.match(taskIdRe) || [];
+          if (matched.length) {
+            const isProgressOnlyPing = /still running/i.test(s)
+              && !/finished|exited|stopped|failed|cancelled|canceled|terminated/i.test(s);
+            if (!isProgressOnlyPing) {
+              for (const tid of matched) activeBgTasks.delete(tid);
+            }
+          }
+        }
+      }
+
+      const pendingBackgroundTasks = [];
+      for (const [tid, atMs] of activeBgTasks.entries()) {
+        if (atMs > 0 && nowMs - atMs > 25 * 60_000) continue;
+        pendingBackgroundTasks.push(tid);
+      }
+
+      const lastRow = recentDesc[0] || null;
+      const lastStepType = lastRow ? Number(lastRow.step_type) : 0;
+      const lastStepStatus = lastRow ? Number(lastRow.status) : 0;
+      const lastStepParsed = (lastRow && lastRow.step_type === 15)
+        ? extractThoughtFromStepPayload(lastRow.step_payload)
+        : { thought: '', reply: '', toolCallCount: 0 };
+      const lastStepToolCalls = lastStepParsed.toolCallCount || 0;
+
       const replyRows = db.prepare(
-        'SELECT idx, status, step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 12',
+        'SELECT idx, status, step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 16',
       ).all();
       let replyStepIdx = -1;
       let replyText = '';
+      let replyToolCalls = 0;
       for (const row of replyRows) {
+        if (row.status === 1 || row.status === 2 || row.status === 4) continue;
         const parsed = extractThoughtFromStepPayload(row.step_payload);
         if (parsed.reply) {
-          replyStepIdx = Number(row.idx);
-          replyText = parsed.reply.replace(/\r\n/g, '\n').trim();
-          break;
+          if (parsed.toolCallCount === 0) {
+            replyStepIdx = Number(row.idx);
+            replyText = parsed.reply.replace(/\r\n/g, '\n').trim();
+            replyToolCalls = 0;
+            break;
+          }
+          if (replyStepIdx < 0) {
+            replyStepIdx = Number(row.idx);
+            replyText = parsed.reply.replace(/\r\n/g, '\n').trim();
+            replyToolCalls = parsed.toolCallCount;
+          }
         }
       }
+
+      const maxStepIdx = Number.isFinite(Number(agg.maxIdx)) ? Number(agg.maxIdx) : -1;
+      const hasRunning = Boolean(runningRow);
+      const awaitingPlanner = Boolean(
+        lastStepType === 14
+        || lastStepType === 101
+        || lastStepType === 132
+        || lastStepType === 23
+        || (lastStepType === 15 && lastStepToolCalls > 0),
+      );
+      const isFinalReply = Boolean(
+        !hasRunning
+        && pendingBackgroundTasks.length === 0
+        && lastStepType === 15
+        && (lastStepStatus === 3 || lastStepStatus === 5)
+        && lastStepToolCalls === 0
+        && replyToolCalls === 0
+        && replyStepIdx === maxStepIdx
+        && Boolean(replyText),
+      );
+
       return {
         conversationId: cid,
         totalSteps: Number(agg.total) || 0,
-        maxStepIdx: Number.isFinite(Number(agg.maxIdx)) ? Number(agg.maxIdx) : -1,
-        hasRunning: Boolean(runningRow),
+        maxStepIdx,
+        hasRunning,
+        lastStepType,
+        lastStepStatus,
+        lastStepToolCalls,
+        pendingBackgroundTasks,
+        awaitingPlanner,
+        isFinalReply,
         replyStepIdx,
         replyText,
       };

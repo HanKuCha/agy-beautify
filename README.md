@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.2.0-10b981?style=flat-square" alt="Version 2.2.0" />
+    <img src="https://img.shields.io/badge/Version-2.2.1-10b981?style=flat-square" alt="Version 2.2.1" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,22 @@
 
 ---
 
-**AGY Beautify v2.2.0** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+**AGY Beautify v2.2.1** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+
+## v2.2.1 修复与升级（交互卡片 + 防抢跑精准推送）
+
+- **📱 飞书 / 企微交互式项目与对话切换卡片（告别纯手打 `/use`）**：
+  - 手机发送 **`项目`**（或 `/projects` / `/p`）即可弹出**可点击的项目列表卡片**（自动区分同名工作区如 `gemini/pipe` 与 `Desktop/pipe`），点选项目即可展开该项目下最近对话，一键 **「✨ 在此项目新建对话」**（后台静默创建到对应 `projectId`，不切桌面窗口）；
+  - 发送 **`对话`**（`/list`）可点选具体对话立即后台静默锁定；完成推送、状态、审批卡片也同步附带快捷操作按钮（如 `✅ 远程放行`、`📸 查看桌面`、`📂 切换项目`、`💬 切换对话`）；
+  - **零配置数字直选兜底**：即使飞书后台尚未开通 `card.action.trigger` 卡片回调，看到项目/对话列表后 **3 分钟内直接回复数字 `1`–`9`** 同样立即切换，企微长文本卡片自动回退完整 Markdown 避免截断。
+- **✅ 修复 Bot 在任务未真正完成时“抢跑推送”的问题**：
+  - 新增 `evaluateTurnCompletion()` 全链路完成门控：统一校验官方 `runState`、SQLite 步骤流与工具状态；若仍存在未完成的后台命令（`<convId>/task-<idx>`，排除守护服务 `IsDaemon` 与定时提醒）、执行中工具步、中途带工具调用的 `step_type=15` 中间汇报、运行中的内置子代理（`ListConversations(parentConversationId)`）或外部 DSH 子代理，一律阻止抢跑；
+  - 新增 **连续 2 次空闲确认 + 250ms WAL 落盘防抖** 与桌面端 `imNotifyTurnFinished` **1.2s 复检移交后台监听** 机制，真正等最后一步规划器总结落盘才推回完整结果（若任务被取消 `status=7` 则静默丢弃）。
+- **🛡️ 稳定性与安全边界全面加固**：
+  - 修复 `injector.mjs` 页面初始化变量暂存死区（TDZ）防止插件偶发掉线；
+  - 收紧桌面端待审批按钮识别（排除插件自身 UI/正文代码块，要求位于授权对话框或含配对的拒绝/取消按钮）并按会话作用域隔离，切换对话不再误报旧审批弹窗；
+  - 当手机端在后台锁定另一对话时，禁止 `/cancel`、`/approve`、`/compact` 误触发到桌面前台正在使用的其他对话；
+  - 飞书/企微长连接收消息回调补齐 `try/catch` 防护与并发监听重入锁，并将单测扩展至 **35 项零依赖原生测试**。
 
 ## v2.2.0 重磅更新（对比 v2.1.0）
 
@@ -283,7 +298,7 @@ git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins
 
 ### 方式二：下载 Release 压缩包手动安装
 
-1. 前往本仓库 **Releases** 页面下载最新安装包 **`agy-beautify-v2.1.0.zip`**。
+1. 前往本仓库 **Releases** 页面下载最新安装包 **`agy-beautify-v2.2.1.zip`**。
 2. 解压到 Antigravity 插件目录，确保清单路径正确：
    - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
    - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`
@@ -330,9 +345,11 @@ agy-beautify/
 │   ├── server.mjs                   # 侧边栏服务、安全模式、一键卸载与 CDP 桥接
 │   ├── injector.mjs                 # 页面实时注入引擎（13 模块 DIY/向导/液态玻璃/字体/DSH 抽屉/调用明细/思维链/防重压缩/汉化/右键）
 │   ├── ext_subagent.mjs             # 外部 DeepSeek Harness CLI 子代理调度、热会话缓存、140s 安全早退、自动收口与协同分工监控引擎
+│   ├── im_bridge.mjs                # 飞书 & 企业微信长连接、扫码绑定、交互卡片与后台静默遥控桥接
+│   ├── qr_svg.mjs                   # 纯原生零依赖 ISO 二维码 SVG 生成器
 │   ├── loopback_fetch.mjs           # 回环直连代理免疫层（绕过 HTTP_PROXY 与 Undici BAD_PORTS）
 │   ├── conflict_detector.mjs        # 双层插件冲突检测与官方客户端版本/DOM 锚点健康自检
-│   ├── telemetry.mjs                # 本地只读 SQLite 解析（Token/美元/纯解码速度/TTFT/主-子归因/思维链/热力图）
+│   ├── telemetry.mjs                # 本地只读 SQLite 解析（Token/美元/纯解码速度/TTFT/任务完成门控/工作区与思维链）
 │   ├── settings.mjs                 # 模块开关持久化、6 套预设方案、字体包与壁纸管理
 │   ├── i18n_dict.mjs                # 简体中文界面词典
 │   ├── office_preview.mjs           # 零依赖 Office 文档实时解析引擎（Word/Excel/PPT/CSV）
@@ -340,8 +357,8 @@ agy-beautify/
 │   ├── updater.mjs                  # GitHub Release 检测、SHA-256 校验、纯 Node ZIP 兜底与原子热更新引擎
 │   ├── proxy_bridge.mjs             # 三端免 TUN 与 CLI 代理桥接（零 VBS/云对话直通/CDP 修复/备份还原）
 │   ├── setup_notun.mjs              # 独立脚本：未打开 Antigravity 前一键生成桌面免 TUN 入口
-│   ├── ui_html.mjs & ui_script.mjs  # 侧边栏控制台界面（外观/子代理/模块冲突/用量仪表/代理功能/右键定位）
-│   └── beautify.test.mjs            # Node 原生单元测试（29 项全覆盖）
+│   ├── ui_html.mjs & ui_script.mjs  # 侧边栏控制台界面（外观/子代理/远程/模块冲突/用量仪表/代理功能/右键定位）
+│   └── beautify.test.mjs            # Node 原生单元测试（35 项全覆盖）
 └── docs/screenshots/                # README 预览截图
 ```
 
