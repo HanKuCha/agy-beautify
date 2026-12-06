@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,26 +15,39 @@ import {
   buildProviderProxyEnv,
   buildSubagentPrompt,
   buildTaskMonitorSnapshot,
+  buildUnifiedModelCatalog,
   capPermissionMode,
+  claimDraftOverrideForConversation,
   computeCacheHitPct,
   computePromptTokens,
   computeTimeoutPlan,
   createExtSubagentManager,
   DEFAULT_EXT_SUBAGENT_STATE,
+  getConversationToggleState,
   isExtSubagentEffective,
   isRiskOrRateLimitError,
   makeStickySessionKey,
   MCP_SAFE_SYNC_WAIT_MS,
+  mutateExtSubagentState,
   parseDesktopModelCatalog,
   parseDshJsonLine,
   pickDefaultModelTarget,
   readExtSubagentState,
+  readNativeDshOfficialModels,
   redactSecrets,
   resolveEffectiveModelTarget,
   sanitizeDshModel,
   setConversationOverride,
+  setDraftOverride,
   updateExtSubagentState,
 } from './ext_subagent.mjs';
+import {
+  buildCodexSpawnSpec,
+  executeWorkspaceTool,
+  normalizeOpenAiBaseUrl,
+  parseCodexJsonLine,
+  resolveBackendForProvider,
+} from './ext_providers.mjs';
 import { processExtSubagentHook } from '../../hooks/ext_subagent_hook.mjs';
 import { handleMcpJsonRpc } from '../../mcp/dsh_mcp_server.mjs';
 import { translateUiText } from './i18n_dict.mjs';
@@ -109,6 +124,7 @@ import {
   resolveEffectiveFontKey,
   resolveWallpaperDataUri,
   sanitizeCustomFontFamily,
+  sanitizeSettings,
   saveCustomWallpaper,
 } from './settings.mjs';
 import {
@@ -2012,9 +2028,9 @@ test('External CLI Subagent (DeepSeek Harness): state gating, permission ceiling
     assert.equal(capPermissionMode('danger-full-access', 'workspace-write'), 'workspace-write');
     assert.equal(capPermissionMode('', 'workspace-write'), 'workspace-write');
 
-    // 3. Overlay YAML generation (LF-only, model injection guard)
+    // 3. Overlay YAML generation (LF-only, model injection guard, native deepseek-flash default)
     assert.equal(sanitizeDshModel('deepseek-reasoner'), 'deepseek-reasoner');
-    assert.equal(sanitizeDshModel('bad\nmodel: hacked'), 'deepseek-chat');
+    assert.equal(sanitizeDshModel('bad\nmodel: hacked'), 'deepseek-flash');
     const ymlAcc = buildDshOverlayYaml({ authMode: 'auto', model: 'deepseek-reasoner', hasAccountHint: true, platform: 'win32' });
     assert.equal(ymlAcc.includes('\r'), false);
     assert.ok(ymlAcc.includes('provider: deepseek-account'));
@@ -2625,7 +2641,7 @@ test('External CLI Subagent v4: proactive 4-scenario trigger hook, lazy call_mcp
     assert.equal(monB.timeline.length, 2); // Enriched DSH job replaced raw SQLite dsh_run duplicate + 1 main read
     assert.match(monB.timeline.find(x => x.actor === 'main->dsh')?.internalToolsSummary || '', /read_file×2/);
 
-    // 5. Sidecar UI renders attribution card cleanly (local-only A/B comparator excluded from public build)
+    // 5. Sidecar UI renders attribution card cleanly (without local-only A/B comparator)
     const html = createSidebarHtml();
     assert.ok(html.includes('id="dshAttrCard"'));
     assert.ok(!html.includes('id="dshAbCard"'));
@@ -2696,7 +2712,7 @@ test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout
   }
 });
 
-test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-out, permission-aware coding guard, anti-false-positive verification & A/B badge counts', () => {
+test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-out, permission-aware coding guard & anti-false-positive verification', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dsh-v43-'));
   try {
     // 1. Safe sync-wait cap stays strictly below Antigravity host 180s MCP timeout
@@ -3041,6 +3057,7 @@ test('Module #14 IM Remote Bridge: pbbp2 protobuf codec, fragment assembly, Feis
   }
 });
 
+
 test('Simplified DSH Subagent UI & Module #14 Remote Tab: clean 3-step controls, 3 recipes, folded advanced drawer & valid script', () => {
   const html = createSidebarHtml();
   // 7th Remote tab & QR onboarding controls
@@ -3253,6 +3270,7 @@ test('Module #14 QR Code Onboarding: zero-dep ISO QR SVG generator, Feishu Devic
     rmSync(root, { recursive: true, force: true });
   }
 });
+
 
 test('IM remote bridge: awaitPromise CDP fix, silent background pinning (/list /use /new /open), pin-filtered push & DB reply reader', async () => {
   // 1. Regression guard: async CDP page calls MUST pass awaitPromise: true so Promises do not serialize to {}
@@ -3499,6 +3517,7 @@ test('IM remote bridge: awaitPromise CDP fix, silent background pinning (/list /
     rmSync(root, { recursive: true, force: true });
   }
 });
+
 test('IM completion gate blocks premature notifications across background tasks, mid-turn tools, subagents and desktop switches', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const root = mkdtempSync(join(tmpdir(), 'agy-im-done-gate-'));
@@ -3817,6 +3836,515 @@ test('IM interactive project/conversation cards: Feishu/WeCom card builders, but
 
     mgr.stopAll();
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issue #12 regression: DeepSeek native official models (deepseek-flash/deepseek-v4-pro) + strict session toggle & draft override isolation', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-issue12-'));
+  const statePath = join(root, 'ext-subagent-state.json');
+  const fakeDshHome = join(root, 'dsh-home');
+  mkdirSync(fakeDshHome, { recursive: true });
+
+  try {
+    // 1. Official model catalog includes deepseek-flash & deepseek-v4-pro BEFORE legacy aliases for both account & API key
+    const cat = parseDesktopModelCatalog(fakeDshHome);
+    const accModels = cat.models.filter(m => m.provider === 'deepseek-account').map(m => m.id);
+    const apiModels = cat.models.filter(m => m.provider === 'deepseek-official').map(m => m.id);
+    assert.ok(accModels.includes('deepseek-flash'), 'deepseek-account must include deepseek-flash');
+    assert.ok(accModels.includes('deepseek-v4-pro'), 'deepseek-account must include deepseek-v4-pro');
+    assert.ok(apiModels.includes('deepseek-flash'), 'deepseek-official must include deepseek-flash');
+    assert.ok(apiModels.includes('deepseek-v4-pro'), 'deepseek-official must include deepseek-v4-pro');
+    assert.ok(accModels.indexOf('deepseek-flash') < accModels.indexOf('deepseek-chat'), 'deepseek-flash must rank ahead of legacy deepseek-chat');
+    assert.ok(apiModels.indexOf('deepseek-flash') < apiModels.indexOf('deepseek-chat'), 'API deepseek-flash must rank ahead of legacy deepseek-chat');
+
+    // Official default target falls back to deepseek-flash when no free desktop models exist
+    const defOfficial = pickDefaultModelTarget({ dshAuthMode: 'deepseek-official', dshModel: '' }, cat);
+    assert.equal(defOfficial.provider, 'deepseek-official');
+    assert.equal(defOfficial.model, 'deepseek-flash');
+    const ymlDef = buildDshOverlayYaml({ authMode: 'deepseek-official', model: '' });
+    assert.ok(ymlDef.includes('model: deepseek-flash'));
+
+    // Real ASAR parser tolerates missing path cleanly and extracts DEFAULT_MODELS when valid ASAR is present
+    assert.deepEqual(readNativeDshOfficialModels(join(root, 'nonexistent.asar')), []);
+    const fakeIndexJs = Buffer.from('const DEFAULT_MODELS = [{ id: "deepseek-flash", name: "DeepSeek-V4.1-Flash" }, { id: "deepseek-v5-next", name: "DeepSeek-V5-Next" }];\n', 'utf8');
+    const headerObj = { files: { dsh: { files: { node_modules: { files: { '@deepseek-ai': { files: { 'dsh-llm-deepseek': { files: { lib: { files: { 'index.js': { size: fakeIndexJs.length, offset: '0' } } } } } } } } } } } } };
+    const headerJson = Buffer.from(JSON.stringify(headerObj), 'utf8');
+    const pad = (4 - (headerJson.length % 4)) % 4;
+    const headerSize = 8 + headerJson.length + pad;
+    const hdr = Buffer.alloc(16);
+    hdr.writeUInt32LE(4, 0);
+    hdr.writeUInt32LE(headerSize, 4);
+    hdr.writeUInt32LE(headerSize - 4, 8);
+    hdr.writeUInt32LE(headerJson.length, 12);
+    const asarPath = join(root, 'app.asar');
+    writeFileSync(asarPath, Buffer.concat([hdr, headerJson, Buffer.alloc(pad), fakeIndexJs]));
+    const extracted = readNativeDshOfficialModels(asarPath);
+    assert.deepEqual(extracted.map(m => m.id), ['deepseek-flash', 'deepseek-v5-next']);
+    const catWithAsar = parseDesktopModelCatalog(fakeDshHome, { appAsarPath: asarPath });
+    assert.ok(catWithAsar.models.some(m => m.provider === 'deepseek-official' && m.id === 'deepseek-v5-next'));
+
+    // 2. Strict session toggle isolation: draft override does NOT pollute globalEnabled or previous conversations
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: false }, statePath);
+    setConversationOverride('conv-old', 'on', statePath);
+    assert.equal(getConversationToggleState(readExtSubagentState(statePath), 'conv-old', { strictConversation: true }).effective, true);
+
+    // Opening a brand-new draft (empty convId with strictConversation=true) MUST NOT inherit conv-old's ON state!
+    const draftBefore = getConversationToggleState(readExtSubagentState(statePath), '', { strictConversation: true });
+    assert.equal(draftBefore.isDraft, true);
+    assert.equal(draftBefore.conversationId, '');
+    assert.equal(draftBefore.effective, false);
+
+    // User toggles DSH ON inside the new draft -> only sets pendingDraftOverride, globalEnabled remains false!
+    setDraftOverride('on', statePath);
+    const stDraftOn = readExtSubagentState(statePath);
+    assert.equal(stDraftOn.globalEnabled, false);
+    assert.equal(getConversationToggleState(stDraftOn, '', { strictConversation: true }).effective, true);
+
+    // First message sent in brand-new conv-new -> Hook atomically claims pendingDraftOverride into sessionOverrides['conv-new']!
+    const hookRes = processExtSubagentHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-new',
+      cwd: root,
+    }, { statePath, dshHome: fakeDshHome });
+    assert.ok(Array.isArray(hookRes.injectSteps) && hookRes.injectSteps.length === 1, 'New conv must inherit user draft ON toggle on first turn');
+    const stAfterClaim = readExtSubagentState(statePath);
+    assert.equal(stAfterClaim.sessionOverrides['conv-new'], true);
+    assert.equal(stAfterClaim.pendingDraftOverride, null);
+    // Hook MUST NOT clobber existing foreground activeConversationId ('conv-old')!
+    assert.equal(stAfterClaim.activeConversationId, 'conv-old');
+
+    // A background conversation running PreInvocation must NOT overwrite foreground activeConversationId or user overrides
+    setConversationOverride('conv-new', 'off', statePath);
+    const bgHookRes = processExtSubagentHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-bg-cron',
+      cwd: root,
+    }, { statePath, dshHome: fakeDshHome });
+    assert.deepEqual(bgHookRes, {});
+    const stAfterBg = readExtSubagentState(statePath);
+    assert.equal(stAfterBg.activeConversationId, 'conv-new', 'Background hook must never overwrite foreground activeConversationId');
+    assert.equal(stAfterBg.sessionOverrides['conv-old'], true);
+    assert.equal(stAfterBg.sessionOverrides['conv-new'], false);
+
+    // Locked functional mutator preserves sibling overrides safely
+    mutateExtSubagentState(cur => ({
+      ...cur,
+      conversations: { ...cur.conversations, 'conv-lock': { cwd: root, lastSeenAt: Date.now() } },
+    }), statePath);
+    assert.equal(readExtSubagentState(statePath).sessionOverrides['conv-old'], true);
+    assert.equal(readExtSubagentState(statePath).sessionOverrides['conv-new'], false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('IM remote full-conversation screenshot (/shot full) & sidecar --as-user delivery', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-im-shotfull-'));
+  try {
+    // 1. Verify server.mjs uses official sidecar `--as-user` (without conflicting `--title`) so Feishu messages render as visible user bubbles
+    const serverSrc = readFileSync(join(import.meta.dirname, 'server.mjs'), 'utf8');
+    assert.match(serverSrc, /runAgentApi\(\['send-message',\s*'--as-user',\s*cid,\s*cleanText\]\)/);
+
+    // 2. Verify /shot vs /shot full / 长截图 & card action shot_full pass mode='viewport' vs mode='full'
+    const shotCalls = [];
+    const mgr = createImBridgeManager({
+      configDir: root,
+      getSettings: () => ({ imBridgeEnabled: true, imFeishuEnabled: true }),
+      getRemoteRuntime: () => ({
+        captureScreenshot: async (opts = {}) => {
+          shotCalls.push(opts);
+          return {
+            ok: true,
+            buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+            mode: opts.mode || 'viewport',
+            tiles: opts.mode === 'full' ? 4 : 1,
+            truncatedTop: false,
+          };
+        },
+        getActiveConversation: async () => ({ convId: 'conv-shot', title: '截图测试', workspace: 'demo' }),
+      }),
+    });
+    const pair = mgr.generatePairingCode();
+    const replies = [];
+    const send = async text => {
+      await mgr._handleInboundForTest({
+        platform: 'feishu',
+        userId: 'ou_owner_shot',
+        chatId: 'oc_chat_shot',
+        text,
+        reply: async (md, meta = {}) => replies.push({ md, meta }),
+      });
+    };
+    await send(pair.code);
+    replies.length = 0;
+
+    await send('/shot');
+    assert.equal(shotCalls[0]?.mode, 'viewport');
+    assert.ok(replies[0].meta.imageJpeg);
+    assert.ok(replies[0].meta.buttons.some(b => b.value?.act === 'shot_full'), '/shot reply should offer full-conversation button');
+
+    replies.length = 0;
+    await send('长截图');
+    assert.equal(shotCalls[1]?.mode, 'full');
+    assert.match(replies[0].md, /共拼接 4 屏/);
+    assert.ok(replies[0].meta.imageJpeg);
+
+    const cardFullRes = await mgr._handleCardActionForTest({
+      platform: 'feishu',
+      userId: 'ou_owner_shot',
+      chatId: 'oc_chat_shot',
+      actionValue: { act: 'shot_full' },
+    });
+    assert.equal(cardFullRes.toast.type, 'info');
+    assert.match(cardFullRes.toast.content, /长图/);
+
+    mgr.stopAll();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Expanded zh-CN i18n dictionary covers Antigravity 2.37+ panels, case-insensitive chrome & attr-only safety', () => {
+  // Newly added UI chrome
+  assert.equal(translateUiText('Overview'), '概览');
+  assert.equal(translateUiText('Subagents'), '子代理');
+  assert.equal(translateUiText('Background Tasks'), '后台任务');
+  assert.equal(translateUiText('Documents'), '文档');
+  assert.equal(translateUiText('Marketplace'), '插件市场');
+  assert.equal(translateUiText('Hide snow'), '隐藏雪花');
+  assert.equal(translateUiText('Seasonal touches'), '节日氛围装饰');
+  assert.equal(translateUiText('Local Permissions'), '本地权限');
+  assert.equal(translateUiText('Customize Sidebar'), '自定义侧边栏');
+  assert.equal(translateUiText('Agent said'), 'Agent 回复');
+  assert.equal(translateUiText('You said'), '你问');
+
+  // Case-insensitive exact fallback
+  assert.equal(translateUiText('Toggle sidebar'), '切换左侧边栏');
+  assert.equal(translateUiText('Search Conversations'), '搜索对话');
+  assert.equal(translateUiText('New tab'), '新建标签页');
+
+  // Dynamic patterns
+  assert.equal(translateUiText('See 9 more'), '展开其余 9 项');
+  assert.equal(translateUiText('3 active conversations'), '3 个活跃对话');
+  assert.equal(translateUiText('Fold lines 21-24'), '折叠第 21-24 行');
+  assert.equal(translateUiText('5/5 steps. Show plan'), '5/5 步骤 · 查看计划');
+  assert.equal(translateUiText('Select model, current: Gemini 4 Neon Extra High'), '选择模型，当前：Gemini 4 Neon Extra High');
+
+  // Attribute-only patterns translate aria-labels without polluting normal text nodes
+  assert.equal(translateUiText('Close main.js', { isAttr: false }), null);
+  assert.equal(translateUiText('Close main.js', { isAttr: true }), '关闭 main.js');
+  assert.equal(translateUiText('Install Firebase', { isAttr: false }), null);
+  assert.equal(translateUiText('Install Firebase', { isAttr: true }), '安装 Firebase');
+
+  // Verify injector.mjs splits text vs attribute skip selectors so input placeholders are translated
+  const injSrc = readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8');
+  assert.match(injSrc, /const i18nTextSkipSelector =/);
+  assert.match(injSrc, /const i18nAttrSkipSelector =/);
+  assert.ok(!/i18nAttrSkipSelector\s*=[^\n]*\binput\b/.test(injSrc), 'i18nAttrSkipSelector must NOT skip input/textarea placeholders');
+});
+
+test('Scheme A multi-backend: URL safety, Codex CLI spawn/JSONL parser, unified catalog & dynamic hook label', () => {
+  // 1. Base URL safety rules: HTTPS anywhere, HTTP only on loopback/private LAN, no embedded creds
+  assert.equal(normalizeOpenAiBaseUrl('https://api.openai.com/v1/chat/completions'), 'https://api.openai.com/v1');
+  assert.equal(normalizeOpenAiBaseUrl('https://api.deepseek.com/v1/responses/'), 'https://api.deepseek.com/v1');
+  assert.equal(normalizeOpenAiBaseUrl('http://127.0.0.1:11434/v1/'), 'http://127.0.0.1:11434/v1');
+  assert.equal(normalizeOpenAiBaseUrl('http://192.168.1.50:8000/v1'), 'http://192.168.1.50:8000/v1');
+  assert.throws(() => normalizeOpenAiBaseUrl('http://api.example.com/v1'), /HTTPS/);
+  assert.throws(() => normalizeOpenAiBaseUrl('https://user:pass@api.openai.com/v1'), /内嵌凭据/);
+
+  // 2. Backend resolution by provider prefix (legacy chatgpt-siwc degrades safely to deepseek-harness)
+  assert.equal(resolveBackendForProvider('codex-cli'), 'codex-cli');
+  assert.equal(resolveBackendForProvider('chatgpt-siwc'), 'deepseek-harness');
+  assert.equal(resolveBackendForProvider('api-openrouter'), 'openai-api');
+  assert.equal(resolveBackendForProvider('workbuddy-global'), 'deepseek-harness');
+  const sanLegacy = sanitizeSettings({ extSubagentBackend: 'chatgpt-siwc', extSubagentProvider: 'chatgpt-siwc', extSubagentModel: 'gpt-5.4' });
+  assert.equal(sanLegacy.extSubagentBackend, 'deepseek-harness');
+  assert.equal(sanLegacy.extSubagentProvider, '');
+  assert.equal(sanLegacy.extSubagentModel, '');
+
+  // 3. Official Codex CLI spawn spec (fresh & resume) + JSONL parser
+  const fakeCodex = { installed: true, binPath: '/usr/local/bin/codex' };
+  const freshSpec = buildCodexSpawnSpec({
+    detected: fakeCodex,
+    permissionMode: 'workspace-write',
+    model: 'gpt-5.3-codex',
+  });
+  assert.equal(freshSpec.command, '/usr/local/bin/codex');
+  assert.ok(freshSpec.args.includes('-a') && freshSpec.args.includes('never'));
+  assert.ok(freshSpec.args.includes('exec'));
+  assert.ok(freshSpec.args.includes('--json'));
+  assert.ok(freshSpec.args.includes('--sandbox'));
+  assert.ok(freshSpec.args.includes('workspace-write'));
+  assert.ok(freshSpec.args.includes('-m') && freshSpec.args.includes('gpt-5.3-codex'));
+  assert.ok(!freshSpec.args.some(a => a.includes('"')), 'codex args must avoid embedded quotes for Windows cmd.exe safety');
+  assert.equal(freshSpec.args.at(-1), '-');
+
+  const resumeSpec = buildCodexSpawnSpec({
+    detected: fakeCodex,
+    permissionMode: 'read-only',
+    model: 'default',
+    sessionId: '0199a213-81c0-7800-8aa1-bbab2a035a53',
+  });
+  assert.ok(resumeSpec.args.includes('resume'));
+  assert.ok(resumeSpec.args.indexOf('--sandbox') < resumeSpec.args.indexOf('resume'), '--sandbox must precede resume');
+  assert.ok(resumeSpec.args.includes('0199a213-81c0-7800-8aa1-bbab2a035a53'));
+  assert.ok(!resumeSpec.args.includes('-m'), 'default model must omit -m flag');
+
+  const evThread = parseCodexJsonLine('{"type":"thread.started","thread_id":"thr_123"}');
+  assert.equal(evThread?.thread_id, 'thr_123');
+  assert.equal(parseCodexJsonLine('not json'), null);
+
+  // 4. Unified model catalog merges DSH + Codex + OpenAI API (local=free)
+  const baseCat = parseDesktopModelCatalog(join(tmpdir(), 'nonexistent-dsh-' + Date.now()));
+  const unified = buildUnifiedModelCatalog(baseCat, {
+    backend: 'openai-api',
+    apiConnections: [
+      { id: 'ollama', name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', models: [{ id: 'qwen2.5-coder:14b', name: 'Qwen2.5 Coder' }] },
+      { id: 'openrouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', models: [{ id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini' }] },
+    ],
+  }, { codexDetected: { installed: true, configuredModel: 'gpt-5.3-codex' } });
+
+  const ollamaMod = unified.models.find(m => m.key === 'api-ollama::qwen2.5-coder:14b');
+  const orMod = unified.models.find(m => m.key === 'api-openrouter::openai/gpt-4.1-mini');
+  const codexMod = unified.models.find(m => m.key === 'codex-cli::gpt-5.3-codex');
+  assert.ok(ollamaMod && ollamaMod.free === true && ollamaMod.backend === 'openai-api');
+  assert.ok(orMod && orMod.free === false && orMod.backend === 'openai-api');
+  assert.ok(codexMod && codexMod.backend === 'codex-cli');
+
+  // Empty openai-api backend must NOT silently fall back to DeepSeek Harness models
+  const emptyApiDef = pickDefaultModelTarget({ backend: 'openai-api', apiConnections: [] }, baseCat);
+  assert.equal(emptyApiDef.provider, 'openai-api');
+  assert.equal(emptyApiDef.model, '');
+
+  // Codex proxy forwarding in No-TUN mode
+  const codexEnv = buildProviderProxyEnv('codex-cli', { PATH: '/usr/bin' }, 'http://127.0.0.1:7897');
+  assert.equal(codexEnv.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.ok(codexEnv.NO_PROXY.includes('127.0.0.1'));
+
+  // 5. Hook adapts system instruction label to active backend
+  const root = mkdtempSync(join(tmpdir(), 'agy-hook-multi-'));
+  try {
+    const stPath = join(root, 'ext-subagent-state.json');
+    updateExtSubagentState({
+      moduleEnabled: true,
+      globalEnabled: true,
+      backend: 'codex-cli',
+      dshProvider: 'codex-cli',
+      dshModel: 'gpt-5.3-codex',
+    }, stPath);
+    const out = processExtSubagentHook({
+      hookEventName: 'PreInvocation',
+      conversationId: 'conv-codex-1',
+      cwd: root,
+    }, { statePath: stPath, dshHome: join(root, 'empty-dsh') });
+    const msg = out?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(msg, /OpenAI Codex CLI/);
+    assert.match(msg, /codex-cli::gpt-5\.3-codex/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Scheme A multi-backend: OpenAI-compatible Chat Completions agent loop, workspace sandbox & secret redaction', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-openai-loop-'));
+  const workDir = join(root, 'workspace');
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(workDir, 'hello.txt'), 'line1\nsecret-needle=42\nline3\n', 'utf8');
+
+  let chatTurn = 0;
+  let capturedAuth = '';
+  const mockSrv = http.createServer(async (req, res) => {
+    capturedAuth = req.headers.authorization || '';
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'mock-coder-1', context_length: 131072 }] }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      chatTurn++;
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      if (chatTurn === 1) {
+        // Turn 1: call read_file + write_file
+        res.write('data: ' + JSON.stringify({
+          choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_read_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"hello.txt"}' } }] } }],
+        }) + '\n\n');
+        res.write('data: ' + JSON.stringify({
+          choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_write_2', type: 'function', function: { name: 'write_file', arguments: '{"path":"out.txt","content":"generated by mock"}' } }] } }],
+        }) + '\n\n');
+        res.write('data: ' + JSON.stringify({
+          choices: [],
+          usage: { prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050, prompt_tokens_details: { cached_tokens: 800 } },
+        }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      // Turn 2: verify tool results arrived and output final answer
+      const toolMsgs = (body.messages || []).filter(m => m.role === 'tool');
+      assert.equal(toolMsgs.length, 2);
+      assert.match(toolMsgs[0].content, /secret-needle=42/);
+      res.write('data: ' + JSON.stringify({
+        choices: [{ delta: { content: 'Verified needle=42 and wrote out.txt (leak check: sk-supersecretkey1234567890)' } }],
+      }) + '\n\n');
+      res.write('data: ' + JSON.stringify({
+        choices: [],
+        usage: { prompt_tokens: 1200, completion_tokens: 30, total_tokens: 1230, prompt_tokens_details: { cached_tokens: 960 } },
+      }) + '\n\n');
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => mockSrv.listen(0, '127.0.0.1', r));
+  const port = mockSrv.address().port;
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+  try {
+    // Workspace write confinement check: reject path traversal outside workspace, allow dotfiles like ..env inside workspace
+    await assert.rejects(
+      executeWorkspaceTool('write_file', { path: '../escape.txt', content: 'nope' }, { cwd: workDir, permissionMode: 'workspace-write' }),
+      /路径越界/,
+    );
+    await executeWorkspaceTool('write_file', { path: '..env', content: 'ok' }, { cwd: workDir, permissionMode: 'workspace-write' });
+    assert.equal(readFileSync(join(workDir, '..env'), 'utf8'), 'ok');
+    await assert.rejects(
+      executeWorkspaceTool('write_file', { path: 'blocked.txt', content: 'nope' }, { cwd: workDir, permissionMode: 'read-only' }),
+      /只读模式/,
+    );
+
+    const mgr = createExtSubagentManager({ configDir: root });
+    // Pure Chinese connection names must derive unique host-based slugs rather than colliding onto 'custom'
+    const cn1 = mgr.upsertApiConnection({ name: '硅基流动', baseUrl: 'https://api.siliconflow.cn/v1', models: [{ id: 'm1', name: 'm1' }] });
+    const cn2 = mgr.upsertApiConnection({ name: '火山引擎', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', models: [{ id: 'm2', name: 'm2' }] });
+    assert.notEqual(cn1.id, cn2.id);
+    mgr.deleteApiConnection(cn1.id);
+    mgr.deleteApiConnection(cn2.id);
+    const saved = mgr.upsertApiConnection({
+      id: 'localmock',
+      name: 'Local Mock API',
+      baseUrl,
+      apiKey: 'sk-supersecretkey1234567890',
+      wireApi: 'chat',
+    });
+    assert.equal(saved.ok, true);
+    const disc = await mgr.discoverApiConnectionModels({ connId: 'localmock' });
+    assert.equal(disc.count, 1);
+    assert.equal(disc.models[0].id, 'mock-coder-1');
+
+    // Verify snapshot never exposes raw API key
+    const snap = mgr.getSnapshot('conv-api-1');
+    const snapJson = JSON.stringify(snap);
+    assert.ok(!snapJson.includes('sk-supersecretkey1234567890'), 'raw API key must never appear in snapshot');
+    assert.equal(snap.apiConnections[0].hasApiKey, true);
+
+    mgr.updateState({
+      moduleEnabled: true,
+      globalEnabled: true,
+      backend: 'openai-api',
+      dshProvider: 'api-localmock',
+      dshModel: 'mock-coder-1',
+      permissionMode: 'workspace-write',
+    });
+
+    const runRes = await mgr.runTask({
+      task: 'Read hello.txt and write out.txt',
+      conversationId: 'conv-api-1',
+      cwd: workDir,
+      permissionMode: 'workspace-write',
+    });
+    assert.equal(runRes.ok, true, runRes.error);
+    assert.equal(capturedAuth, 'Bearer sk-supersecretkey1234567890');
+    assert.equal(runRes.job.backend, 'openai-api');
+    assert.equal(readFileSync(join(workDir, 'out.txt'), 'utf8'), 'generated by mock');
+    assert.ok(runRes.job.changedFiles.includes('out.txt'));
+    assert.ok(!runRes.job.finalText.includes('sk-supersecretkey1234567890'), 'secrets must be redacted from finalText');
+    assert.equal(runRes.job.cacheHitPct, 80); // (800+960)/(1000+1200) = 80%
+    assert.ok(runRes.job.sessionId.startsWith('api-'));
+  } finally {
+    await new Promise(r => mockSrv.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Scheme A multi-backend: OpenAI Responses API wire protocol, usage cache metrics & 429 breaker', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-responses-test-'));
+  let lastResponsesPayload = null;
+  let forceRateLimit = false;
+
+  const mockOpenAi = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/responses') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      lastResponsesPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (forceRateLimit) {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'Too Many Requests' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write('event: response.output_text.delta\ndata: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'PONG' }) + '\n\n');
+      res.write('event: response.completed\ndata: ' + JSON.stringify({
+        type: 'response.completed',
+        response: { usage: { input_tokens: 200, output_tokens: 5, total_tokens: 205, input_tokens_details: { cached_tokens: 100 } } },
+      }) + '\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise(r => mockOpenAi.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${mockOpenAi.address().port}/v1`;
+
+  try {
+    const mgr = createExtSubagentManager({ configDir: root });
+    mgr.upsertApiConnection({
+      id: 'openai-resp',
+      name: 'OpenAI Responses Mock',
+      baseUrl,
+      apiKey: 'sk-resp-test-secret-001',
+      wireApi: 'responses',
+      models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }],
+    });
+    mgr.updateState({
+      moduleEnabled: true,
+      globalEnabled: true,
+      backend: 'openai-api',
+      dshProvider: 'api-openai-resp',
+      dshModel: 'gpt-5.4',
+    });
+
+    const pingRes = await mgr.ping({ modelKey: 'api-openai-resp::gpt-5.4' });
+    assert.equal(pingRes.ok, true, pingRes.error);
+    assert.equal(lastResponsesPayload.store, false);
+    assert.equal(lastResponsesPayload.stream, true);
+    assert.equal(lastResponsesPayload.input[0].role, 'developer');
+
+    // Trigger 429 rate limit -> must open anti-ban breaker and block next automated call
+    forceRateLimit = true;
+    const errRes = await mgr.runTask({
+      task: 'Run automated check',
+      conversationId: 'conv-resp-1',
+      cwd: root,
+      fromPanel: false,
+    });
+    assert.equal(errRes.ok, false);
+    const blockedRes = await mgr.runTask({
+      task: 'Second call must be blocked by breaker',
+      conversationId: 'conv-resp-1',
+      cwd: root,
+      fromPanel: false,
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.circuitOpen, true);
+  } finally {
+    await new Promise(r => mockOpenAi.close(() => r()));
     rmSync(root, { recursive: true, force: true });
   }
 });

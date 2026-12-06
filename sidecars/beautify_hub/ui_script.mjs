@@ -177,11 +177,40 @@ function renderUpdateStatus(upd) {
   const lnk = document.getElementById('lnkReleasePage');
   if (lnk && upd.releaseUrl) lnk.href = upd.releaseUrl;
   if (hdrBtn) {
-    if (upd.hasUpdate && upd.latestVersion) {
-      hdrBtn.style.display = 'inline-flex';
-      hdrBtn.textContent = upd.status === 'updating' ? '更新中...' : '⬆ v' + upd.latestVersion;
+    hdrBtn.style.display = 'inline-flex';
+    if (upd.status === 'updating') {
+      hdrBtn.className = 'badge ok';
+      hdrBtn.disabled = true;
+      hdrBtn.textContent = '⏳ 更新中...';
+      hdrBtn.title = '正在下载并安装最新版本...';
+    } else if (upd.hasUpdate && upd.latestVersion) {
+      hdrBtn.className = 'badge ok';
+      hdrBtn.style.cursor = 'pointer';
+      hdrBtn.disabled = false;
+      hdrBtn.textContent = '⬆ 升级 v' + upd.latestVersion;
+      hdrBtn.title = '发现新版本 v' + upd.latestVersion + '，点击查看更新说明并一键升级';
+    } else if (upd.status === 'checking') {
+      hdrBtn.className = 'badge upd-btn';
+      hdrBtn.disabled = true;
+      hdrBtn.textContent = '⏳ 检查中...';
+      hdrBtn.title = '正在连接 GitHub 检查最新版本...';
+    } else if (upd.status === 'up-to-date') {
+      hdrBtn.className = 'badge ok';
+      hdrBtn.style.cursor = 'pointer';
+      hdrBtn.disabled = false;
+      hdrBtn.textContent = '✓ 已最新 · 检查';
+      hdrBtn.title = '当前 ' + curVer + ' 已是最新版，点击重新检查更新';
+    } else if (upd.status === 'error') {
+      hdrBtn.className = 'badge warn';
+      hdrBtn.style.cursor = 'pointer';
+      hdrBtn.disabled = false;
+      hdrBtn.textContent = '↻ 重试更新';
+      hdrBtn.title = '检查失败：' + (upd.error || '网络异常') + '，点击重试';
     } else {
-      hdrBtn.style.display = 'none';
+      hdrBtn.className = 'badge upd-btn';
+      hdrBtn.disabled = false;
+      hdrBtn.textContent = '🔄 检查更新';
+      hdrBtn.title = '点击从 GitHub 检查最新版本';
     }
   }
   if (chkBtn) chkBtn.disabled = upd.status === 'checking' || upd.status === 'updating';
@@ -964,6 +993,7 @@ let lastWallpaperSig = '';
 let lastExtSubagentSig = '';
 let lastImBridgeSig = '';
 let extModelFilter = 'desktop';
+let extModelFilterTouched = false;
 let extResumeSessionId = '';
 
 function escText(v) {
@@ -971,6 +1001,12 @@ function escText(v) {
 }
 
 function fmtModelOptionLabel(m) {
+  if (m.backend === 'codex-cli' || m.provider === 'codex-cli') {
+    return '🧬 [Codex] ' + (m.name || m.id);
+  }
+  if (m.backend === 'openai-api' || String(m.provider || '').startsWith('api-')) {
+    return (m.free ? '🟢 [本地API] ' : '🔌 [API] ') + (m.name || m.id) + ' (' + m.provider.replace(/^api-/, '') + ')';
+  }
   const tag = m.free && !m.isPaidOfficial
     ? '🟢 [0x 免费] '
     : m.isPaidOfficial
@@ -981,11 +1017,14 @@ function fmtModelOptionLabel(m) {
   return tag + (m.name || m.id) + ' (' + m.provider + ')';
 }
 
-function populateModelSelect(sel, models, selectedKey, { includeInherit = false, filter = 'all' } = {}) {
+function populateModelSelect(sel, models, selectedKey, { includeInherit = false, filter = 'all', backendFilter = '' } = {}) {
   if (!sel) return;
   const list = (Array.isArray(models) ? models : []).filter(m => {
-    if (filter === 'free') return (m.free && !m.isPaidOfficial) || m.key === selectedKey;
-    if (filter === 'desktop') return !m.isPaidOfficial || m.key === selectedKey;
+    if (backendFilter && (m.backend || 'deepseek-harness') !== backendFilter && m.key !== selectedKey) return false;
+    if (!backendFilter || backendFilter === 'deepseek-harness') {
+      if (filter === 'free') return (m.free && !m.isPaidOfficial) || m.key === selectedKey;
+      if (filter === 'desktop') return !m.isPaidOfficial || m.key === selectedKey;
+    }
     return true;
   });
   const byProv = new Map();
@@ -1014,10 +1053,28 @@ function populateModelSelect(sel, models, selectedKey, { includeInherit = false,
   }
   if (selectedKey && sel.value !== selectedKey) {
     const fallbackOpt = document.createElement('option');
-    fallbackOpt.value = selectedKey;
-    fallbackOpt.textContent = selectedKey;
+    if (selectedKey.endsWith('::')) {
+      fallbackOpt.value = '';
+      fallbackOpt.textContent = selectedKey === 'openai-api::'
+        ? '请先在上方添加并保存 API 连接'
+        : '请先选择可用模型';
+      fallbackOpt.disabled = true;
+    } else {
+      fallbackOpt.value = selectedKey;
+      fallbackOpt.textContent = selectedKey;
+    }
     fallbackOpt.selected = true;
     sel.appendChild(fallbackOpt);
+  }
+  if (!sel.options.length) {
+    const emptyOpt = document.createElement('option');
+    emptyOpt.value = '';
+    emptyOpt.disabled = true;
+    emptyOpt.selected = true;
+    emptyOpt.textContent = backendFilter === 'openai-api'
+      ? '请先在上方添加并保存 API 连接'
+      : '暂无可用模型';
+    sel.appendChild(emptyOpt);
   }
 }
 
@@ -1026,7 +1083,8 @@ function renderExtSubagent(data) {
   if (!ext) return;
   const mon = data?.taskMonitor || null;
   const sig = JSON.stringify([
-    ext.effective, ext.moduleEnabled, ext.globalEnabled, ext.override, ext.conversationId,
+    ext.effective, ext.moduleEnabled, ext.globalEnabled, ext.override, ext.conversationId, ext.isDraft, ext.pendingDraftOverride,
+    ext.backend, ext.effectiveBackend, ext.codexCliPath, ext.codexDetected, ext.apiConnections, ext.anyBackendReady,
     ext.dshAuthMode, ext.dshProvider, ext.dshModel, ext.dshModelKey, ext.modelRoutingPolicy,
     ext.orchestrationMode, ext.autoSessionReuse, ext.customDirective, ext.warmSessions,
     ext.rolePresets, ext.permissionMode, ext.timeoutSec, ext.maxConcurrent, ext.cooldownSec,
@@ -1071,13 +1129,21 @@ function renderExtSubagent(data) {
 
   const convBox = document.getElementById('dshConvBindBox');
   if (convBox) {
-    const cidShort = ext.conversationId ? ext.conversationId.slice(0, 12) + '...' : '尚未绑定（切换到任意对话后自动绑定）';
+    const cidShort = ext.conversationId
+      ? ext.conversationId.slice(0, 12) + '...'
+      : (ext.isDraft ? '新对话草稿（发送首条消息时自动绑定）' : '尚未绑定（切换到任意对话后自动绑定）');
     const wsShort = ext.activeWorkspacePath || '默认工作区';
-    const modeTxt = ext.override === true
-      ? '本会话已单独开启'
-      : ext.override === false
-        ? '本会话已单独关闭'
-        : (ext.globalEnabled ? '继承全局（开启）' : '继承全局（关闭）');
+    const modeTxt = ext.isDraft
+      ? (ext.override === true
+        ? '草稿预设开启'
+        : ext.override === false
+          ? '草稿预设关闭'
+          : (ext.globalEnabled ? '继承全局（开启）' : '继承全局（关闭）'))
+      : (ext.override === true
+        ? '本会话已单独开启'
+        : ext.override === false
+          ? '本会话已单独关闭'
+          : (ext.globalEnabled ? '继承全局（开启）' : '继承全局（关闭）'));
     const freeTag = ext.dshModelMeta?.free && !ext.dshModelMeta?.isPaidOfficial ? ' 🟢 0x 免费' : '';
     convBox.innerHTML =
       '<div><b>当前绑定会话</b>：<code>' + escText(cidShort) + '</code> · 状态：<b>' + escText(modeTxt) + '</b></div>' +
@@ -1093,10 +1159,43 @@ function renderExtSubagent(data) {
   if (chkGlob) chkGlob.checked = Boolean(ext.globalEnabled);
 
   const det = ext.detected || {};
+  const codexDet = ext.codexDetected || {};
+  const apiConns = Array.isArray(ext.apiConnections) ? ext.apiConnections : [];
+  const activeBackend = ext.backend || 'deepseek-harness';
   const cat = ext.catalog || { models: [], freeCount: 0, totalCount: 0 };
+
+  for (const b of document.querySelectorAll('#segExtBackend button')) {
+    b.classList.toggle('active', b.dataset.backend === activeBackend);
+  }
+  const codexPanel = document.getElementById('extCodexPanel');
+  const apiPanel = document.getElementById('extApiPanel');
+  if (codexPanel) codexPanel.style.display = activeBackend === 'codex-cli' ? 'block' : 'none';
+  if (apiPanel) apiPanel.style.display = activeBackend === 'openai-api' ? 'block' : 'none';
+
   const envBadge = document.getElementById('dshEnvBadge');
   if (envBadge) {
-    if (!det.installed) {
+    if (activeBackend === 'codex-cli') {
+      if (!codexDet.installed) {
+        envBadge.textContent = '未安装 codex';
+        envBadge.className = 'badge err';
+      } else if (codexDet.authReadyHint) {
+        envBadge.textContent = '✓ Codex CLI 已就绪';
+        envBadge.className = 'badge ok';
+      } else {
+        envBadge.textContent = 'Codex 待登录';
+        envBadge.className = 'badge warn';
+      }
+    } else if (activeBackend === 'openai-api') {
+      const enabledConns = apiConns.filter(c => c.enabled !== false && (c.models || []).length > 0);
+      const apiModCount = enabledConns.reduce((acc, c) => acc + (c.models || []).length, 0);
+      if (enabledConns.length > 0) {
+        envBadge.textContent = '✓ ' + enabledConns.length + ' 连接 / ' + apiModCount + ' 模型';
+        envBadge.className = 'badge ok';
+      } else {
+        envBadge.textContent = '请添加 API 连接';
+        envBadge.className = 'badge warn';
+      }
+    } else if (!det.installed) {
       envBadge.textContent = '未找到 dsh';
       envBadge.className = 'badge err';
     } else if (cat.freeCount > 0) {
@@ -1108,6 +1207,91 @@ function renderExtSubagent(data) {
     } else {
       envBadge.textContent = '待登录 / 配模型';
       envBadge.className = 'badge warn';
+    }
+  }
+
+  // Render Codex CLI context card
+  const codexBadge = document.getElementById('codexStatusBadge');
+  const codexSum = document.getElementById('codexEnvSummary');
+  if (codexBadge) {
+    if (codexDet.installed && codexDet.authReadyHint) {
+      codexBadge.textContent = '✓ 已就绪';
+      codexBadge.className = 'badge ok';
+    } else if (codexDet.installed) {
+      codexBadge.textContent = '待登录';
+      codexBadge.className = 'badge warn';
+    } else {
+      codexBadge.textContent = '未安装';
+      codexBadge.className = 'badge err';
+    }
+  }
+  if (codexSum) {
+    codexSum.innerHTML = codexDet.installed
+      ? ('✓ 路径：<code>' + escText(codexDet.displayPath) + '</code> · 登录态：' + (codexDet.hasAuthFile ? '✓ 已检测到 ~/.codex/auth.json' : (codexDet.hasEnvApiKey ? '✓ OPENAI_API_KEY' : '⚠ 未检测到登录，请先在终端运行 codex login')))
+      : '未自动检测到本机 <code>codex</code> CLI，请先安装或填写可执行文件路径。';
+  }
+  const inpCodexPath = document.getElementById('inpExtCodexPath');
+  if (inpCodexPath && document.activeElement !== inpCodexPath) {
+    inpCodexPath.value = ext.codexCliPath || '';
+  }
+
+  // Render OpenAI-compatible API connections card
+  const apiCntBadge = document.getElementById('apiConnCountBadge');
+  if (apiCntBadge) {
+    apiCntBadge.textContent = apiConns.length + ' 个连接';
+    apiCntBadge.className = 'badge ' + (apiConns.length > 0 ? 'ok' : '');
+  }
+  const apiListEl = document.getElementById('extApiConnList');
+  if (apiListEl) {
+    if (!apiConns.length) {
+      apiListEl.innerHTML = '暂无已保存连接，可点下方快捷预设快速填入 Base URL 并保存。';
+    } else {
+      apiListEl.innerHTML = '';
+      for (const c of apiConns) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;margin-bottom:4px;border-radius:8px;background:rgba(15,23,42,0.35);border:1px solid var(--agy-border);';
+        const left = document.createElement('div');
+        left.style.cssText = 'min-width:0;flex:1;';
+        const keyTxt = c.isLocal ? '本地免Key' : (c.hasApiKey ? c.apiKeyMasked : '⚠ 未填Key');
+        left.innerHTML = '<div style="font-size:11px;font-weight:700;color:var(--agy-text);">' + escText(c.name) + ' <span class="cf-tag muted">' + (c.models?.length || 0) + ' 模型 · ' + escText(keyTxt) + '</span></div>'
+          + '<div style="font-size:10px;color:var(--agy-text-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escText(c.baseUrl) + '</div>';
+        const btns = document.createElement('div');
+        btns.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+        const btnEdit = document.createElement('button');
+        btnEdit.type = 'button';
+        btnEdit.className = 'btn';
+        btnEdit.style.cssText = 'padding:2px 6px;font-size:10px;';
+        btnEdit.textContent = '编辑';
+        btnEdit.onclick = () => {
+          const nEl = document.getElementById('inpApiConnName');
+          const uEl = document.getElementById('inpApiConnUrl');
+          const wEl = document.getElementById('selApiWireApi');
+          const eEl = document.getElementById('selApiEffort');
+          const mEl = document.getElementById('inpApiManualModels');
+          if (nEl) { nEl.value = c.name; nEl.dataset.editId = c.id; }
+          if (uEl) uEl.value = c.baseUrl;
+          if (wEl) wEl.value = c.wireApi || 'auto';
+          if (eEl) eEl.value = c.reasoningEffort || '';
+          if (mEl) mEl.value = (c.models || []).slice(0, 8).map(x => x.id).join(', ');
+          const msgEl = document.getElementById('extApiMsg');
+          if (msgEl) msgEl.textContent = '已载入连接「' + c.name + '」，API Key 留空将保持原有密钥不变。';
+        };
+        const btnDel = document.createElement('button');
+        btnDel.type = 'button';
+        btnDel.className = 'btn';
+        btnDel.style.cssText = 'padding:2px 6px;font-size:10px;color:var(--agy-err);';
+        btnDel.textContent = '删除';
+        btnDel.onclick = async () => {
+          const nEl = document.getElementById('inpApiConnName');
+          if (nEl && nEl.dataset.editId === c.id) delete nEl.dataset.editId;
+          await post('/api/ext-subagent/api-conn/delete', { id: c.id, conversationId: getExtConvId() });
+          lastExtSubagentSig = '';
+          await refresh(false);
+        };
+        btns.append(btnEdit, btnDel);
+        row.append(left, btns);
+        apiListEl.appendChild(row);
+      }
     }
   }
 
@@ -1143,12 +1327,24 @@ function renderExtSubagent(data) {
       : ('✗ 最近连通失败：' + (lp.error || '未知错误'));
   }
 
+  if (!extModelFilterTouched) {
+    if ((det.desktopModelCount || 0) === 0 || ext.dshModelMeta?.isPaidOfficial) {
+      extModelFilter = 'all';
+    }
+  }
   for (const p of document.querySelectorAll('#dshModelFilterPills .f-pill')) {
     p.classList.toggle('active', p.dataset.mfilter === extModelFilter);
   }
   const selDef = document.getElementById('selExtDefaultModel');
   if (selDef && document.activeElement !== selDef) {
-    populateModelSelect(selDef, cat.models, ext.dshModelKey || '', { filter: extModelFilter });
+    populateModelSelect(selDef, cat.models, ext.dshModelKey || '', {
+      filter: activeBackend === 'deepseek-harness' ? extModelFilter : 'all',
+      backendFilter: activeBackend === 'deepseek-harness' ? (extModelFilter === 'all' ? '' : 'deepseek-harness') : activeBackend,
+    });
+  }
+  const inpCustomModel = document.getElementById('inpExtCustomModel');
+  if (inpCustomModel && document.activeElement !== inpCustomModel && !inpCustomModel.value) {
+    inpCustomModel.placeholder = ext.dshModelKey || 'deepseek-official::deepseek-flash';
   }
 
   const curRoute = ext.modelRoutingPolicy || 'orchestrator-free';
@@ -1217,7 +1413,7 @@ function renderExtSubagent(data) {
       lbl.textContent = (r.icon || '🤖') + ' ' + r.name;
       const sel = document.createElement('select');
       sel.className = 'dsh-select';
-      populateModelSelect(sel, cat.models, r.modelKey || '', { includeInherit: true, filter: 'desktop' });
+      populateModelSelect(sel, cat.models, r.modelKey || '', { includeInherit: true, filter: 'all' });
       sel.onchange = async () => {
         const nextRoles = (ext.rolePresets || []).map(x => x.id === r.id ? { ...x, modelKey: sel.value } : x);
         await post('/api/ext-subagent/config', { extSubagentRolePresets: nextRoles, conversationId: getExtConvId() });
@@ -1245,7 +1441,7 @@ function renderExtSubagent(data) {
   const selRunModel = document.getElementById('selExtRunModel');
   if (selRunModel && document.activeElement !== selRunModel) {
     const prevVal = selRunModel.value;
-    populateModelSelect(selRunModel, cat.models, prevVal, { includeInherit: true, filter: extModelFilter });
+    populateModelSelect(selRunModel, cat.models, prevVal, { includeInherit: true, filter: 'all' });
   }
 
   const resRow = document.getElementById('dshResumeTagRow');
@@ -2251,10 +2447,23 @@ document.getElementById('btnUninstallPlugin')?.addEventListener('click', async (
   if (msg) msg.textContent = res?.ok ? res.message : ('卸载失败：' + (res?.error || '未知错误'));
 });
 
-document.getElementById('hdrUpdBtn')?.addEventListener('click', () => {
-  for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b.dataset.tab === 'ui');
-  for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-ui');
-  document.getElementById('updateCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+document.getElementById('hdrUpdBtn')?.addEventListener('click', async () => {
+  const curUpd = latestData?.update;
+  if (curUpd?.hasUpdate) {
+    for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b.dataset.tab === 'ui');
+    for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-ui');
+    document.getElementById('updateCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    return;
+  }
+  const btn = document.getElementById('hdrUpdBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ 检查中...'; }
+  const res = await post('/api/update/check', { force: true });
+  if (res?.update) {
+    if (latestData) latestData.update = res.update;
+    renderUpdateStatus(res.update);
+  } else {
+    await refresh(false);
+  }
 });
 
 document.getElementById('btnCheckUpdate')?.addEventListener('click', async () => {
@@ -2379,7 +2588,12 @@ for (const btn of document.querySelectorAll('#modProfileBtns .f-pill')) {
 }
 
 // External CLI Subagent Control Panel events
-const getExtConvId = () => window.sidecar?.conversationId || latestData?.extSubagent?.conversationId || '';
+const getExtConvId = () => {
+  if (latestData?.extSubagent) {
+    return latestData.extSubagent.isDraft ? '' : (latestData.extSubagent.conversationId || '');
+  }
+  return window.sidecar?.conversationId || '';
+};
 
 document.getElementById('chkExtModuleEnabled')?.addEventListener('change', async ev => {
   const checked = Boolean(ev.target.checked);
@@ -2392,9 +2606,7 @@ document.getElementById('chkExtModuleEnabled')?.addEventListener('change', async
 document.getElementById('chkExtSessionEnabled')?.addEventListener('change', async ev => {
   const checked = Boolean(ev.target.checked);
   const cid = getExtConvId();
-  await post('/api/ext-subagent/config', cid
-    ? { conversationId: cid, sessionOverride: checked ? 'on' : 'off' }
-    : { extSubagentEnabled: true, extSubagentGlobalEnabled: checked });
+  await post('/api/ext-subagent/config', { conversationId: cid, sessionOverride: checked ? 'on' : 'off' });
   lastExtSubagentSig = '';
   lastWallpaperSig = '';
   await refresh(false);
@@ -2408,13 +2620,169 @@ document.getElementById('chkExtGlobalEnabled')?.addEventListener('change', async
   await refresh(false);
 });
 
+for (const b of document.querySelectorAll('#segExtBackend button')) {
+  b.onclick = async () => {
+    const backend = b.dataset.backend || 'deepseek-harness';
+    await post('/api/ext-subagent/config', {
+      extSubagentBackend: backend,
+      resetModelForBackend: true,
+      conversationId: getExtConvId(),
+    });
+    lastExtSubagentSig = '';
+    await refresh(false);
+  };
+}
+
+document.getElementById('btnExtSaveCodexPath')?.addEventListener('click', async () => {
+  const v = (document.getElementById('inpExtCodexPath')?.value || '').trim();
+  const msg = document.getElementById('dshPingMsg');
+  await post('/api/ext-subagent/config', { extSubagentCodexPath: v, conversationId: getExtConvId() });
+  if (msg) msg.textContent = v ? '✓ 已保存 Codex CLI 路径并重新探测' : '✓ 已恢复 Codex CLI 自动探测';
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('btnExtRescanCodex')?.addEventListener('click', async () => {
+  const msg = document.getElementById('dshPingMsg');
+  if (msg) msg.textContent = '正在扫描本机官方 Codex CLI 与登录状态...';
+  const res = await post('/api/ext-subagent/status', { force: true, conversationId: getExtConvId() });
+  if (res?.extSubagent && latestData) {
+    latestData.extSubagent = res.extSubagent;
+    lastExtSubagentSig = '';
+    renderExtSubagent(latestData);
+  }
+  const cd = res?.extSubagent?.codexDetected;
+  if (msg) msg.textContent = cd?.installed ? ('✓ 已检测到 Codex CLI：' + cd.displayPath) : '未检测到官方 Codex CLI，请先安装 @openai/codex';
+});
+
+for (const p of document.querySelectorAll('#extApiPresetPills .f-pill')) {
+  p.onclick = () => {
+    const presets = latestData?.extSubagent?.apiPresets || [];
+    const hit = presets.find(x => x.id === p.dataset.apipreset);
+    if (!hit) return;
+    const nEl = document.getElementById('inpApiConnName');
+    const uEl = document.getElementById('inpApiConnUrl');
+    const wEl = document.getElementById('selApiWireApi');
+    const mEl = document.getElementById('inpApiManualModels');
+    const msgEl = document.getElementById('extApiMsg');
+    if (nEl) { nEl.value = hit.name; nEl.dataset.editId = hit.id; }
+    if (uEl) uEl.value = hit.baseUrl;
+    if (wEl) wEl.value = hit.wireApi || 'auto';
+    if (mEl) mEl.value = hit.sampleModel || '';
+    if (msgEl) msgEl.textContent = '已填入「' + hit.name + '」预设，填入 API Key（本地模型可留空）后点击「拉取 /models」或「保存连接并选用」。';
+  };
+}
+
+let lastDiscoveredApiModels = [];
+
+document.getElementById('btnApiDiscover')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnApiDiscover');
+  const msgEl = document.getElementById('extApiMsg');
+  const nEl = document.getElementById('inpApiConnName');
+  const uEl = document.getElementById('inpApiConnUrl');
+  const kEl = document.getElementById('inpApiConnKey');
+  const mEl = document.getElementById('inpApiManualModels');
+  const baseUrl = (uEl?.value || '').trim();
+  if (!baseUrl) {
+    if (msgEl) msgEl.textContent = '请先填写 API Base URL';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (msgEl) msgEl.textContent = '正在拉取远端 /models 模型目录...';
+  try {
+    const res = await post('/api/ext-subagent/api-conn/discover', {
+      connId: nEl?.dataset?.editId || '',
+      baseUrl,
+      apiKey: (kEl?.value || '').trim(),
+      conversationId: getExtConvId(),
+    });
+    if (res?.ok && Array.isArray(res.models)) {
+      lastDiscoveredApiModels = res.models;
+      if (mEl) mEl.value = res.models.slice(0, 10).map(x => x.id).join(', ');
+      if (msgEl) msgEl.textContent = '✓ 成功拉取 ' + res.models.length + ' 个模型！点「保存连接并选用」即可启用。';
+      lastExtSubagentSig = '';
+      await refresh(false);
+    } else if (msgEl) {
+      msgEl.textContent = '✗ ' + (res?.error || '拉取模型失败');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById('btnApiSave')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnApiSave');
+  const msgEl = document.getElementById('extApiMsg');
+  const nEl = document.getElementById('inpApiConnName');
+  const uEl = document.getElementById('inpApiConnUrl');
+  const kEl = document.getElementById('inpApiConnKey');
+  const wEl = document.getElementById('selApiWireApi');
+  const eEl = document.getElementById('selApiEffort');
+  const mEl = document.getElementById('inpApiManualModels');
+  const name = (nEl?.value || '').trim();
+  const baseUrl = (uEl?.value || '').trim();
+  if (!baseUrl) {
+    if (msgEl) msgEl.textContent = '请先填写 API Base URL';
+    return;
+  }
+  const manualIds = (mEl?.value || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  const models = lastDiscoveredApiModels.length > 0 && manualIds.every(id => lastDiscoveredApiModels.some(m => m.id === id))
+    ? lastDiscoveredApiModels
+    : manualIds.map(id => ({ id, name: id }));
+  if (btn) btn.disabled = true;
+  try {
+    const res = await post('/api/ext-subagent/api-conn/save', {
+      id: nEl?.dataset?.editId || name || 'custom',
+      name: name || 'Custom API',
+      baseUrl,
+      apiKey: (kEl?.value || '').trim() || undefined,
+      wireApi: wEl?.value || 'auto',
+      reasoningEffort: eEl?.value || '',
+      models: models.length ? models : undefined,
+      setAsDefault: true,
+      defaultModel: manualIds[0] || models[0]?.id || '',
+      conversationId: getExtConvId(),
+    });
+    if (res?.ok) {
+      if (nEl) delete nEl.dataset.editId;
+      if (kEl) kEl.value = '';
+      lastDiscoveredApiModels = [];
+      if (msgEl) msgEl.textContent = '✓ 已保存连接「' + (name || res.id) + '」并设为当前子代理！点击下方「⚡ 测通」验证。';
+      lastExtSubagentSig = '';
+      await refresh(false);
+    } else if (msgEl) {
+      msgEl.textContent = '✗ ' + (res?.error || '保存失败');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
 for (const p of document.querySelectorAll('#dshModelFilterPills .f-pill')) {
   p.onclick = () => {
+    extModelFilterTouched = true;
     extModelFilter = p.dataset.mfilter || 'free';
     lastExtSubagentSig = '';
     if (latestData) renderExtSubagent(latestData);
   };
 }
+
+document.getElementById('btnExtSaveCustomModel')?.addEventListener('click', async () => {
+  const inp = document.getElementById('inpExtCustomModel');
+  const msg = document.getElementById('dshCustomModelMsg');
+  const raw = String(inp?.value || '').trim();
+  if (!raw) {
+    if (msg) msg.textContent = '请输入模型 ID（如 deepseek-official::deepseek-flash 或 deepseek-v4-pro）';
+    return;
+  }
+  const payload = raw.includes('::')
+    ? { modelKey: raw, conversationId: getExtConvId() }
+    : { extSubagentModel: raw, conversationId: getExtConvId() };
+  const res = await post('/api/ext-subagent/config', payload);
+  if (msg) msg.textContent = res?.ok ? ('✓ 已切换默认子模型为 ' + (res.extSubagent?.dshModelKey || raw)) : (res?.error || '应用失败');
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
 
 document.getElementById('selExtDefaultModel')?.addEventListener('change', async ev => {
   const mk = ev.target.value || '';
@@ -2522,7 +2890,7 @@ document.getElementById('btnExtPing')?.addEventListener('click', async () => {
   if (btn) btn.disabled = true;
   if (msg) {
     msg.dataset.busy = '1';
-    msg.textContent = '正在执行 DeepSeek Harness CLI 只读连通测试 (Ping -> PONG)...';
+    msg.textContent = '正在执行当前子代理引擎只读连通测试 (Ping -> PONG)...';
   }
   try {
     const res = await post('/api/ext-subagent/ping', { conversationId: getExtConvId() });
@@ -2534,8 +2902,8 @@ document.getElementById('btnExtPing')?.addEventListener('click', async () => {
     if (msg) {
       delete msg.dataset.busy;
       msg.textContent = res?.ok
-        ? ('✓ 连通成功！' + (res.ping?.model || '') + ' 回复 "' + (res.ping?.reply || 'PONG') + '"（耗时 ' + ((res.ping?.latencyMs || 0) / 1000).toFixed(1) + 's）')
-        : ('✗ 连通失败：' + (res?.ping?.error || res?.error || '请确认 DeepSeek Harness 已登录或已配 API Key'));
+        ? ('✓ 连通成功！' + (res.ping?.provider ? res.ping.provider + '::' : '') + (res.ping?.model || '') + ' 回复 "' + (res.ping?.reply || 'PONG') + '"（耗时 ' + ((res.ping?.latencyMs || 0) / 1000).toFixed(1) + 's）')
+        : ('✗ 连通失败：' + (res?.ping?.error || res?.error || '请检查当前子代理引擎的连接/授权配置'));
     }
   } finally {
     if (btn) btn.disabled = false;

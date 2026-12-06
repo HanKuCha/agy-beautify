@@ -132,6 +132,13 @@ export function createSidebarHtml() {
       border: 1px solid var(--agy-border); background: var(--agy-card);
       color: var(--agy-text-sub); white-space: nowrap;
     }
+    .badge.upd-btn {
+      cursor: pointer; border-color: rgba(99,102,241,0.45);
+      background: rgba(99,102,241,0.14); color: var(--agy-text);
+      transition: all .14s ease;
+    }
+    .badge.upd-btn:hover { border-color: var(--agy-accent); background: rgba(99,102,241,0.24); }
+    .badge.upd-btn:disabled { opacity: 0.7; cursor: wait; }
     .badge.ok { color: var(--agy-ok); border-color: rgba(74,222,128,0.45); }
     .badge.warn { color: var(--agy-warn); border-color: rgba(251,191,36,0.45); }
     .badge.err { color: var(--agy-err); border-color: rgba(248,113,113,0.45); }
@@ -513,7 +520,7 @@ export function createSidebarHtml() {
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
-        <button id="hdrUpdBtn" type="button" class="badge ok" style="display:none;cursor:pointer;"></button>
+        <button id="hdrUpdBtn" type="button" class="badge upd-btn" title="点击从 GitHub 检查最新版本">🔄 检查更新</button>
         <div id="cdpBadge" class="badge">连接中...</div>
       </div>
     </div>
@@ -928,16 +935,16 @@ export function createSidebarHtml() {
       </div>
     </section>
 
-    <!-- Tab 4B: Simplified External CLI Subagent Control Panel (DeepSeek Harness CLI) -->
+    <!-- Tab 4B: Multi-Backend External Subagent Control Panel -->
     <section id="tab-subagent" class="panel">
-      <!-- Card 1: Clean 3-Step Essentials for Most Users -->
+      <!-- Card 1: Clean Essentials for Multi-Backend External Subagent -->
       <div class="card">
         <h3>
-          <span>🤖 外部子代理省流 (DeepSeek Harness)</span>
+          <span>🤖 多后端外部子代理省流</span>
           <span id="dshStatusBadge" class="badge">未开启</span>
         </h3>
         <div class="sub-txt" style="padding:6px 9px;border-radius:8px;background:rgba(245,158,11,0.10);border:1px solid rgba(251,191,36,0.34);line-height:1.45;margin-bottom:8px;">
-          ⚠️ <b>进阶实验功能（默认关闭）</b>：新手建议保持关闭；适合同时使用 DeepSeek Harness / WorkBuddy 免费模型池或有强烈省 Token 需求的用户。
+          ⚠️ <b>进阶功能（默认关闭 · 100% 零侵入官方通道）</b>：支持 <b>DeepSeek CLI</b>、<b>官方 Codex CLI</b> 与 <b>通用 OpenAI 兼容 API</b>，不改客户端文件、不碰 Google Token。
         </div>
 
         <div class="toggle-row" style="margin-top:2px;">
@@ -950,19 +957,86 @@ export function createSidebarHtml() {
 
         <div style="margin-top:10px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
-            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">2. 选择子模型并测通</span>
+            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">2. 选择子代理引擎</span>
             <span id="dshEnvBadge" class="badge">检测中...</span>
           </div>
-          <div class="row-actions" style="gap:6px;">
-            <select id="selExtDefaultModel" class="dsh-select" style="flex:1;min-width:0;"></select>
-            <button id="btnExtPing" type="button" class="btn primary" style="white-space:nowrap;">⚡ 测通</button>
+          <div id="segExtBackend" class="seg">
+            <button type="button" data-backend="deepseek-harness" class="active">⚡ DSH</button>
+            <button type="button" data-backend="codex-cli">🧬 Codex</button>
+            <button type="button" data-backend="openai-api">🔌 API</button>
           </div>
-          <div id="dshPingMsg" class="sub-txt" style="margin-top:5px;"></div>
+
+          <!-- Context Panel: Official OpenAI Codex CLI -->
+          <div id="extCodexPanel" style="display:none;margin-top:7px;padding:8px 9px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+              <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">🧬 官方 OpenAI Codex CLI（最稳零风险）</span>
+              <span id="codexStatusBadge" class="badge">检测中</span>
+            </div>
+            <div id="codexEnvSummary" class="sub-txt" style="line-height:1.45;">正在扫描本机 codex CLI...</div>
+            <div class="sub-txt" style="margin-top:4px;line-height:1.4;opacity:.9;">
+              🛡️ 直接调用用户本机官方 <code>codex exec --json</code>，不读取也不转发任何 OpenAI Token。安装：<code>npm i -g @openai/codex &amp;&amp; codex login</code>
+            </div>
+            <div class="row-actions" style="margin-top:6px;">
+              <input id="inpExtCodexPath" type="text" placeholder="自定义 codex 路径（留空自动探测）" />
+              <button id="btnExtSaveCodexPath" type="button" class="btn">保存</button>
+              <button id="btnExtRescanCodex" type="button" class="btn">↻ 扫描</button>
+            </div>
+          </div>
+
+          <!-- Context Panel: Generic OpenAI-Compatible API -->
+          <div id="extApiPanel" style="display:none;margin-top:7px;padding:8px 9px;border-radius:10px;background:var(--agy-card-alt);border:1px solid var(--agy-border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+              <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">🔌 通用 OpenAI 兼容 API（内置沙箱工具循环）</span>
+              <span id="apiConnCountBadge" class="badge">0 个连接</span>
+            </div>
+            <div id="extApiConnList" class="sub-txt" style="margin-bottom:6px;">暂无已保存连接，可点下方快捷预设快速填入。</div>
+            <div id="extApiPresetPills" class="filter-pills" style="margin-bottom:6px;">
+              <button type="button" class="f-pill" data-apipreset="deepseek">DeepSeek</button>
+              <button type="button" class="f-pill" data-apipreset="openai">OpenAI</button>
+              <button type="button" class="f-pill" data-apipreset="openrouter">OpenRouter</button>
+              <button type="button" class="f-pill" data-apipreset="siliconflow">硅基流动</button>
+              <button type="button" class="f-pill" data-apipreset="ollama">本地 Ollama</button>
+              <button type="button" class="f-pill" data-apipreset="lmstudio">LM Studio</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-bottom:5px;">
+              <input id="inpApiConnName" type="text" placeholder="连接名称（如 OpenRouter）" />
+              <select id="selApiWireApi" class="dsh-select">
+                <option value="auto">协议：自动判断</option>
+                <option value="chat">Chat Completions</option>
+                <option value="responses">Responses API</option>
+              </select>
+            </div>
+            <input id="inpApiConnUrl" type="text" placeholder="Base URL（如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1）" style="width:100%;margin-bottom:5px;" />
+            <div style="display:grid;grid-template-columns:1fr auto;gap:5px;margin-bottom:5px;">
+              <input id="inpApiConnKey" type="password" placeholder="API Key（0600 独立保存，本地 Ollama 可留空）" autocomplete="off" />
+              <select id="selApiEffort" class="dsh-select" style="width:92px;">
+                <option value="">推理：默认</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <input id="inpApiManualModels" type="text" placeholder="模型 ID（逗号分隔，留空或点下方自动拉取 /models）" style="width:100%;margin-bottom:6px;" />
+            <div class="row-actions" style="flex-wrap:wrap;">
+              <button id="btnApiDiscover" type="button" class="btn">🔍 拉取 /models</button>
+              <button id="btnApiSave" type="button" class="btn primary">💾 保存连接并选用</button>
+            </div>
+            <div id="extApiMsg" class="sub-txt" style="margin-top:4px;"></div>
+          </div>
+
+          <div style="margin-top:8px;">
+            <div class="sub-txt" style="margin-bottom:4px;">3. 选择当前默认子模型并一键测通</div>
+            <div class="row-actions" style="gap:6px;">
+              <select id="selExtDefaultModel" class="dsh-select" style="flex:1;min-width:0;"></select>
+              <button id="btnExtPing" type="button" class="btn primary" style="white-space:nowrap;">⚡ 测通</button>
+            </div>
+            <div id="dshPingMsg" class="sub-txt" style="margin-top:5px;"></div>
+          </div>
         </div>
 
         <div style="margin-top:10px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
-            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">3. 选择工作模式（自动配好权限与策略）</span>
+            <span style="font-size:11.5px;font-weight:700;color:var(--agy-text);">4. 选择工作模式（自动配好权限与策略）</span>
             <span id="dshPermBadge" class="badge ok">只读调研</span>
           </div>
           <div id="segExtSimpleMode" class="seg">
@@ -1121,6 +1195,12 @@ export function createSidebarHtml() {
               <button id="btnExtClearKey" type="button" class="btn">清除</button>
             </div>
             <div id="dshKeyMsg" class="sub-txt" style="margin-top:4px;"></div>
+            <div class="sub-txt" style="margin:8px 0 4px;">自定义模型 ID（支持 <code>provider::model</code>，如 <code>deepseek-official::deepseek-flash</code> 或 <code>deepseek-account::deepseek-v4-pro</code>）</div>
+            <div class="row-actions">
+              <input id="inpExtCustomModel" type="text" placeholder="deepseek-official::deepseek-flash" />
+              <button id="btnExtSaveCustomModel" type="button" class="btn">应用模型</button>
+            </div>
+            <div id="dshCustomModelMsg" class="sub-txt" style="margin-top:4px;"></div>
             <div class="sub-txt" style="margin:8px 0 4px;">自定义 dsh CLI 或 DeepSeek Harness 安装路径（留空自动探测）</div>
             <div class="row-actions">
               <input id="inpExtDshPath" type="text" placeholder="如 E:\\dsh 或 /usr/local/bin/dsh" />

@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.2.1-10b981?style=flat-square" alt="Version 2.2.1" />
+    <img src="https://img.shields.io/badge/Version-2.3.0-10b981?style=flat-square" alt="Version 2.3.0" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,23 @@
 
 ---
 
-**AGY Beautify v2.2.1** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **14 modules** with zero CSS/event residue.
+**AGY Beautify v2.3.0** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **14 modules** with zero CSS/event residue.
+
+## What's New in v2.3.0 (3-Engine Multi-Backend Subagent + Visible IM Delivery & Full-Chat Screenshots + Deep i18n)
+
+- **🤖 Multi-Backend External Subagent (3 Zero-Invasion Engines: DSH / Codex CLI / OpenAI-Compatible API)**:
+  - **⚡ DeepSeek Harness CLI (`dsh`)**: Fixes Issue #12 — adds native official `deepseek-flash` & `deepseek-v4-pro` support (with automatic read-only `app.asar` discovery) plus custom `provider::model` input;
+  - **🧬 Official OpenAI Codex CLI (`codex exec --json`)**: Integrates the user's local official Codex CLI without touching or forwarding OpenAI tokens; uses quote-free cross-platform CLI flags (`-a never` / `--sandbox` / `exec resume`), direct npm `codex.js` spawn on Windows to avoid `cmd.exe` quoting issues, and forwards No-TUN live proxy automatically;
+  - **🔌 Generic OpenAI-Compatible API (Built-in Sandboxed Tool Loop)**: Supports both `/chat/completions` and `/responses` SSE streaming, `/models` discovery, 6 quick presets (DeepSeek, OpenAI, OpenRouter, SiliconFlow, local Ollama, LM Studio — local endpoints auto-detected as free/keyless), `0600` isolated secret storage + log redaction, workspace path confinement, and 120s anti-rate-limit circuit breaker;
+  - **🔒 Strict Per-Conversation Toggle Isolation (Fixes #12)**: Adds cross-process lock `withStateFileLock`, strict `conversationId` binding, and atomic `pendingDraftOverride` claiming so multi-session switches never race or desync between Hook and Sidecar.
+- **📱 Feishu & WeCom Remote Control Upgrades**:
+  - **Visible User Bubbles (`--as-user`)**: Remote messages now deliver via official `agentapi send-message --as-user` so they appear directly as normal user messages inside the Antigravity conversation (with automatic fallback);
+  - **📜 Full-Conversation Stitched Screenshots (`/shot full` / `长截图` / Card Button)**: Scrolls and stitches the entire conversation into a crisp long screenshot, with instant `<3s` Feishu card ACK + async image delivery.
+- **🔤 Expanded Antigravity 2.37+ zh-CN Localization**:
+  - Adds 180+ new strings for Antigravity 2.37+ panels (Marketplace shelves, Settings search/environment/danger zone, File Viewer, Queued Messages, account privacy), case-insensitive lookup, and split attribute walkers so `<input placeholder>` translates cleanly without touching chat prose or code blocks.
+- **🔄 Prominent Check-for-Updates Button & Reliability Hardening**:
+  - Surfaces a high-visibility version badge + one-click `Check for Updates` pill right in the floating HUD header and Sidecar header;
+  - Hardens `StringDecoder('utf8')` across SSE & CLI streams (preventing split CJK characters), post-header stream abort/idle-timeout cleanup, turn-aligned HTTP warm-session history trimming, concurrency slot error recovery, and expands native tests to **41 passing tests** (`node --test`).
 
 ## What's New in v2.2.1 (Interactive Cards + Verified Completion Gate)
 

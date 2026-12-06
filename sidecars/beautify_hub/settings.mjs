@@ -141,11 +141,11 @@ export const MODULES_CATALOG = [
   {
     id: 'extSubagent',
     settingKey: 'extSubagentEnabled',
-    name: '外部 CLI 子代理编排 (DeepSeek Harness)',
+    name: '多后端外部子代理编排 (DSH / Codex / OpenAI API)',
     shortName: '外部子代理',
     icon: '🤖',
     category: '效率工具',
-    desc: '在会话内嵌控制面板与硬开关，让主模型按需调度本机 DeepSeek Harness CLI 作为外部 Subagent 节省主模型 Token（默认关闭）',
+    desc: '在会话内嵌控制面板与硬开关，支持调度 DeepSeek Harness (dsh) / Codex CLI / OpenAI 兼容 API 三种引擎作为外部 Subagent 节省主模型额度（默认关闭）',
     defaultEnabled: false,
     conflictRisk: 'low',
   },
@@ -284,11 +284,13 @@ export const DEFAULT_SETTINGS = {
   officePreviewEnabled: true,
   // Module 11: Live Chain-of-Thought & Step Activity Ticker
   showLiveThoughtChain: true,
-  // Module 13: External CLI Subagent Orchestrator (DeepSeek Harness CLI)
+  // Module 13: Multi-Backend External Subagent Orchestrator (DSH / Codex CLI / OpenAI API)
   extSubagentEnabled: false,
   extSubagentGlobalEnabled: false,
-  extSubagentBackend: 'deepseek-harness',
+  extSubagentBackend: 'deepseek-harness', // 'deepseek-harness' | 'codex-cli' | 'openai-api'
   extSubagentDshPath: '',
+  extSubagentCodexPath: '',
+  extSubagentApiConnections: [],
   extSubagentAuthMode: 'desktop-models', // 'desktop-models' | 'auto' | 'deepseek-account' | 'deepseek-official'
   extSubagentProvider: '', // '' = auto-pick Desktop 0x free model
   extSubagentModel: '',
@@ -989,7 +991,7 @@ function oneOf(val, allowed, fallback) {
   return allowed.includes(val) ? val : fallback;
 }
 
-function sanitizeSettings(raw) {
+export function sanitizeSettings(raw) {
   const obj = raw && typeof raw === 'object' ? raw : {};
   const bool = (k, def) => (typeof obj[k] === 'boolean' ? obj[k] : def);
   const history = Array.isArray(obj.recentReveals)
@@ -1063,13 +1065,37 @@ function sanitizeSettings(raw) {
     showLiveThoughtChain: bool('showLiveThoughtChain', DEFAULT_SETTINGS.showLiveThoughtChain),
     extSubagentEnabled: bool('extSubagentEnabled', DEFAULT_SETTINGS.extSubagentEnabled),
     extSubagentGlobalEnabled: bool('extSubagentGlobalEnabled', DEFAULT_SETTINGS.extSubagentGlobalEnabled),
-    extSubagentBackend: oneOf(obj.extSubagentBackend, ['deepseek-harness', 'codex-cli'], DEFAULT_SETTINGS.extSubagentBackend),
+    extSubagentBackend: oneOf(obj.extSubagentBackend, ['deepseek-harness', 'codex-cli', 'openai-api'], DEFAULT_SETTINGS.extSubagentBackend),
     extSubagentDshPath: typeof obj.extSubagentDshPath === 'string' ? obj.extSubagentDshPath.trim().slice(0, 320) : DEFAULT_SETTINGS.extSubagentDshPath,
+    extSubagentCodexPath: typeof obj.extSubagentCodexPath === 'string' ? obj.extSubagentCodexPath.trim().slice(0, 320) : DEFAULT_SETTINGS.extSubagentCodexPath,
+    extSubagentApiConnections: Array.isArray(obj.extSubagentApiConnections)
+      ? obj.extSubagentApiConnections
+        .filter(c => c && typeof c === 'object' && typeof c.id === 'string' && typeof c.baseUrl === 'string')
+        .slice(0, 12)
+        .map(c => ({
+          id: String(c.id).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28),
+          name: String(c.name || c.id).trim().slice(0, 40),
+          baseUrl: String(c.baseUrl).trim().slice(0, 240),
+          wireApi: oneOf(c.wireApi, ['auto', 'chat', 'responses'], 'auto'),
+          reasoningEffort: oneOf(c.reasoningEffort, ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], ''),
+          models: Array.isArray(c.models)
+            ? c.models.slice(0, 120).map(m => (typeof m === 'string'
+              ? { id: m.trim().slice(0, 96), name: m.trim().slice(0, 96) }
+              : {
+                id: String(m?.id || '').trim().slice(0, 96),
+                name: String(m?.name || m?.id || '').trim().slice(0, 96),
+                ...(Number.isInteger(Number(m?.contextTokens)) && Number(m.contextTokens) > 0 ? { contextTokens: Number(m.contextTokens) } : {}),
+              })).filter(m => m.id)
+            : [],
+          enabled: c.enabled !== false,
+        }))
+        .filter(c => c.id && c.baseUrl)
+      : DEFAULT_SETTINGS.extSubagentApiConnections,
     extSubagentAuthMode: oneOf(obj.extSubagentAuthMode, ['desktop-models', 'auto', 'deepseek-account', 'deepseek-official'], DEFAULT_SETTINGS.extSubagentAuthMode),
-    extSubagentProvider: typeof obj.extSubagentProvider === 'string' && /^[a-zA-Z0-9._-]{0,64}$/.test(obj.extSubagentProvider.trim())
+    extSubagentProvider: typeof obj.extSubagentProvider === 'string' && /^[a-zA-Z0-9._-]{0,64}$/.test(obj.extSubagentProvider.trim()) && obj.extSubagentProvider.trim() !== 'chatgpt-siwc'
       ? obj.extSubagentProvider.trim()
       : DEFAULT_SETTINGS.extSubagentProvider,
-    extSubagentModel: typeof obj.extSubagentModel === 'string' && /^[a-zA-Z0-9._:/-]{0,96}$/.test(obj.extSubagentModel.trim())
+    extSubagentModel: typeof obj.extSubagentModel === 'string' && /^[a-zA-Z0-9._:/-]{0,96}$/.test(obj.extSubagentModel.trim()) && String(obj.extSubagentProvider || '').trim() !== 'chatgpt-siwc'
       ? obj.extSubagentModel.trim()
       : DEFAULT_SETTINGS.extSubagentModel,
     extSubagentRoutingPolicy: oneOf(obj.extSubagentRoutingPolicy, ['user-locked', 'orchestrator-free', 'orchestrator-any'], DEFAULT_SETTINGS.extSubagentRoutingPolicy),

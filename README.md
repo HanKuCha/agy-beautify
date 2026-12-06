@@ -8,7 +8,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Antigravity-2.0%2B-6366f1?style=flat-square" alt="Antigravity 2.0+" />
-    <img src="https://img.shields.io/badge/Version-2.2.1-10b981?style=flat-square" alt="Version 2.2.1" />
+    <img src="https://img.shields.io/badge/Version-2.3.0-10b981?style=flat-square" alt="Version 2.3.0" />
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-0ea5e9?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/Dependencies-Zero-38bdf8?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" />
@@ -17,7 +17,23 @@
 
 ---
 
-**AGY Beautify v2.2.1** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+**AGY Beautify v2.3.0** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
+
+## v2.3.0 重磅升级（三引擎多后端外部子代理 + 飞书长图/可见投递 + 全量深度汉化）
+
+- **🤖 外部子代理升级为「零侵入三引擎架构」（DSH / Codex CLI / OpenAI 兼容 API）**：
+  - **⚡ DeepSeek Harness CLI (`dsh`)**：修复 GitHub Issue #12——自动读取新版 DeepSeek Harness 官方原生模型（`deepseek-flash` / `deepseek-v4-pro`，兼容自动扫描 `app.asar`）、支持自由输入自定义 `provider::model`；
+  - **🧬 官方 OpenAI Codex CLI (`codex exec --json`)**：全新接入用户本机官方 Codex CLI，不碰也不转发任何 OpenAI Token；支持无引号跨平台安全参数（`-a never` / `--sandbox` / `exec resume`）、Windows 自动直调 npm `codex.js` 避免 `cmd.exe` 引号污染，并自动透传免 TUN 代理；
+  - **🔌 通用 OpenAI 兼容 API（纯 Node 零依赖内置沙箱工具循环）**：支持 `/chat/completions` 与 `/responses` 双协议 SSE 流式调用、自动拉取 `/models` 目录、6 大快捷预设（DeepSeek / OpenAI / OpenRouter / 硅基流动 / 本地 Ollama / LM Studio，本地端点自动识别免费免 Key）、API Key 独立 `0600` 加密隔离存储与日志脱敏、工作区越界防护及 429 防风控自动熔断；
+  - **🔒 会话开关严格隔离（Fixes #12）**：引入跨进程文件锁 `withStateFileLock`、按真实 `conversationId` 强绑定与新对话草稿预设 `pendingDraftOverride` 原子认领，彻底解决多会话切换时 Hook 与 Sidecar 并发覆写导致的开关错位。
+- **📱 飞书 / 企微远程控制体验升级**：
+  - **前台对话可见投递（`--as-user`）**：飞书 / 企微远程发出的消息优先通过官方 `agentapi send-message --as-user` 投递，直接以正常用户消息气泡呈现在 Antigravity 对话记录中（失败自动回退）；
+  - **📜 完整对话长截图（`/shot full` / `长截图` / 卡片按钮）**：支持自动滚动拼接当前会话完整长图，飞书卡片回调先 `<3s` 秒回 ACK 再异步推送高清拼接长图，彻底告别“只截到最后几行”。
+- **🔤 Antigravity 2.37+ 深度全量汉化**：
+  - 词典新增 180+ 条 Antigravity 2.37+ 新版界面词条（涵盖 Marketplace 商店分区、Settings 设置检索/环境变量/危险区、File Viewer 文件查看器、排队发送提示、账户隐私与快捷入口），支持大小写不敏感查词并拆分文本节点与属性选择器，使 `<input placeholder>` 同样精准汉化且不误伤正文与代码块。
+- **🔄 顶部醒目「检查更新」入口 & 稳定性加固**：
+  - 浮窗顶栏与侧边栏顶部新增醒目版本号标签与一键「🔄 检查更新 / ⬆ 升级」胶囊按钮；
+  - 全面加固 SSE / 子进程 `StringDecoder('utf8')` 防中文截断、流式请求中止与空闲超时清理、HTTP 暖会话历史截断按 `user` 轮边界对齐（杜绝孤立 `tool` 消息 400）、并发槽位异常回收，并将零依赖原生单测扩展至 **41 项**。
 
 ## v2.2.1 修复与升级（交互卡片 + 防抢跑精准推送）
 
@@ -84,8 +100,8 @@
 
 | 分类 | 模块 | 功能亮点 |
 | --- | --- | --- |
-| **远程控制** | **📱 飞书 & 企微智能机器人远程桥接** | 手机扫码一键建机器人并自动认主，免公网 IP；接入官方 `agentapi` 与 `ConversationService` 实现**真正后台静默对话**（`/list`、`/use 序号`、`/new`、`/status`、`/shot`、`/approve`、`/cancel`、`/dsh on\|off`），切换对话不打扰电脑桌面，完成自动推回干净正文与配额 |
-| **智能协作** | **🤖 外部 CLI 子代理编排** | 复用本机 DeepSeek Harness 桌面端内置 CLI 与免费模型池；v2.2.0 极简重构为「开关 + 选模型测通 + 3 档大白话模式 + 3 大一键编排配方」，支持真·2 路并行、140s 安全提前返回与主-子分工监控 |
+| **远程控制** | **📱 飞书 & 企微智能机器人远程桥接** | 手机扫码一键建机器人并自动认主，免公网 IP；支持 `--as-user` 前台可见消息投递、交互式项目/对话卡片、`/shot full` 完整对话拼接长图与防抢跑精准推送 |
+| **智能协作** | **🤖 多后端外部子代理编排** | 纯原生零侵入三引擎：**DeepSeek Harness CLI**（桌面 0x 免费池 + 原生 `deepseek-flash`/`deepseek-v4-pro`）+ **官方 OpenAI Codex CLI** + **通用 OpenAI 兼容 API**（内置沙箱工具循环与 6 大预设），支持真·2 路并行、严格会话开关隔离与主-子分工监控 |
 | **视觉美学** | **🎨 液态玻璃与壁纸美化** | `跟随系统 / 浅色 / 深色` 一键切换，6 套精选氛围预设（含赛博霓虹高清夜城壁纸、森屿自然与 8 档自动配对字体包）；`液态玻璃 / 轻柔磨砂 / 纯净实体` 材质、宽表防溢出、支持选图/拖拽/`Ctrl+V / ⌘V` 与 `~/` 路径导入；关闭即 100% 零样式残留 |
 | **视觉美学** | **🔤 全界面自动汉化** | 覆盖顶部菜单、设置全分页、自定义与自动化任务的实时简体中文汉化（跳过对话正文与代码块，关闭即刻还原英文） |
 | **交互增强** | **✦ Gemini 星尘模型滑条** | 输入框正上方悬浮星尘滑条切思考深度与模型家族（`Shift+点击` 开原生菜单） |

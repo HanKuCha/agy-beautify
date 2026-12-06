@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ZH_EXACT, ZH_PATTERNS } from './i18n_dict.mjs';
+import { ZH_ATTR_PATTERNS, ZH_EXACT, ZH_PATTERNS } from './i18n_dict.mjs';
 import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
 
 const INSTANCE_TS = Date.now();
@@ -294,6 +294,7 @@ function pageInstallBeautifyRuntime(
   bindingName,
   zhExact,
   zhPatterns,
+  zhAttrPatterns,
   initialSettings,
   inspectQueuedItemIsCompactFn,
   evaluateAutoCompactGuardFn,
@@ -1919,19 +1920,38 @@ function pageInstallBeautifyRuntime(
 
   // ---------------- Module 2: Auto Chinese Localization ----------------
   const compiledPatterns = zhPatterns.map(([p, r]) => [new RegExp(p), r]);
+  const compiledAttrPatterns = (Array.isArray(zhAttrPatterns) ? zhAttrPatterns : []).map(([p, r]) => [new RegExp(p), r]);
+  const zhExactLower = new Map();
+  for (const [k, v] of Object.entries(zhExact || {})) {
+    const lk = k.toLowerCase();
+    if (!zhExactLower.has(lk)) zhExactLower.set(lk, v);
+  }
   const origTextMap = new WeakMap();
   const origAttrMap = new WeakMap();
-  const i18nSkipSelector = 'style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], code, pre, textarea, input, [contenteditable="true"], #agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-dsh-host, #agy-beautify-dsh-drawer-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock, .agy-office-preview-host, .agy-thought-stream-host';
+  const agyOwnUiSel = '#agy-beautify-model-host, #agy-beautify-studio-host, #agy-beautify-capsule-host, #agy-beautify-dsh-host, #agy-beautify-dsh-drawer-host, #agy-beautify-menu-host, #agy-beautify-toast-host, #agy-beautify-monitor-nav, #agy-beautify-monitor-overlay, #agy-beautify-sidebar-dock, .agy-office-preview-host, .agy-thought-stream-host';
+  // Text walker skips user content, code/file viewers, editors, project folder names, and inputs
+  const i18nTextSkipSelector = `style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], [data-testid="project-header"], [data-testid="artifact-row"], .file-viewer-root, .monaco-editor, .cm-editor, .xterm, code, pre, textarea, input, [contenteditable="true"], ${agyOwnUiSel}`;
+  // Attribute walker must NOT skip input/textarea/[contenteditable="true"] so placeholders & aria-labels translate!
+  const i18nAttrSkipSelector = `style, script, noscript, [data-testid="planner-response-text"], [data-testid="user-message-content"], [data-testid="artifact-row"], code, pre, ${agyOwnUiSel}`;
 
-  const translateStr = raw => {
+  const translateStr = (raw, isAttr = false) => {
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.length > 360) return null;
     if (Object.prototype.hasOwnProperty.call(zhExact, trimmed)) {
       return raw.replace(trimmed, zhExact[trimmed]);
     }
+    if (trimmed.length >= 3) {
+      const ci = zhExactLower.get(trimmed.toLowerCase());
+      if (ci) return raw.replace(trimmed, ci);
+    }
     for (const [re, rep] of compiledPatterns) {
       if (re.test(trimmed)) return raw.replace(trimmed, trimmed.replace(re, rep));
+    }
+    if (isAttr) {
+      for (const [re, rep] of compiledAttrPatterns) {
+        if (re.test(trimmed)) return raw.replace(trimmed, trimmed.replace(re, rep));
+      }
     }
     return null;
   };
@@ -1942,20 +1962,22 @@ function pageInstallBeautifyRuntime(
     let node;
     while ((node = walker.nextNode())) {
       const parent = node.parentElement;
-      if (!parent || parent.closest(i18nSkipSelector)) continue;
+      if (!parent || parent.closest(i18nTextSkipSelector)) continue;
+      // Protect code lines inside File Viewer while still translating its header chrome
+      if (parent.closest('[aria-label="File Viewer"], [aria-label="文件查看器"]') && !parent.closest('[aria-label="File Viewer header"], [aria-label="文件查看器顶栏"]')) continue;
       const cur = node.nodeValue || '';
-      const translated = translateStr(cur);
+      const translated = translateStr(cur, false);
       if (translated && translated !== cur) {
         if (!origTextMap.has(node)) origTextMap.set(node, cur);
         node.nodeValue = translated;
       }
     }
-    for (const el of root.querySelectorAll?.('[aria-label], [placeholder], [title]') || []) {
-      if (el.closest(i18nSkipSelector)) continue;
-      for (const attr of ['aria-label', 'placeholder', 'title']) {
+    for (const el of root.querySelectorAll?.('[aria-label], [placeholder], [data-placeholder], [title], [data-tooltip-content]') || []) {
+      if (el.closest(i18nAttrSkipSelector)) continue;
+      for (const attr of ['aria-label', 'placeholder', 'data-placeholder', 'title', 'data-tooltip-content']) {
         const val = el.getAttribute(attr);
         if (!val) continue;
-        const t = translateStr(val);
+        const t = translateStr(val, true);
         if (t && t !== val) {
           let rec = origAttrMap.get(el);
           if (!rec) { rec = {}; origAttrMap.set(el, rec); }
@@ -1975,7 +1997,7 @@ function pageInstallBeautifyRuntime(
         origTextMap.delete(node);
       }
     }
-    for (const el of document.querySelectorAll('[aria-label], [placeholder], [title]')) {
+    for (const el of document.querySelectorAll('[aria-label], [placeholder], [data-placeholder], [title], [data-tooltip-content]')) {
       const rec = origAttrMap.get(el);
       if (!rec) continue;
       for (const [k, v] of Object.entries(rec)) el.setAttribute(k, v);
@@ -3245,7 +3267,7 @@ function pageInstallBeautifyRuntime(
       }
       .studio {
         position: fixed;
-        width: 332px;
+        width: 342px;
         max-height: calc(100vh - 72px);
         overflow-y: auto;
         pointer-events: auto;
@@ -3264,20 +3286,44 @@ function pageInstallBeautifyRuntime(
       .studio.entering { animation: popIn 150ms cubic-bezier(.16,1,.3,1); }
       .hdr {
         display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .hdr-top {
+        display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        margin-bottom: 9px;
       }
-      .brand { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 12.5px; }
+      .brand { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 12.5px; min-width: 0; }
+      .ver-tag {
+        font-size: 10px; font-weight: 600;
+        color: ${dark ? '#94a3b8' : '#64748b'};
+        padding: 1px 5px; border-radius: 6px;
+        background: ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.05)'};
+      }
       .upd-pill {
-        border: 1px solid rgba(52,211,153,0.52);
-        background: ${dark ? 'rgba(16,185,129,0.22)' : 'rgba(5,150,105,0.14)'};
-        color: ${dark ? '#6ee7b7' : '#047857'};
-        border-radius: 999px; padding: 2px 7px; font-size: 10px; font-weight: 700;
-        cursor: pointer; white-space: nowrap; transition: filter .12s ease;
+        border: 1px solid ${dark ? 'rgba(129,140,248,0.48)' : 'rgba(79,70,229,0.34)'};
+        background: ${dark ? 'rgba(79,70,229,0.22)' : 'rgba(79,70,229,0.10)'};
+        color: ${dark ? '#c7d2fe' : '#3730a3'};
+        border-radius: 999px; padding: 3px 9px; font-size: 10.5px; font-weight: 700;
+        cursor: pointer; white-space: nowrap; transition: all .12s ease;
+        display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
       }
-      .upd-pill:hover { filter: brightness(1.12); }
+      .upd-pill.has-upd {
+        border-color: rgba(52,211,153,0.62);
+        background: ${dark ? 'linear-gradient(135deg, rgba(16,185,129,0.30), rgba(6,182,212,0.26))' : 'linear-gradient(135deg, rgba(16,185,129,0.18), rgba(6,182,212,0.16))'};
+        color: ${dark ? '#6ee7b7' : '#047857'};
+        box-shadow: 0 0 10px rgba(16,185,129,0.22);
+      }
+      .upd-pill.is-ok {
+        border-color: rgba(52,211,153,0.36);
+        background: ${dark ? 'rgba(16,185,129,0.12)' : 'rgba(16,185,129,0.09)'};
+        color: ${dark ? '#86efac' : '#047857'};
+      }
+      .upd-pill:hover { filter: brightness(1.12); transform: translateY(-0.5px); }
+      .upd-pill:disabled { opacity: 0.7; cursor: wait; }
       .upd-foot {
         margin-top: 8px; padding-top: 7px;
         border-top: 1px solid ${dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.08)'};
@@ -3285,22 +3331,27 @@ function pageInstallBeautifyRuntime(
         font-size: 10.5px; color: ${dark ? '#94a3b8' : '#64748b'};
       }
       .upd-link {
-        border: 0; background: transparent; padding: 0; cursor: pointer;
-        color: ${dark ? '#93c5fd' : '#2563eb'}; font-size: 10.5px; font-weight: 600;
+        border: 1px solid ${dark ? 'rgba(129,140,248,0.42)' : 'rgba(79,70,229,0.28)'};
+        background: ${dark ? 'rgba(79,70,229,0.18)' : 'rgba(79,70,229,0.08)'};
+        padding: 2.5px 9px; border-radius: 999px; cursor: pointer;
+        color: ${dark ? '#c7d2fe' : '#3730a3'}; font-size: 10.5px; font-weight: 600;
+        transition: all .12s ease;
       }
-      .upd-link:hover { text-decoration: underline; }
+      .upd-link:hover { filter: brightness(1.12); }
       .spark {
         width: 20px; height: 20px; border-radius: 7px;
         background: linear-gradient(135deg, #2563eb, #7c3aed, #06b6d4);
         display: grid; place-items: center; color: #fff; font-size: 11px;
       }
       .tabs {
-        display: inline-flex; padding: 2px; border-radius: 9px;
+        display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
+        padding: 3px; border-radius: 10px;
         background: ${dark ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.06)'};
       }
       .tab {
         border: 0; background: transparent; color: ${dark ? '#94a3b8' : '#64748b'};
-        padding: 3px 9px; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+        padding: 4px 6px; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+        text-align: center; white-space: nowrap;
       }
       .tab.on {
         background: ${dark ? 'rgba(99,102,241,0.38)' : '#ffffff'};
@@ -3468,25 +3519,66 @@ function pageInstallBeautifyRuntime(
 
     const hdr = document.createElement('div');
     hdr.className = 'hdr';
+    const hdrTop = document.createElement('div');
+    hdrTop.className = 'hdr-top';
     const upd = telemetry?.update;
     const brandWrap = document.createElement('div');
     brandWrap.className = 'brand';
-    brandWrap.innerHTML = `<span class="spark">✦</span><span>AGY Beautify</span>`;
-    if (upd?.hasUpdate && upd.latestVersion) {
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'upd-pill';
-      upBtn.textContent = upd.status === 'updating' ? '更新中...' : `⬆ v${upd.latestVersion}`;
+    const verBadge = upd?.currentVersion ? `<span class="ver-tag">v${escHtml(upd.currentVersion)}</span>` : '';
+    brandWrap.innerHTML = `<span class="spark">✦</span><span>AGY Beautify</span>${verBadge}`;
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    if (upd?.status === 'updating') {
+      upBtn.className = 'upd-pill has-upd';
+      upBtn.disabled = true;
+      upBtn.textContent = '⏳ 更新中...';
+      upBtn.title = '正在下载并校验更新包，完成后自动热重载';
+    } else if (upd?.hasUpdate && upd.latestVersion) {
+      upBtn.className = 'upd-pill has-upd';
+      upBtn.textContent = `⬆ 升级 v${upd.latestVersion}`;
       upBtn.title = `发现新版本 v${upd.latestVersion}（当前 v${upd.currentVersion || ''}），点击一键下载更新并自动重载`;
       upBtn.onclick = () => {
-        if (upd.status === 'updating') return;
-        upBtn.textContent = '更新中...';
+        upBtn.disabled = true;
+        upBtn.textContent = '⏳ 更新中...';
         showToast(`正在从 GitHub 下载并安装 v${upd.latestVersion}...`);
         invokeSidecar({ action: 'installUpdate' });
       };
-      brandWrap.appendChild(upBtn);
+    } else if (upd?.status === 'checking') {
+      upBtn.className = 'upd-pill';
+      upBtn.disabled = true;
+      upBtn.textContent = '⏳ 检查中...';
+      upBtn.title = '正在连接 GitHub Releases 检查最新版本';
+    } else if (upd?.status === 'up-to-date') {
+      upBtn.className = 'upd-pill is-ok';
+      upBtn.textContent = '✓ 已是最新 · 复查';
+      upBtn.title = `当前 v${upd.currentVersion || ''} 已是最新版，点击立即重新检查 GitHub Releases`;
+      upBtn.onclick = () => {
+        upBtn.disabled = true;
+        upBtn.textContent = '⏳ 检查中...';
+        invokeSidecar({ action: 'checkUpdate' });
+      };
+    } else if (upd?.status === 'error') {
+      upBtn.className = 'upd-pill';
+      upBtn.textContent = '↻ 重试检查更新';
+      upBtn.title = upd.error ? `上次检查失败：${upd.error}，点击重试` : '点击检查 GitHub 最新版本';
+      upBtn.onclick = () => {
+        upBtn.disabled = true;
+        upBtn.textContent = '⏳ 检查中...';
+        invokeSidecar({ action: 'checkUpdate' });
+      };
+    } else {
+      upBtn.className = 'upd-pill';
+      upBtn.textContent = '🔄 检查更新';
+      upBtn.title = '从 GitHub Releases 检查最新版本并支持一键热更新';
+      upBtn.onclick = () => {
+        upBtn.disabled = true;
+        upBtn.textContent = '⏳ 检查中...';
+        invokeSidecar({ action: 'checkUpdate' });
+      };
     }
-    hdr.appendChild(brandWrap);
+    hdrTop.append(brandWrap, upBtn);
+    hdr.appendChild(hdrTop);
     const tabs = document.createElement('div');
     tabs.className = 'tabs';
     for (const [id, lbl] of [['beautify', '快捷美化'], ['usage', '用量速览']]) {
@@ -4034,8 +4126,10 @@ function pageInstallBeautifyRuntime(
         : upd?.status === 'updating'
           ? '正在更新...'
           : upd?.status === 'checking'
-            ? '正在检查...'
-            : curVer;
+            ? '正在检查更新...'
+            : upd?.status === 'up-to-date'
+              ? `${curVer} · 已是最新`
+              : curVer;
       uFoot.innerHTML = `<span>${escHtml(stTxt)}</span>`;
       const actLink = document.createElement('button');
       actLink.type = 'button';
@@ -4048,7 +4142,7 @@ function pageInstallBeautifyRuntime(
           invokeSidecar({ action: 'installUpdate' });
         };
       } else {
-        actLink.textContent = '检查更新';
+        actLink.textContent = '🔄 检查更新';
         actLink.onclick = () => {
           actLink.textContent = '检查中...';
           invokeSidecar({ action: 'checkUpdate' });
@@ -4263,12 +4357,30 @@ function pageInstallBeautifyRuntime(
   let dshDrawerResumeSid = '';
   let dshDrawerRoleId = '';
 
+  let lastSyncedDshConvId = null;
+
+  // Strictly bind to the live DOM conversationId; empty string means a brand-new unsent draft (NEVER hijack previous conv!)
   const getActiveDshConvId = () => {
     try {
-      const id = api.readConversationId?.() || '';
-      if (id) return id;
+      return api.readConversationId?.() || '';
     } catch {}
-    return telemetry?.extSubagent?.conversationId || '';
+    return '';
+  };
+
+  const resolveLocalDshEffective = (ext, liveConvId) => {
+    if (!ext || !ext.moduleEnabled) return false;
+    const cid = String(liveConvId || '').trim();
+    if (cid) {
+      if (ext.sessionOverrides && Object.prototype.hasOwnProperty.call(ext.sessionOverrides, cid)) {
+        return Boolean(ext.sessionOverrides[cid]);
+      }
+      if (ext.conversationId === cid && typeof ext.effective === 'boolean') {
+        return ext.effective;
+      }
+      return Boolean(ext.globalEnabled);
+    }
+    if (typeof ext.pendingDraftOverride === 'boolean') return ext.pendingDraftOverride;
+    return Boolean(ext.globalEnabled);
   };
 
   const insertTextToMainComposer = (text, toastMsg = '✓ 已填入当前对话框，按回车即可发送') => {
@@ -4629,7 +4741,7 @@ function pageInstallBeautifyRuntime(
     const ext = telemetry?.extSubagent || {};
     const mon = telemetry?.taskMonitor || null;
     const convId = getActiveDshConvId();
-    const effOn = Boolean(ext.effective);
+    const effOn = resolveLocalDshEffective(ext, convId);
     const runCnt = Number(ext.runningCount) || 0;
     const det = ext.detected || {};
     const cat = ext.catalog || { models: [], freeCount: 0, totalCount: 0 };
@@ -4638,10 +4750,10 @@ function pageInstallBeautifyRuntime(
       : (Array.isArray(ext.recentJobs) ? ext.recentJobs : []);
 
     const bodySig = JSON.stringify([
-      convId, effOn, ext.globalEnabled, ext.dshModelKey, ext.modelRoutingPolicy,
+      convId, effOn, ext.globalEnabled, ext.backend, ext.effectiveBackend, ext.dshModelKey, ext.modelRoutingPolicy,
       ext.orchestrationMode, ext.autoSessionReuse, ext.warmSessions, ext.convStats,
       ext.permissionMode, ext.maxConcurrent, ext.cooldownSec, ext.circuitBreakers,
-      runCnt, det.installed, det.desktopFreeModelCount, det.mode, ext.lastPing,
+      runCnt, det.installed, det.desktopFreeModelCount, det.mode, ext.codexDetected?.installed, ext.lastPing,
       dshDrawerPinned, dshDrawerModelFilter, dshDrawerResumeSid, dshDrawerRoleId,
       cat.totalCount, jobs.slice(0, 6),
       mon?.main?.totalTokens, mon?.main?.directToolCount, mon?.main?.dshDispatchCount,
@@ -4657,7 +4769,7 @@ function pageInstallBeautifyRuntime(
       hdrBadge.className = 'pill-st ' + (runCnt > 0 ? 'run' : effOn ? 'on' : 'off');
     }
     if (convTag) {
-      convTag.textContent = convId ? `附属会话 ${convId.slice(0, 8)}` : '附属当前会话';
+      convTag.textContent = convId ? `附属会话 ${convId.slice(0, 8)}` : '新对话草稿（发首条自动绑定）';
     }
     if (pinBtn) {
       pinBtn.classList.toggle('active', dshDrawerPinned);
@@ -4688,24 +4800,34 @@ function pageInstallBeautifyRuntime(
       return score(a) - score(b);
     });
     const modelOptsHtml = sortedModels.map(m => {
-      const tag = m.free && !m.isPaidOfficial
-        ? '🟢 免费 · '
-        : m.isPaidOfficial
-          ? '🔴 官方 · '
-          : m.creditMultiplier !== null && m.creditMultiplier !== undefined
-            ? `🟡 ${m.creditMultiplier}x · `
-            : '🔵 ';
+      const tag = (m.backend === 'codex-cli' || m.provider === 'codex-cli')
+        ? '🧬 Codex · '
+        : (m.backend === 'openai-api' || String(m.provider || '').startsWith('api-'))
+          ? (m.free ? '🟢 本地API · ' : '🔌 API · ')
+          : m.free && !m.isPaidOfficial
+            ? '🟢 免费 · '
+            : m.isPaidOfficial
+              ? '🔴 官方 · '
+              : m.creditMultiplier !== null && m.creditMultiplier !== undefined
+                ? `🟡 ${m.creditMultiplier}x · `
+                : '🔵 ';
       return `<option value="${escHtml(m.key)}" ${m.key === curKey ? 'selected' : ''}>${escHtml(tag + (m.name || m.id) + ' (' + m.provider + ')')}</option>`;
-    }).join('') || `<option value="${escHtml(curKey)}">${escHtml(curKey || '未发现模型（请先打开 DSH 桌面端）')}</option>`;
+    }).join('') || `<option value="${escHtml(curKey)}">${escHtml(curKey || '请在侧边栏配置 DSH / Codex / OpenAI API')}</option>`;
 
     const breakers = Object.entries(ext.circuitBreakers || {});
     const breakerHtml = breakers.length
       ? `<div class="brk-bar"><span>🛡️ 熔断冷却：${breakers.map(([p, i]) => `${escHtml(p)} (${i.remainSec}s)`).join(', ')}</span><button type="button" class="mini-btn" id="dshResetBrk">重置</button></div>`
       : '';
 
-    const authLine = !det.installed
-      ? '⚠ 未检测到 DSH CLI，请先安装登录 DeepSeek Harness 桌面端'
-      : `✓ 已连 DSH (${det.desktopFreeModelCount || 0} 免费 / ${det.desktopModelCount || 0} 模型)${convHitLabel}`;
+    const effBk = ext.effectiveBackend || ext.backend || 'deepseek-harness';
+    const codexDet = ext.codexDetected || {};
+    const authLine = effBk === 'codex-cli'
+      ? (codexDet.installed ? `✓ 官方 Codex CLI 已就绪${convHitLabel}` : '⚠ 未检测到本机 codex CLI，请安装 @openai/codex')
+      : effBk === 'openai-api'
+        ? `✓ 通用 OpenAI 兼容 API 已就绪${convHitLabel}`
+        : (!det.installed
+          ? '⚠ 未检测到 DSH CLI（可在侧边栏切换至 Codex / OpenAI API）'
+          : `✓ 已连 DSH (${det.desktopFreeModelCount || 0} 免费 / ${det.desktopModelCount || 0} 模型)${convHitLabel}`);
 
     const modeKey = perm === 'danger-full-access' ? 'auto' : (perm === 'workspace-write' ? 'code' : 'research');
     const recipeBtnsHtml = DSH_RECIPES.map(r =>
@@ -4821,7 +4943,24 @@ function pageInstallBeautifyRuntime(
     `;
 
     const sw = bodyEl.querySelector('#dshToggleSess');
-    if (sw) sw.onchange = () => invokeSidecar({ action: 'extSubagentToggleSession', conversationId: convId, enabled: sw.checked });
+    if (sw) {
+      sw.onchange = () => {
+        const nextChecked = Boolean(sw.checked);
+        if (telemetry?.extSubagent) {
+          if (convId) {
+            telemetry.extSubagent.sessionOverrides = { ...(telemetry.extSubagent.sessionOverrides || {}), [convId]: nextChecked };
+          } else {
+            telemetry.extSubagent.pendingDraftOverride = nextChecked;
+          }
+          if (nextChecked) telemetry.extSubagent.moduleEnabled = true;
+          telemetry.extSubagent.effective = nextChecked;
+          lastDshPillSig = '';
+          lastDshDrawerBodySig = '';
+          syncDshSubagentPill();
+        }
+        invokeSidecar({ action: 'extSubagentToggleSession', conversationId: convId, enabled: nextChecked });
+      };
+    }
     const sel = bodyEl.querySelector('#dshModelSel');
     if (sel) sel.onchange = () => invokeSidecar({ action: 'extSubagentSetPolicy', conversationId: convId, modelKey: sel.value, routingPolicy: 'user-locked' });
     for (const mb of bodyEl.querySelectorAll('[data-dsh-mode]')) {
@@ -5080,12 +5219,19 @@ function pageInstallBeautifyRuntime(
       lastDshPillSig = '';
     }
     const ext = telemetry?.extSubagent || {};
-    const effOn = Boolean(ext.effective);
+    const liveConvId = getActiveDshConvId();
+    if (lastSyncedDshConvId !== null && liveConvId !== lastSyncedDshConvId) {
+      lastSyncedDshConvId = liveConvId;
+      invokeSidecar({ action: 'extSubagentSyncConv', conversationId: liveConvId });
+    } else if (lastSyncedDshConvId === null) {
+      lastSyncedDshConvId = liveConvId;
+    }
+    const effOn = resolveLocalDshEffective(ext, liveConvId);
     const runCnt = Number(ext.runningCount) || 0;
     const dark = isDarkTheme();
     const skin = settings.themeSkin || 'default';
     const activeFont = getActiveFontPack();
-    const sig = `${dark}:${skin}:${activeFont.key}:${effOn}:${runCnt}:${ext.dshModel || ''}:${ext.permissionMode || ''}`;
+    const sig = `${dark}:${skin}:${activeFont.key}:${liveConvId}:${effOn}:${runCnt}:${ext.dshModel || ''}:${ext.permissionMode || ''}`;
     if (sig !== lastDshPillSig) {
       lastDshPillSig = sig;
       const isPixel = skin === 'pixel-art';
@@ -6457,7 +6603,9 @@ function pageInstallBeautifyRuntime(
             <button type="button" data-p="month" class="${monitorPeriod === 'month' ? 'on' : ''}">近 30 天</button>
             <button type="button" data-p="all" class="${monitorPeriod === 'all' ? 'on' : ''}">全部</button>
           </div>
-          ${telemetry?.update?.hasUpdate ? `<button type="button" class="act-btn" id="monUpdate" style="border-color:rgba(52,211,153,0.55);color:${dark ? '#6ee7b7' : '#047857'};" title="发现新版本 v${escHtml(telemetry.update.latestVersion)}，点击一键下载更新">${telemetry.update.status === 'updating' ? '更新中...' : `⬆ 更新 v${escHtml(telemetry.update.latestVersion)}`}</button>` : ''}
+          ${telemetry?.update?.hasUpdate
+            ? `<button type="button" class="act-btn" id="monUpdate" style="border-color:rgba(52,211,153,0.55);color:${dark ? '#6ee7b7' : '#047857'};" title="发现新版本 v${escHtml(telemetry.update.latestVersion)}，点击一键下载更新">${telemetry.update.status === 'updating' ? '⏳ 更新中...' : `⬆ 更新 v${escHtml(telemetry.update.latestVersion)}`}</button>`
+            : `<button type="button" class="act-btn" id="monUpdate" title="从 GitHub Releases 检查插件最新版本">${telemetry?.update?.status === 'checking' ? '⏳ 检查中...' : telemetry?.update?.status === 'up-to-date' ? `✓ v${escHtml(telemetry.update.currentVersion || '')} 最新` : '🔄 检查更新'}</button>`}
           <button type="button" class="act-btn" id="monRefresh">↻ 刷新</button>
           <button type="button" class="act-btn" id="monClose">✕ 返回对话</button>
         </div>
@@ -6482,9 +6630,14 @@ function pageInstallBeautifyRuntime(
     }
     container.querySelector('#monUpdate')?.addEventListener('click', ev => {
       const btn = ev.currentTarget;
-      btn.textContent = '更新中...';
-      showToast(`正在从 GitHub 下载并安装 v${telemetry?.update?.latestVersion || ''}...`);
-      invokeSidecar({ action: 'installUpdate' });
+      if (telemetry?.update?.hasUpdate) {
+        btn.textContent = '⏳ 更新中...';
+        showToast(`正在从 GitHub 下载并安装 v${telemetry?.update?.latestVersion || ''}...`);
+        invokeSidecar({ action: 'installUpdate' });
+      } else {
+        btn.textContent = '⏳ 检查中...';
+        invokeSidecar({ action: 'checkUpdate' });
+      }
     });
     container.querySelector('#monRefresh').onclick = () => {
       invokeSidecar({ action: 'refreshDashboard' });
@@ -9404,9 +9557,9 @@ function buildRuntimeBundle(owner, initialSettings) {
   const qHelperSrc = inspectQueuedItemIsCompact.toString();
   const guardHelperSrc = evaluateAutoCompactGuard.toString();
   const styleHelperSrc = isForeignThemeStyle.toString();
-  const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS);
+  const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS) + JSON.stringify(ZH_ATTR_PATTERNS);
   const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + dictSrc).digest('hex').slice(0, 16);
-  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}))`;
+  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(ZH_ATTR_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}))`;
   return { code, hash };
 }
 
@@ -9854,12 +10007,210 @@ export function startBeautifyInjector({
     return null;
   };
 
-  const captureRemoteScreenshot = async () => {
+  const captureRemoteScreenshot = async ({ mode = 'viewport', maxTiles = 10 } = {}) => {
     const ordered = await pickRemoteEntries();
     for (const entry of ordered) {
       try {
-        const res = await command(entry, 'Page.captureScreenshot', { format: 'jpeg', quality: 76 });
-        if (res?.data) return { ok: true, buffer: Buffer.from(res.data, 'base64') };
+        if (mode !== 'full') {
+          const res = await command(entry, 'Page.captureScreenshot', { format: 'jpeg', quality: 76 });
+          if (res?.data) return { ok: true, buffer: Buffer.from(res.data, 'base64'), mode: 'viewport', tiles: 1 };
+          continue;
+        }
+        // Full-conversation stitched long screenshot: crop cleanly to the message column
+        // (excluding floating Overview panel & bottom composer), scroll step by step, restore scrollTop in finally.
+        const layout = await evaluate(entry, entry.context, `(() => {
+          const conv = document.querySelector('[data-testid="conversation-view"]');
+          let scroller = conv?.querySelector('[data-testid="autoscroll-viewport"]') || null;
+          if (!scroller && conv) {
+            let best = null;
+            let bestH = 0;
+            for (const el of [conv, ...conv.querySelectorAll('*')]) {
+              const cs = getComputedStyle(el);
+              if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20 && el.clientHeight > bestH) {
+                best = el;
+                bestH = el.clientHeight;
+              }
+            }
+            scroller = best;
+          }
+          if (!scroller) return null;
+          const r = scroller.getBoundingClientRect();
+          if (r.width < 120 || r.height < 120) return null;
+          // Measure centered message column so floating Overview panel & side rails never duplicate across tiles
+          let minX = Infinity;
+          let maxX = 0;
+          for (const m of scroller.querySelectorAll('[data-testid="agent-response"], [data-testid="user-message"]')) {
+            const mr = m.getBoundingClientRect();
+            if (mr.width > 40) {
+              minX = Math.min(minX, mr.left);
+              maxX = Math.max(maxX, mr.right);
+            }
+          }
+          const clipX = Number.isFinite(minX) && maxX > minX
+            ? Math.max(Math.round(r.left), Math.round(minX) - 24)
+            : Math.max(0, Math.round(r.left));
+          const clipRight = Number.isFinite(minX) && maxX > minX
+            ? Math.min(Math.round(r.right), Math.round(maxX) + 24)
+            : Math.round(r.right);
+          const composer = document.querySelector('[data-testid="agent-input-box"]');
+          const compRect = composer ? composer.getBoundingClientRect() : null;
+          const clipY = Math.max(0, Math.round(r.top));
+          const clipBottom = (compRect && compRect.top > clipY + 140 && compRect.top < r.bottom)
+            ? Math.round(compRect.top) - 10
+            : Math.round(r.bottom);
+          const clipW = Math.max(200, clipRight - clipX);
+          const clipH = Math.max(160, clipBottom - clipY);
+          const loadOlderBtn = scroller.querySelector('[data-testid="load-older-messages-button"]');
+          const minTop = loadOlderBtn ? Math.min(120, Math.max(48, Math.round(loadOlderBtn.offsetTop + loadOlderBtn.offsetHeight + 12))) : 0;
+          return {
+            x: clipX,
+            y: clipY,
+            w: clipW,
+            h: clipH,
+            minTop,
+            scrollHeight: Math.round(scroller.scrollHeight),
+            clientHeight: Math.round(scroller.clientHeight),
+            origScrollTop: Math.round(scroller.scrollTop),
+          };
+        })()`, 6000);
+
+        if (!layout || layout.scrollHeight <= layout.clientHeight + 40) {
+          const clip = layout ? { x: layout.x, y: layout.y, width: layout.w, height: layout.h, scale: 1 } : undefined;
+          const res = await command(entry, 'Page.captureScreenshot', { format: 'jpeg', quality: 82, ...(clip ? { clip } : {}) });
+          if (res?.data) return { ok: true, buffer: Buffer.from(res.data, 'base64'), mode: 'full', tiles: 1, totalHeight: layout?.h || 0, truncatedTop: false };
+          continue;
+        }
+
+        const capTiles = Math.max(2, Math.min(12, Number(maxTiles) || 10));
+        // Step by visible clip height minus 24px safety margin so every line is covered cleanly
+        const stepH = Math.max(160, layout.h - 24);
+        const maxCaptureHeight = stepH * capTiles;
+        const maxScrollTop = Math.max(0, layout.scrollHeight - layout.clientHeight);
+        const safeFloor = Math.min(maxScrollTop, Number(layout.minTop) || 0);
+        const startTop = layout.scrollHeight > maxCaptureHeight
+          ? Math.max(safeFloor, layout.scrollHeight - maxCaptureHeight)
+          : safeFloor;
+        const truncatedTop = startTop > safeFloor;
+        const stops = [];
+        for (let pos = startTop; pos < maxScrollTop; pos += stepH) {
+          stops.push(Math.round(pos));
+          if (stops.length >= capTiles - 1) break;
+        }
+        if (stops.length === 0 || stops[stops.length - 1] !== maxScrollTop) {
+          stops.push(maxScrollTop);
+        }
+
+        const capturedTiles = [];
+        try {
+          // Disengage auto-scroll latch cleanly and temporarily hide floating scroll-to-bottom pill
+          await evaluate(entry, entry.context, `(() => {
+            const conv = document.querySelector('[data-testid="conversation-view"]');
+            const sc = conv?.querySelector('[data-testid="autoscroll-viewport"]');
+            if (!sc) return;
+            sc.dataset.agyPrevScrollBeh = sc.style.scrollBehavior || '';
+            sc.style.scrollBehavior = 'auto';
+            try { sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true })); } catch {}
+            for (const b of document.querySelectorAll('button[aria-label*="Scroll to Bottom" i], button[aria-label*="滚动到底部"]')) {
+              b.dataset.agyPrevVis = b.style.visibility || '';
+              b.style.visibility = 'hidden';
+            }
+          })()`, 4000);
+
+          for (let i = 0; i < stops.length; i++) {
+            const targetTop = stops[i];
+            const actualTop = await evaluate(entry, entry.context, `(async () => {
+              const conv = document.querySelector('[data-testid="conversation-view"]');
+              const sc = conv?.querySelector('[data-testid="autoscroll-viewport"]') || [...(conv?.querySelectorAll('*') || [])].find(el => {
+                const cs = getComputedStyle(el);
+                return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20;
+              });
+              if (!sc) return -1;
+              sc.scrollTo({ top: ${targetTop}, behavior: 'instant' });
+              await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+              if (Math.abs(sc.scrollTop - ${targetTop}) > 40) {
+                sc.scrollTo({ top: ${targetTop}, behavior: 'instant' });
+                await new Promise(r => requestAnimationFrame(r));
+              }
+              return Math.round(sc.scrollTop);
+            })()`, 5000, { awaitPromise: true });
+            const resolvedTop = actualTop >= 0 ? actualTop : targetTop;
+            if (capturedTiles.length && Math.abs(resolvedTop - capturedTiles[capturedTiles.length - 1].top) < 16) {
+              continue;
+            }
+            const shotRes = await command(entry, 'Page.captureScreenshot', {
+              format: 'jpeg',
+              quality: 80,
+              clip: { x: layout.x, y: layout.y, width: layout.w, height: layout.h, scale: 1 },
+            });
+            if (shotRes?.data) {
+              capturedTiles.push({ top: resolvedTop, b64: shotRes.data });
+            }
+          }
+        } finally {
+          await evaluate(entry, entry.context, `(() => {
+            const conv = document.querySelector('[data-testid="conversation-view"]');
+            const sc = conv?.querySelector('[data-testid="autoscroll-viewport"]') || [...(conv?.querySelectorAll('*') || [])].find(el => {
+              const cs = getComputedStyle(el);
+              return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20;
+            });
+            if (sc) {
+              sc.scrollTo({ top: ${layout.origScrollTop}, behavior: 'instant' });
+              sc.style.scrollBehavior = sc.dataset.agyPrevScrollBeh || '';
+              delete sc.dataset.agyPrevScrollBeh;
+            }
+            for (const b of document.querySelectorAll('button[data-agy-prev-vis]')) {
+              b.style.visibility = b.dataset.agyPrevVis || '';
+              delete b.dataset.agyPrevVis;
+            }
+          })()`, 4000).catch(() => {});
+        }
+
+        if (!capturedTiles.length) continue;
+        if (capturedTiles.length === 1) {
+          return { ok: true, buffer: Buffer.from(capturedTiles[0].b64, 'base64'), mode: 'full', tiles: 1, totalHeight: layout.h, truncatedTop };
+        }
+
+        // Stitch vertically inside the page's offscreen canvas ordered by ascending scrollTop
+        const stitched = await evaluate(entry, entry.context, `(async () => {
+          const tiles = ${JSON.stringify(capturedTiles)}.sort((a, b) => a.top - b.top);
+          const viewH = ${layout.h};
+          const viewW = ${layout.w};
+          const baseTop = tiles[0].top;
+          const totalH = Math.max(viewH, (tiles[tiles.length - 1].top - baseTop) + viewH);
+          const scale = viewW > 1100 ? (1100 / viewW) : 1;
+          const outW = Math.max(1, Math.round(viewW * scale));
+          const outH = Math.min(14000, Math.max(1, Math.round(totalH * scale)));
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, outW, outH);
+          for (const t of tiles) {
+            const img = new Image();
+            await new Promise((res, rej) => {
+              img.onload = res;
+              img.onerror = rej;
+              img.src = 'data:image/jpeg;base64,' + t.b64;
+            });
+            const dy = Math.round((t.top - baseTop) * scale);
+            const dh = Math.round(viewH * scale);
+            ctx.drawImage(img, 0, dy, outW, dh);
+          }
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.80);
+          return { b64: dataUrl.split(',')[1] || '', width: outW, height: outH };
+        })()`, 15000, { awaitPromise: true });
+
+        if (stitched?.b64) {
+          return {
+            ok: true,
+            buffer: Buffer.from(stitched.b64, 'base64'),
+            mode: 'full',
+            tiles: capturedTiles.length,
+            totalHeight: stitched.height || 0,
+            truncatedTop,
+          };
+        }
       } catch (err) {
         return { ok: false, error: err?.message || '截屏失败' };
       }

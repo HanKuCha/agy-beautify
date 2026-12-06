@@ -2382,6 +2382,7 @@ export function createImBridgeManager({
           { label: '📂 切换项目', kind: 'default', value: { act: 'show_projects' } },
           { label: '💬 切换对话', kind: 'default', value: { act: 'show_convs' } },
           { label: '📸 桌面截屏', kind: 'default', value: { act: 'shot' } },
+          { label: '📜 完整对话长图', kind: 'default', value: { act: 'shot_full' } },
         ],
       };
       return packCard(spec, 'info', '已刷新实时状态');
@@ -2396,13 +2397,35 @@ export function createImBridgeManager({
       };
       return packCard(spec, 'success', `已放行：${res.label || '允许'}`);
     }
-    if (act === 'shot') {
-      const shot = await rt.captureScreenshot();
+    if (act === 'shot' || act === 'shot_full') {
+      const isFull = act === 'shot_full';
+      const targetChat = chatId || b.pushChatId || '';
+      // For full-conversation stitched screenshots, ACK the Feishu card callback immediately
+      // (<3s Feishu limit) and push the stitched image asynchronously so it is never dropped.
+      if (isFull && platform === 'feishu' && targetChat) {
+        void (async () => {
+          try {
+            const shot = await rt.captureScreenshot({ mode: 'full' });
+            if (!shot?.ok || !shot.buffer) {
+              await feishu.sendMarkdown(targetChat, `截屏失败：${shot?.error || '未能捕获完整对话长图'}`, { title: '完整对话截屏失败', receiveIdType: 'chat_id' });
+              return;
+            }
+            const kb = Math.round(shot.buffer.length / 1024);
+            const note = `📜 已捕获当前对话完整长图（${kb} KB${shot.tiles > 1 ? ` · 共拼接 ${shot.tiles} 屏` : ''}${shot.truncatedTop ? ' · 对话过长已取最近部分' : ''}）`;
+            await feishu.sendMarkdown(targetChat, note, { title: 'Antigravity 完整对话长图', receiveIdType: 'chat_id' });
+            await feishu.sendImage(targetChat, shot.buffer, 'chat_id');
+          } catch (err) {
+            addLog('feishu', `完整对话长图发送失败: ${err?.message || err}`);
+          }
+        })();
+        return { toast: { type: 'info', content: '📜 正在拼接完整对话长图，稍后自动发出…' } };
+      }
+      const shot = await rt.captureScreenshot({ mode: isFull ? 'full' : 'viewport' });
       if (!shot?.ok || !shot.buffer) return { toast: { type: 'error', content: shot?.error || '截屏失败' } };
       return {
-        toast: { type: 'success', content: '📸 已捕获桌面画面，正在发送图片…' },
+        toast: { type: 'success', content: isFull ? '📜 已捕获完整对话长图，正在发送…' : '📸 已捕获桌面画面，正在发送图片…' },
         imageJpeg: shot.buffer,
-        fallbackChatId: b.pushChatId || '',
+        fallbackChatId: targetChat,
       };
     }
     return { toast: { type: 'info', content: '已收到操作' } };
@@ -2506,7 +2529,7 @@ export function createImBridgeManager({
         `- \`/new [首条指令]\`（或 \`新建 ...\`）：**后台静默新建对话**并自动锁定（不切电脑桌面）\n` +
         `- \`/open\`（或 \`桌面打开\`）：需要时手动把当前锁定对话展示到电脑屏幕\n` +
         `- \`/status\`（或 \`状态\`）：当前连接对话、运行状态、今日花费、5h/周配额、DSH 状态\n` +
-        `- \`/shot\`（或 \`截图\`）：截取当前桌面 Antigravity 实时画面\n` +
+        `- \`/shot\`（或 \`截图\`）：截取当前桌面 Antigravity 实时画面；\`/shot full\`（或 \`长截图\`）截取整个对话长图\n` +
         `- \`/approve\`（或 \`同意\`）：点击桌面审批放行按钮\n` +
         `- \`/cancel\`（或 \`停止\`）：中止桌面正在执行的任务\n` +
         `- \`/compact\`：触发 \`/compact\` 上下文压缩\n` +
@@ -2690,15 +2713,18 @@ export function createImBridgeManager({
             { label: '📂 切换项目', kind: 'default', value: { act: 'show_projects' } },
             { label: '💬 切换对话', kind: 'default', value: { act: 'show_convs' } },
             { label: '📸 桌面截屏', kind: 'default', value: { act: 'shot' } },
+            { label: '📜 完整对话长图', kind: 'default', value: { act: 'shot_full' } },
           ]
           : [],
       });
       return;
     }
 
-    // /shot
-    if (lower === '/shot' || lower === '截图' || lower === '看屏') {
-      const shot = await rt.captureScreenshot();
+    // /shot [full]
+    const isFullShotCmd = lower === '/shot full' || lower === '/shot all' || lower === '/shot long' || lower === '/shot 长图'
+      || lower === '完整截图' || lower === '长截图' || lower === '全对话截图' || lower === '对话长图' || lower === '长图';
+    if (lower === '/shot' || lower === '截图' || lower === '看屏' || isFullShotCmd) {
+      const shot = await rt.captureScreenshot({ mode: isFullShotCmd ? 'full' : 'viewport' });
       if (!shot?.ok || !shot.buffer) {
         await reply(`截屏失败：${shot?.error || '未连接到 Antigravity 调试端口'}`, { title: '截屏失败' });
         return;
@@ -2706,11 +2732,21 @@ export function createImBridgeManager({
       const cur = typeof rt.getActiveConversation === 'function' ? await rt.getActiveConversation({ targetConvId: '' }).catch(() => null) : null;
       const convLine = cur?.convId ? `\n🖥️ 桌面当前画面：${formatConvBadge(cur)}` : '';
       const pinNote = b.pinnedConvId && cur?.convId && b.pinnedConvId !== cur.convId
-        ? `\n🔇 手机后台锁定：\`${b.pinnedConvId.slice(0, 8)}\`（与桌面独立运行）`
+        ? `\n🔇 手机后台锁定：\`${b.pinnedConvId.slice(0, 8)}\`（与桌面独立运行；如需截锁定对话，可先点「桌面打开」或发 \`/open\`）`
         : '';
-      await reply(`📸 已捕获当前桌面 Antigravity 实时画面（${Math.round(shot.buffer.length / 1024)} KB）${convLine}${pinNote}`, {
-        title: 'Antigravity 实时画面',
+      const sizeKb = Math.round(shot.buffer.length / 1024);
+      const summaryLine = isFullShotCmd
+        ? `📜 已捕获当前对话完整长图（${sizeKb} KB${shot.tiles > 1 ? ` · 共拼接 ${shot.tiles} 屏` : ''}${shot.truncatedTop ? ' · 对话过长已取最近部分' : ''}）`
+        : `📸 已捕获当前桌面 Antigravity 实时画面（${sizeKb} KB）`;
+      await reply(`${summaryLine}${convLine}${pinNote}`, {
+        title: isFullShotCmd ? 'Antigravity 完整对话长图' : 'Antigravity 实时画面',
         imageJpeg: shot.buffer,
+        buttons: platform === 'feishu' && !isFullShotCmd
+          ? [
+            { label: '📜 截取完整对话长图', kind: 'primary', value: { act: 'shot_full' } },
+            { label: '📸 重新截屏', kind: 'default', value: { act: 'shot' } },
+          ]
+          : [],
       });
       return;
     }

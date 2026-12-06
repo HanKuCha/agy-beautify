@@ -1,19 +1,29 @@
 import { createHash } from 'node:crypto';
 import {
+  buildUnifiedModelCatalog,
+  claimDraftOverrideForConversation,
   getEffectiveAllowedModelKeys,
   getExtSubagentStatePath,
   isExtSubagentEffective,
   makeModelKey,
+  mutateExtSubagentState,
   parseDesktopModelCatalog,
   pickDefaultModelTarget,
   readExtSubagentState,
-  updateExtSubagentState,
+  resolveBackendForProvider,
 } from '../sidecars/beautify_hub/ext_subagent.mjs';
+
+const BACKEND_DISPLAY_NAMES = {
+  'deepseek-harness': 'DeepSeek Harness CLI (dsh)',
+  'codex-cli': 'OpenAI Codex CLI (codex)',
+  'openai-api': 'OpenAI-Compatible API',
+};
 
 export function buildEnabledSystemInstruction({
   conversationId = '',
   cwd = '',
-  defaultModelKey = 'deepseek-account::deepseek-chat',
+  backend = 'deepseek-harness',
+  defaultModelKey = 'deepseek-account::deepseek-flash',
   routingPolicy = 'orchestrator-free',
   orchestrationMode = 'balanced',
   autoSessionReuse = true,
@@ -64,9 +74,10 @@ export function buildEnabledSystemInstruction({
     ? `TRUE 2-WAY PARALLEL FAN-OUT (cap=${maxConcurrent}): Antigravity serializes synchronous MCP calls to the same server, so whenever dispatching 2 parallel \`dsh_run\` jobs in the SAME turn (e.g. splitting 3+ large files, OR running \`coder\` + \`tester\` against a shared API contract), ALWAYS set \`"async": true\` on BOTH \`dsh_run\` calls! They return \`job_id\` immediately (<2s) and execute truly simultaneously in Sidecar; on the next turn collect both via \`call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_status", Arguments={"job_id":"<id>", "wait_seconds":60})\`. For a single short job (<120s), default \`async: false\` is fine (Sidecar safely returns \`status: running\` at 140s before host 180s timeout — if so, continue with \`dsh_status(job_id, wait_seconds=60)\` and NEVER re-run \`dsh_run\`).`
     : `Concurrency cap=${maxConcurrent}; split >3000-line audits into 2 focused calls reusing the warm sticky session. If a sync call returns \`status: running\` at 140s, collect it via \`dsh_status(job_id, wait_seconds=60)\`.`;
 
+  const backendName = BACKEND_DISPLAY_NAMES[backend] || BACKEND_DISPLAY_NAMES['deepseek-harness'];
   return [
     '[AGY Beautify · External Subagent ON]',
-    `External CLI Subagent (DeepSeek Harness Desktop models via dsh) is ENABLED${conversationId ? ` (conversation_id="${conversationId}")` : ''}.`,
+    `External Subagent (${backendName}, dispatched via dsh_run) is ENABLED${conversationId ? ` (conversation_id="${conversationId}")` : ''}.`,
     `- Orchestration mode: ${modeNote}`,
     `- Model policy: ${policyNote}`,
     roleSummary ? `- Roles (pass in \`role\`): ${roleSummary}` : '',
@@ -114,7 +125,10 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
   const event = String(input.hookEventName || '');
   const convId = String(input.conversationId || '').trim();
   const cwd = String(input.cwd || (Array.isArray(input.workspacePaths) ? input.workspacePaths[0] : '') || '').trim();
-  const state = readExtSubagentState(statePath);
+  // On first turn of a newly created conversation, atomically claim any fresh draft toggle override
+  let state = (convId && (event === 'PreInvocation' || event === 'SessionStart'))
+    ? claimDraftOverrideForConversation(convId, statePath)
+    : readExtSubagentState(statePath);
   const effective = isExtSubagentEffective(state, convId);
 
   if (event === 'PreToolUse') {
@@ -142,23 +156,27 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
     const prevSig = String(prevConv.lastInjectedSignature || '');
     let defaultKey = makeModelKey(state.dshProvider, state.dshModel);
     let allowedKeys = state.allowedModels || [];
+    let effectiveBackend = state.backend || 'deepseek-harness';
     if (effective) {
-      const catalog = parseDesktopModelCatalog(dshHome);
+      const dshCatalog = parseDesktopModelCatalog(dshHome);
+      const catalog = buildUnifiedModelCatalog(dshCatalog, state, {
+        codexDetected: { installed: state.backend === 'codex-cli' || state.dshProvider === 'codex-cli' },
+      });
       const def = pickDefaultModelTarget(state, catalog);
       defaultKey = makeModelKey(def.provider, def.model);
+      effectiveBackend = resolveBackendForProvider(def.provider, state.backend);
       allowedKeys = getEffectiveAllowedModelKeys(state, catalog);
     }
     const dirHash = state.customDirective
       ? createHash('sha1').update(state.customDirective).digest('hex').slice(0, 8)
       : '';
     const nextSig = effective
-      ? `on43:${state.backend}:${defaultKey}:${state.modelRoutingPolicy}:${state.orchestrationMode || 'balanced'}:${state.autoSessionReuse !== false ? 1 : 0}:${state.permissionMode}:${state.maxConcurrent}:${dirHash}`
+      ? `on43:${effectiveBackend}:${defaultKey}:${state.modelRoutingPolicy}:${state.orchestrationMode || 'balanced'}:${state.autoSessionReuse !== false ? 1 : 0}:${state.permissionMode}:${state.maxConcurrent}:${dirHash}`
       : 'off';
 
     const needsContextUpdate = Boolean(
       convId && (
-        state.activeConversationId !== convId
-        || (cwd && state.activeWorkspacePath !== cwd)
+        (!state.activeConversationId)
         || (cwd && prevConv.cwd !== cwd)
         || Date.now() - (Number(prevConv.lastSeenAt) || 0) > 15_000
       ),
@@ -171,6 +189,7 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
       injectText = buildEnabledSystemInstruction({
         conversationId: convId,
         cwd,
+        backend: effectiveBackend,
         defaultModelKey: defaultKey,
         routingPolicy: state.modelRoutingPolicy,
         orchestrationMode: state.orchestrationMode || 'balanced',
@@ -188,20 +207,25 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
     }
 
     if (needsContextUpdate || nextRecordedSig !== prevSig) {
-      const nextConvs = { ...(state.conversations || {}) };
-      if (convId) {
-        nextConvs[convId] = {
-          ...prevConv,
-          cwd: cwd || prevConv.cwd || '',
-          lastSeenAt: Date.now(),
-          lastInjectedSignature: nextRecordedSig,
-        };
-      }
       try {
-        updateExtSubagentState({
-          ...(convId ? { activeConversationId: convId } : {}),
-          ...(cwd ? { activeWorkspacePath: cwd } : {}),
-          conversations: nextConvs,
+        mutateExtSubagentState(cur => {
+          if (!convId) return cur;
+          const latestConv = cur.conversations?.[convId] || {};
+          return {
+            ...cur,
+            // Never clobber an existing foreground activeConversationId from background/subagent hooks
+            ...(cur.activeConversationId ? {} : { activeConversationId: convId }),
+            ...(cwd && (!cur.activeConversationId || cur.activeConversationId === convId) ? { activeWorkspacePath: cwd } : {}),
+            conversations: {
+              ...(cur.conversations || {}),
+              [convId]: {
+                ...latestConv,
+                cwd: cwd || latestConv.cwd || '',
+                lastSeenAt: Date.now(),
+                lastInjectedSignature: nextRecordedSig,
+              },
+            },
+          };
         }, statePath);
       } catch {}
     }

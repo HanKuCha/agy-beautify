@@ -23,7 +23,7 @@ export const DSH_MCP_TOOLS = [
   {
     name: 'dsh_run',
     description:
-      'Dispatch a coding, codebase-exploration, analysis, or debugging subtask to an external subagent running through DeepSeek Harness CLI (dsh) using the user\'s configured Desktop free/custom models. Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by the user\'s routing policy & whitelist) and session_id resume for high context-cache hit.',
+      'Dispatch a coding, codebase-exploration, analysis, or debugging subtask to the user\'s active External Subagent backend (DeepSeek Harness CLI, Official OpenAI Codex CLI, or OpenAI-compatible API). Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by routing policy & whitelist) and session_id resume for high KV cache hit.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -216,8 +216,13 @@ function formatCompactJobForLlm(job, configDir = '') {
     : job.sessionReuseMode === 'explicit'
       ? 'resumed'
       : 'fresh';
+  const backendTag = job.backend === 'codex-cli'
+    ? 'OpenAI Codex CLI Subagent'
+    : job.backend === 'openai-api'
+      ? 'OpenAI API Subagent'
+      : 'DeepSeek Harness Subagent';
   const lines = [
-    `[DeepSeek Harness Subagent · ${job.status}${job.autoFinalized ? ' · auto-finalized' : ''}]`,
+    `[${backendTag} · ${job.status}${job.autoFinalized ? ' · auto-finalized' : ''}]`,
     `- job_id: ${job.jobId}`,
     `- session_id: ${job.sessionId || '(none)'} (${reuseLabel})`,
     `- model: ${modelLabel} | role: ${job.role}${job.roleId ? ` (${job.roleId})` : ''} | permission: ${job.permissionMode} | duration: ${((job.durationMs || 0) / 1000).toFixed(1)}s`,
@@ -283,6 +288,10 @@ export async function executeDshMcpTool(name, args = {}, { configDir = getExtSub
         circuitBreakers: snap.circuitBreakers || {},
       },
       cliInstalled: snap.detected?.installed || false,
+      codexInstalled: snap.codexDetected?.installed || false,
+      apiConnectionCount: (snap.apiConnections || []).filter(c => c.enabled !== false).length,
+      anyBackendReady: Boolean(snap.anyBackendReady),
+      backend: snap.effectiveBackend || snap.backend || 'deepseek-harness',
       desktopFreeModelCount: snap.detected?.desktopFreeModelCount || 0,
       runningCount: snap.runningCount || 0,
       lastSessionId: snap.lastSessionId || '',

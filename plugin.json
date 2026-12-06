@@ -1,12 +1,12 @@
 {
   "name": "agy-beautify",
   "displayName": "AGY Beautify",
-  "version": "2.2.1",
-  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.2.1): 14 independent DIY modules including Zero-Dependency Feishu & WeCom Smart Robot Interactive Cards & Silent Background Remote Control (scan-to-pair QR codes, clickable project/conversation interactive cards with 1-tap approval/status/project-scoped /new + direct numeric fallback, verified completion gate preventing premature notifications across background tasks/subagents/mid-turn tools, zero public IP & zero desktop disturbance), Simplified 3-Step DeepSeek Harness CLI External Subagent Orchestrator, Antigravity 2.37.0 verified compatibility, 6 curated atmosphere presets & 8 font packs, pure decode speed & TTFT telemetry, Plugin Conflict Detection, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, Chinese UI localization, right-click reveal, and one-click GitHub Release self-update.",
+  "version": "2.3.0",
+  "description": "Modular all-in-one Antigravity beautification & productivity suite (v2.3.0): 14 independent DIY modules including Multi-Backend External Subagent Orchestrator (DeepSeek Harness CLI with native deepseek-flash/deepseek-v4-pro + Official OpenAI Codex CLI + Generic OpenAI-Compatible API with /chat/completions & /responses sandboxed tool loop + strict per-conversation toggle isolation), Zero-Dependency Feishu & WeCom Smart Robot Remote Control (visible --as-user message delivery, /shot full stitched long conversation screenshots, QR pairing, interactive project/conversation cards & verified completion gate), Expanded Antigravity 2.37+ zh-CN UI localization, prominent Check-for-Updates header button, 6 curated atmosphere presets & 8 font packs, pure decode speed & TTFT telemetry, Plugin Conflict Detection, Live Chain-of-Thought, zero-VBS cross-platform No-TUN & CLI proxy, side-panel Office preview, subagent-safe auto-compact, Gemini Starlight effort slider, right-click reveal, and one-click GitHub Release self-update.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/agy-beautify 打开 AGY Beautify 控制台并用手机扫码绑定飞书/企业微信远程控制",
-    "/agy-beautify 启用精简版 DeepSeek Harness CLI 子代理并一键套用编排配方",
+    "/agy-beautify 配置三引擎外部子代理（DSH / Codex CLI / OpenAI 兼容 API）节省主模型额度",
     "/agy-beautify 查看监控台的调用明细、首字速度与美元统计",
     "/agy-beautify 切换赛博霓虹夜城壁纸或扫描插件冲突"
   ]

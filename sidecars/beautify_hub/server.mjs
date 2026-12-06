@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanPluginConflicts } from './conflict_detector.mjs';
-import { buildTaskMonitorSnapshot, createExtSubagentManager } from './ext_subagent.mjs';
+import { buildTaskMonitorSnapshot, createExtSubagentManager, resolveBackendForProvider } from './ext_subagent.mjs';
 import { createImBridgeManager } from './im_bridge.mjs';
 import { startBeautifyInjector } from './injector.mjs';
 import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
@@ -130,10 +130,20 @@ const proxyBridge = createProxyBridge({
   configDir: getConfigDir(),
   getSettings: () => settingsStore.read(),
 });
+let cachedEffectiveProxyUrl = '';
+const resolveLiveProxyUrl = () => {
+  const s = settingsStore.read();
+  if (s.noTunSource === 'manual' && s.noTunProxyUrl) return s.noTunProxyUrl;
+  return cachedEffectiveProxyUrl || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
+};
+void proxyBridge.getStatus({ force: false }).then(st => {
+  if (st?.effectiveProxy?.url) cachedEffectiveProxyUrl = st.effectiveProxy.url;
+}).catch(() => {});
 
 const extSubagent = createExtSubagentManager({
   configDir: getConfigDir(),
   getSettings: () => settingsStore.read(),
+  getProxyUrl: resolveLiveProxyUrl,
   onChanged: () => {
     sidecarRev++;
     void injectorRef?.tick();
@@ -586,13 +596,26 @@ function watchBackgroundConversation(convId, optsOrBaseline = -1) {
 async function sendSilentBackgroundMessage(convId, text, { platform = 'feishu' } = {}) {
   const cid = String(convId || '').trim();
   if (!cid) return { ok: false, error: '未指定目标对话 ID' };
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return { ok: false, error: '消息内容为空' };
   const before = telemetryEngine.getLatestConversationReply(cid);
   const official = await getOfficialConversation(cid);
   if (!before?.totalSteps && !official?.state?.summary) {
     return { ok: false, uninitialized: true, error: '该对话尚无历史消息（空草稿），请先用 /new 你的需求 创建后台对话，或在桌面发出首条消息后再静默连接' };
   }
-  const msgTitle = platform === 'wecom' ? '来自企业微信的远程指令' : '来自飞书的远程指令';
-  const sendRes = await runAgentApi(['send-message', '--title', msgTitle, cid, String(text || '').trim()]);
+  // Deliver via `--as-user` (official sidecar capability) so remote messages appear as normal
+  // user bubbles inside the Antigravity conversation instead of hidden agent-to-agent system notes.
+  // Note: agentapi forbids combining `--title` with `--as-user`.
+  let sendRes = await runAgentApi(['send-message', '--as-user', cid, cleanText]);
+  let deliveredAsUser = Boolean(sendRes.ok);
+  if (!sendRes.ok) {
+    const msgTitle = platform === 'wecom' ? '来自企业微信的远程指令' : '来自飞书的远程指令';
+    const fallbackRes = await runAgentApi(['send-message', '--title', msgTitle, cid, cleanText]);
+    if (fallbackRes.ok) {
+      sendRes = fallbackRes;
+      deliveredAsUser = false;
+    }
+  }
   if (!sendRes.ok) {
     return { ok: false, error: sendRes.error || 'agentapi 后台投递失败' };
   }
@@ -605,6 +628,7 @@ async function sendSilentBackgroundMessage(convId, text, { platform = 'feishu' }
     ok: true,
     mode: 'background',
     submitted: true,
+    deliveredAsUser,
     ...label,
   };
 }
@@ -887,19 +911,16 @@ const imBridge = createImBridgeManager({
       }
       return await injectorRef.triggerRemoteAction(kind);
     },
-    captureScreenshot: async () => (injectorRef ? await injectorRef.captureRemoteScreenshot() : { ok: false, error: '页面桥接未就绪' }),
+    captureScreenshot: async (opts = {}) => (injectorRef ? await injectorRef.captureRemoteScreenshot(opts) : { ok: false, error: '页面桥接未就绪' }),
     toggleDsh: async (wantOn, { targetConvId = '' } = {}) => {
       const snap = injectorRef ? await injectorRef.readRemoteSnapshot() : null;
-      const cid = String(targetConvId || '').trim() || snap?.convId || extSubagent.readState().activeConversationId || '';
+      const cid = String(targetConvId || '').trim() || snap?.convId || '';
       if (wantOn && !settingsStore.read().extSubagentEnabled) {
         const next = settingsStore.update({ extSubagentEnabled: true });
         extSubagent.syncFromSettings(next);
       }
       if (cid) extSubagent.setConversationOverride(cid, wantOn ? 'on' : 'off');
-      else {
-        const next = settingsStore.update({ extSubagentEnabled: true, extSubagentGlobalEnabled: wantOn });
-        extSubagent.syncFromSettings(next);
-      }
+      else extSubagent.setDraftOverride(wantOn ? 'on' : 'off');
       sidecarRev++;
       void injectorRef?.tick();
       return { ok: true };
@@ -1330,6 +1351,20 @@ function handleInvoke(payload = {}) {
   }
 
   // External CLI Subagent Orchestrator Actions (Conversation-Attached Drawer)
+  if (action === 'extSubagentSyncConv') {
+    const convId = String(payload.conversationId || '').trim();
+    if (convId && extSubagent.readState().activeConversationId !== convId) {
+      extSubagent.updateState({ activeConversationId: convId });
+    }
+    sidecarRev++;
+    void injectorRef?.tick();
+    return {
+      replyId,
+      silent: true,
+      data: { ok: true, extSubagent: extSubagent.getSnapshot(convId, { strictConversation: true }) },
+      isError: false,
+    };
+  }
   if (action === 'extSubagentToggleSession') {
     bumpAckRev(payload);
     const convId = String(payload.conversationId || '').trim();
@@ -1341,18 +1376,21 @@ function handleInvoke(payload = {}) {
     if (convId) {
       extSubagent.setConversationOverride(convId, wantOn ? 'on' : 'off');
     } else {
-      const nextSet = settingsStore.update({ extSubagentEnabled: true, extSubagentGlobalEnabled: wantOn });
-      extSubagent.syncFromSettings(nextSet);
+      extSubagent.setDraftOverride(wantOn ? 'on' : 'off');
     }
     sidecarRev++;
     void injectorRef?.tick();
-    const snap = extSubagent.getSnapshot(convId);
+    const snap = extSubagent.getSnapshot(convId, { strictConversation: true });
     return {
       replyId,
       data: { ok: true, extSubagent: snap, settings: settingsStore.read() },
-      message: wantOn
-        ? '🤖 当前会话已开启外部子代理（主模型现在可调度 DeepSeek Harness CLI）'
-        : '🔒 当前会话已关闭外部子代理（主模型仅可使用 Antigravity 内置子代理）',
+      message: convId
+        ? (wantOn
+          ? '🤖 当前会话已开启外部子代理（主模型现在可调度 DeepSeek Harness CLI）'
+          : '🔒 当前会话已关闭外部子代理（主模型仅可使用 Antigravity 内置子代理）')
+        : (wantOn
+          ? '🤖 新对话草稿已预设开启外部子代理（发送首条消息时自动绑定生效）'
+          : '🔒 新对话草稿已预设关闭外部子代理（发送首条消息时自动绑定生效）'),
       isError: false,
     };
   }
@@ -1383,6 +1421,7 @@ function handleInvoke(payload = {}) {
       const idx = payload.modelKey.indexOf('::');
       patch.extSubagentProvider = payload.modelKey.slice(0, idx).trim();
       patch.extSubagentModel = payload.modelKey.slice(idx + 2).trim();
+      patch.extSubagentBackend = resolveBackendForProvider(patch.extSubagentProvider, settingsStore.read().extSubagentBackend);
     }
     if (typeof payload.routingPolicy === 'string') patch.extSubagentRoutingPolicy = payload.routingPolicy;
     if (typeof payload.orchestrationMode === 'string') patch.extSubagentOrchestrationMode = payload.orchestrationMode;
@@ -1808,19 +1847,20 @@ if (isMain) {
     getModulesMeta: () => ({ modules: MODULES_CATALOG, profiles: MODULE_PROFILES, onboardingVersion: ONBOARDING_VERSION }),
     isFreshInstall: () => !settingsStore.existedAtStart,
     getTelemetry: async convId => {
-      if (convId && extSubagent.readState().activeConversationId !== convId) {
-        extSubagent.updateState({ activeConversationId: convId });
+      const cleanCid = String(convId || '').trim();
+      if (cleanCid && extSubagent.readState().activeConversationId !== cleanCid) {
+        extSubagent.updateState({ activeConversationId: cleanCid });
       }
-      const extSnap = extSubagent.getSnapshot(convId);
+      const extSnap = extSubagent.getSnapshot(cleanCid, { strictConversation: true });
       return {
-        context: telemetryEngine.getConversationMetrics(convId),
+        context: telemetryEngine.getConversationMetrics(cleanCid),
         quotas: await telemetryEngine.fetchQuota(),
         dashboard: readUsageCached(false),
         update: updater.getState(),
         proxy: await proxyBridge.getStatus({ force: false }),
         conflicts: readConflictsCached(false),
         extSubagent: extSnap,
-        taskMonitor: buildConvMonitor(convId, { allowLatest: true, dshSnap: extSnap }),
+        taskMonitor: buildConvMonitor(cleanCid, { allowLatest: true, dshSnap: extSnap }),
       };
     },
     onInvoke: handleInvoke,
@@ -1853,15 +1893,27 @@ if (isMain) {
       return new Response('', { status: 404 });
     }, 'GET');
 
+    const resolveLiveConv = (explicit = '', { preferExplicit = false } = {}) => {
+      const ex = String(explicit || '').trim();
+      const target = injector?.getActiveTarget?.();
+      const hasDesktop = Boolean(target && target.pageCount > 0);
+      const desktopCid = hasDesktop ? String(target.convId || '').trim() : '';
+      // Prefer real-time desktop CDP conversation over stale Sidecar URL/cache unless explicitly pinned
+      if (preferExplicit && ex) return { convId: ex, strict: true };
+      if (hasDesktop) return { convId: desktopCid, strict: true };
+      if (ex) return { convId: ex, strict: true };
+      return { convId: String(app.config?.conversationId || '').trim(), strict: false };
+    };
+
     app.api('/api/state', async data => {
-      const convId = data?.conversationId || app.config?.conversationId || '';
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const wallpapers = listWallpapers().map(({ id, name, tone, builtin }) => ({ id, name, tone, builtin }));
       const diskSig = getPluginsDiskSignature();
       const diskChanged = Boolean(lastPluginsDiskSig && diskSig !== lastPluginsDiskSig);
       if (data?.forceConflicts || diskChanged || !lastLiveDomSignals || Date.now() - lastLiveDomProbedAt >= 12_000) {
         await refreshLiveDomSignals(Boolean(data?.forceConflicts || diskChanged));
       }
-      const extSnap = extSubagent.getSnapshot(convId, { forceDetect: Boolean(data?.forceExtDetect) });
+      const extSnap = extSubagent.getSnapshot(convId, { forceDetect: Boolean(data?.forceExtDetect), strictConversation: strict });
       return {
         ...lastStatus,
         cdpState: injector.status(),
@@ -1885,11 +1937,14 @@ if (isMain) {
       };
     }, 'POST');
 
-    app.api('/api/ext-subagent/status', data => ({
-      ok: true,
-      extSubagent: extSubagent.getSnapshot(data?.conversationId || '', { forceDetect: data?.force !== false }),
-      settings: settingsStore.read(),
-    }), 'POST');
+    app.api('/api/ext-subagent/status', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      return {
+        ok: true,
+        extSubagent: extSubagent.getSnapshot(convId, { forceDetect: data?.force !== false, strictConversation: strict }),
+        settings: settingsStore.read(),
+      };
+    }, 'POST');
 
     app.api('/api/ext-subagent/config', data => {
       const patch = {};
@@ -1900,13 +1955,22 @@ if (isMain) {
       }
       if (typeof data?.extSubagentBackend === 'string') patch.extSubagentBackend = data.extSubagentBackend;
       if (typeof data?.extSubagentDshPath === 'string') patch.extSubagentDshPath = data.extSubagentDshPath;
+      if (typeof data?.extSubagentCodexPath === 'string') patch.extSubagentCodexPath = data.extSubagentCodexPath;
+      if (Array.isArray(data?.extSubagentApiConnections)) patch.extSubagentApiConnections = data.extSubagentApiConnections;
       if (typeof data?.extSubagentAuthMode === 'string') patch.extSubagentAuthMode = data.extSubagentAuthMode;
       if (typeof data?.extSubagentProvider === 'string') patch.extSubagentProvider = data.extSubagentProvider.trim();
       if (typeof data?.extSubagentModel === 'string') patch.extSubagentModel = data.extSubagentModel.trim();
+      if (data?.resetModelForBackend && typeof data?.extSubagentBackend === 'string' && !data?.modelKey) {
+        patch.extSubagentProvider = '';
+        patch.extSubagentModel = '';
+      }
       if (typeof data?.modelKey === 'string' && data.modelKey.includes('::')) {
         const idx = data.modelKey.indexOf('::');
         patch.extSubagentProvider = data.modelKey.slice(0, idx).trim();
         patch.extSubagentModel = data.modelKey.slice(idx + 2).trim();
+        if (!patch.extSubagentBackend) {
+          patch.extSubagentBackend = resolveBackendForProvider(patch.extSubagentProvider, settingsStore.read().extSubagentBackend);
+        }
       }
       if (typeof data?.extSubagentRoutingPolicy === 'string') patch.extSubagentRoutingPolicy = data.extSubagentRoutingPolicy;
       if (typeof data?.extSubagentOrchestrationMode === 'string') patch.extSubagentOrchestrationMode = data.extSubagentOrchestrationMode;
@@ -1920,14 +1984,15 @@ if (isMain) {
       if (data?.extSubagentCooldownSec !== undefined) patch.extSubagentCooldownSec = Number(data.extSubagentCooldownSec);
       if (typeof data?.extSubagentShowDrawer === 'boolean') patch.extSubagentShowDrawer = data.extSubagentShowDrawer;
 
-      const convId = String(data?.conversationId || extSubagent.readState().activeConversationId || '').trim();
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       if (data?.sessionOverride === 'on' || data?.sessionOverride === true) {
         patch.extSubagentEnabled = true;
       }
       const next = Object.keys(patch).length > 0 ? settingsStore.update(patch) : settingsStore.read();
       extSubagent.syncFromSettings(next);
-      if (convId && data && 'sessionOverride' in data) {
-        extSubagent.setConversationOverride(convId, data.sessionOverride);
+      if (data && 'sessionOverride' in data) {
+        if (convId) extSubagent.setConversationOverride(convId, data.sessionOverride);
+        else extSubagent.setDraftOverride(data.sessionOverride);
       }
       invalidateConflictsCache();
       sidecarRev++;
@@ -1935,35 +2000,127 @@ if (isMain) {
       return {
         ok: true,
         settings: next,
-        extSubagent: extSubagent.getSnapshot(convId, { forceDetect: 'extSubagentDshPath' in patch }),
+        extSubagent: extSubagent.getSnapshot(convId, {
+          forceDetect: ('extSubagentDshPath' in patch) || ('extSubagentCodexPath' in patch),
+          strictConversation: strict,
+        }),
       };
     }, 'POST');
 
     app.api('/api/ext-subagent/reset-breaker', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       extSubagent.resetCircuitBreaker(data?.provider || '');
       sidecarRev++;
       void injector.tick();
-      return { ok: true, extSubagent: extSubagent.getSnapshot(data?.conversationId || '') };
+      return { ok: true, extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }) };
     }, 'POST');
 
     app.api('/api/ext-subagent/reset-sessions', data => {
-      extSubagent.resetStickySessions(data?.conversationId || '');
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      extSubagent.resetStickySessions(convId);
       sidecarRev++;
       void injector.tick();
-      return { ok: true, extSubagent: extSubagent.getSnapshot(data?.conversationId || '') };
+      return { ok: true, extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }) };
     }, 'POST');
 
     app.api('/api/ext-subagent/api-key', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const res = extSubagent.saveApiKey(data?.apiKey || '');
       sidecarRev++;
       void injector.tick();
       return {
         ...res,
-        extSubagent: extSubagent.getSnapshot(data?.conversationId || '', { forceDetect: true }),
+        extSubagent: extSubagent.getSnapshot(convId, { forceDetect: true, strictConversation: strict }),
       };
     }, 'POST');
 
+    app.api('/api/ext-subagent/api-conn/save', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      try {
+        const res = extSubagent.upsertApiConnection({
+          id: data?.id || '',
+          name: data?.name || '',
+          baseUrl: data?.baseUrl || '',
+          apiKey: data?.apiKey,
+          clearApiKey: Boolean(data?.clearApiKey),
+          wireApi: data?.wireApi || 'auto',
+          reasoningEffort: data?.reasoningEffort || '',
+          models: Array.isArray(data?.models) ? data.models : undefined,
+          enabled: data?.enabled !== false,
+        });
+        const patch = { extSubagentApiConnections: res.connections };
+        if (data?.setAsDefault && res.connections) {
+          const savedConn = res.connections.find(c => c.id === res.id);
+          const pickModel = String(data?.defaultModel || savedConn?.models?.[0]?.id || '').trim();
+          if (pickModel) {
+            patch.extSubagentBackend = 'openai-api';
+            patch.extSubagentProvider = `api-${res.id}`;
+            patch.extSubagentModel = pickModel;
+          }
+        }
+        const next = settingsStore.update(patch);
+        extSubagent.syncFromSettings(next);
+        sidecarRev++;
+        void injector.tick();
+        return {
+          ok: true,
+          id: res.id,
+          connections: res.connections,
+          settings: next,
+          extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
+        };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    }, 'POST');
+
+    app.api('/api/ext-subagent/api-conn/delete', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      const res = extSubagent.deleteApiConnection(data?.id || '');
+      if (!res.ok) return res;
+      const cur = settingsStore.read();
+      const patch = { extSubagentApiConnections: res.connections };
+      if (cur.extSubagentProvider === `api-${res.id}`) {
+        patch.extSubagentProvider = '';
+        patch.extSubagentModel = '';
+      }
+      const next = settingsStore.update(patch);
+      extSubagent.syncFromSettings(next);
+      sidecarRev++;
+      void injector.tick();
+      return {
+        ok: true,
+        settings: next,
+        extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
+      };
+    }, 'POST');
+
+    app.api('/api/ext-subagent/api-conn/discover', async data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      try {
+        const px = await proxyBridge.getStatus({ force: false }).catch(() => null);
+        if (px?.effectiveProxy?.url) cachedEffectiveProxyUrl = px.effectiveProxy.url;
+        const res = await extSubagent.discoverApiConnectionModels({
+          connId: data?.id || data?.connId || '',
+          baseUrl: data?.baseUrl || '',
+          apiKey: data?.apiKey || '',
+        });
+        const curState = extSubagent.readState();
+        const next = settingsStore.update({ extSubagentApiConnections: curState.apiConnections });
+        sidecarRev++;
+        void injector.tick();
+        return {
+          ...res,
+          settings: next,
+          extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
+        };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    }, 'POST');
+
     app.api('/api/ext-subagent/ping', async data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const pingRes = await extSubagent.ping({
         provider: data?.provider || '',
         model: data?.model || '',
@@ -1973,14 +2130,15 @@ if (isMain) {
       return {
         ok: pingRes.ok,
         ping: pingRes,
-        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+        extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
       };
     }, 'POST');
 
     app.api('/api/ext-subagent/run', async data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const res = await extSubagent.runTask({
         task: data?.task || '',
-        conversationId: data?.conversationId || extSubagent.readState().activeConversationId || '',
+        conversationId: convId,
         cwd: data?.cwd || '',
         sessionId: data?.sessionId || '',
         newSession: Boolean(data?.newSession),
@@ -1995,30 +2153,32 @@ if (isMain) {
       });
       return {
         ...res,
-        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+        extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
       };
     }, 'POST');
 
     app.api('/api/ext-subagent/stop', data => {
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const res = extSubagent.stopJob(data?.jobId || '');
       return {
         ...res,
-        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+        extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
       };
     }, 'POST');
 
     app.api('/api/ext-subagent/clear', data => {
-      extSubagent.clearFinishedJobs(data?.conversationId || '');
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
+      extSubagent.clearFinishedJobs(convId);
       return {
         ok: true,
-        extSubagent: extSubagent.getSnapshot(data?.conversationId || ''),
+        extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),
       };
     }, 'POST');
 
     app.api('/api/ext-subagent/launch-desktop', () => extSubagent.launchDesktopApp(), 'POST');
 
     app.api('/api/ext-subagent/insert-recipe', async data => {
-      const convId = String(data?.conversationId || extSubagent.readState().activeConversationId || '').trim();
+      const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       const perm = typeof data?.permissionMode === 'string' ? data.permissionMode : 'read-only';
       const orch = typeof data?.orchestrationMode === 'string' ? data.orchestrationMode : 'balanced';
       const next = settingsStore.update({
@@ -2029,10 +2189,11 @@ if (isMain) {
       });
       extSubagent.syncFromSettings(next);
       if (convId) extSubagent.setConversationOverride(convId, 'on');
+      else extSubagent.setDraftOverride('on');
       sidecarRev++;
       void injector.tick();
       const sendRes = await injector.sendRemotePrompt(String(data?.prompt || ''), { submit: false });
-      return { ok: Boolean(sendRes?.ok), error: sendRes?.error || '', extSubagent: extSubagent.getSnapshot(convId), settings: next };
+      return { ok: Boolean(sendRes?.ok), error: sendRes?.error || '', extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }), settings: next };
     }, 'POST');
 
     // Module #14: Zero-Dependency IM Remote Bridge (Feishu WS + WeCom Smart Robot WS + Webhook)

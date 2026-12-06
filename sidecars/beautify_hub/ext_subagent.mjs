@@ -1,11 +1,33 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { getConfigDir } from './settings.mjs';
+import {
+  CODEX_DEFAULT_MODELS,
+  OPENAI_API_PRESETS,
+  buildCodexSpawnSpec,
+  collectAllProviderSecrets,
+  createHttpSessionStore,
+  deleteApiConnectionKey,
+  detectCodexCli,
+  discoverOpenAiModels,
+  getApiConnectionKey,
+  isLocalOrPrivateHost,
+  normalizeOpenAiBaseUrl,
+  parseCodexJsonLine,
+  resolveBackendForProvider,
+  runOpenAiAgentLoop,
+  sanitizeApiConnections,
+  sanitizeConnSlug,
+  saveApiConnectionKey,
+} from './ext_providers.mjs';
+
+export { CODEX_DEFAULT_MODELS, OPENAI_API_PRESETS, resolveBackendForProvider };
 
 function findInPath(cmd, envPath = process.env.PATH || '') {
   if (!cmd || !envPath) return '';
@@ -22,8 +44,9 @@ function findInPath(cmd, envPath = process.env.PATH || '') {
 }
 
 export const EXT_SUBAGENT_BACKENDS = [
-  { id: 'deepseek-harness', name: 'DeepSeek Harness CLI (dsh)', shortName: 'DeepSeek CLI', ready: true },
-  { id: 'codex-cli', name: 'OpenAI Codex CLI (即将支持)', shortName: 'Codex CLI', ready: false },
+  { id: 'deepseek-harness', name: 'DeepSeek Harness CLI (dsh)', shortName: 'DeepSeek CLI', icon: '⚡', ready: true },
+  { id: 'codex-cli', name: 'OpenAI Codex CLI (codex)', shortName: 'Codex CLI', icon: '🧬', ready: true },
+  { id: 'openai-api', name: '通用 OpenAI 兼容 API (Key)', shortName: 'OpenAI API', icon: '🔌', ready: true },
 ];
 
 export const MODEL_ROUTING_POLICIES = [
@@ -80,9 +103,13 @@ export const DEFAULT_ROLE_PRESETS = [
 ];
 
 export const DSH_MODEL_PRESETS = [
-  { id: 'deepseek-chat', name: 'DeepSeek Chat', desc: 'DeepSeek 官方账号 / API 对话模型' },
-  { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', desc: 'DeepSeek 官方账号 / API 深度推理模型' },
+  { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', desc: 'DeepSeek Harness 官方默认模型（高速 · 1M 上下文）', nativeOfficial: true },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', desc: 'DeepSeek Harness 官方旗舰编码与深度推理模型', nativeOfficial: true },
+  { id: 'deepseek-chat', name: 'DeepSeek Chat', desc: 'DeepSeek 官方 API 兼容旧别名', legacy: true },
+  { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', desc: 'DeepSeek 官方 API 深度推理旧别名', legacy: true },
 ];
+
+export const DRAFT_OVERRIDE_TTL_MS = 15 * 60_000;
 
 export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
 const PERMISSION_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 };
@@ -92,8 +119,11 @@ export const DEFAULT_EXT_SUBAGENT_STATE = {
   moduleEnabled: false,
   globalEnabled: false,
   sessionOverrides: {},
+  pendingDraftOverride: null,
   backend: 'deepseek-harness',
   dshCliPath: '',
+  codexCliPath: '',
+  apiConnections: [],
   dshAuthMode: 'desktop-models',
   dshProvider: '',
   dshModel: '',
@@ -139,7 +169,7 @@ export function sanitizeDshIdentifier(raw, fallback = '') {
   return fallback;
 }
 
-export function sanitizeDshModel(raw, fallback = 'deepseek-chat') {
+export function sanitizeDshModel(raw, fallback = 'deepseek-flash') {
   return sanitizeDshIdentifier(raw, fallback);
 }
 
@@ -426,16 +456,31 @@ export function sanitizeExtSubagentState(raw) {
     const v = Number(n);
     return Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : def;
   };
+  let pendingDraftOverride = null;
+  if (obj.pendingDraftOverride && typeof obj.pendingDraftOverride === 'object' && typeof obj.pendingDraftOverride.enabled === 'boolean') {
+    const ts = Number(obj.pendingDraftOverride.updatedAt) || 0;
+    if (!ts || Date.now() - ts <= DRAFT_OVERRIDE_TTL_MS) {
+      pendingDraftOverride = {
+        enabled: obj.pendingDraftOverride.enabled,
+        updatedAt: ts || Date.now(),
+      };
+    }
+  }
   return {
     version: 2,
     moduleEnabled: Boolean(obj.moduleEnabled),
     globalEnabled: Boolean(obj.globalEnabled),
     sessionOverrides: overrides,
-    backend: obj.backend === 'codex-cli' ? 'codex-cli' : 'deepseek-harness',
+    pendingDraftOverride,
+    backend: ['deepseek-harness', 'codex-cli', 'openai-api'].includes(obj.backend)
+      ? obj.backend
+      : 'deepseek-harness',
     dshCliPath: typeof obj.dshCliPath === 'string' ? obj.dshCliPath.trim().slice(0, 320) : '',
+    codexCliPath: typeof obj.codexCliPath === 'string' ? obj.codexCliPath.trim().slice(0, 320) : '',
+    apiConnections: sanitizeApiConnections(obj.apiConnections),
     dshAuthMode: sanitizeAuthMode(obj.dshAuthMode, 'desktop-models'),
-    dshProvider: sanitizeDshProvider(obj.dshProvider, ''),
-    dshModel: sanitizeDshIdentifier(obj.dshModel, ''),
+    dshProvider: sanitizeDshProvider(obj.dshProvider, '') === 'chatgpt-siwc' ? '' : sanitizeDshProvider(obj.dshProvider, ''),
+    dshModel: sanitizeDshProvider(obj.dshProvider, '') === 'chatgpt-siwc' ? '' : sanitizeDshIdentifier(obj.dshModel, ''),
     modelRoutingPolicy: sanitizeRoutingPolicy(obj.modelRoutingPolicy, 'orchestrator-free'),
     orchestrationMode: sanitizeOrchestrationMode(obj.orchestrationMode, 'balanced'),
     autoSessionReuse: obj.autoSessionReuse !== false,
@@ -453,6 +498,53 @@ export function sanitizeExtSubagentState(raw) {
   };
 }
 
+const LOCK_SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSyncMs(ms) {
+  const wait = Math.max(1, Math.min(200, Math.round(Number(ms) || 8)));
+  if (LOCK_SLEEP_BUF) {
+    try { Atomics.wait(LOCK_SLEEP_BUF, 0, 0, wait); return; } catch {}
+  }
+  const end = Date.now() + wait;
+  while (Date.now() < end) {}
+}
+
+/**
+ * Cross-process exclusive lock around state file read-modify-write transactions
+ * so Sidecar and Hook child processes never clobber concurrent writes.
+ */
+export function withStateFileLock(statePath, fn, { timeoutMs = 1500, staleMs = 4500 } = {}) {
+  mkdirSync(dirname(statePath), { recursive: true });
+  const lockPath = `${statePath}.lock`;
+  const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 1500);
+  let lockFd = -1;
+  while (lockFd < 0) {
+    try {
+      lockFd = openSync(lockPath, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          try { unlinkSync(lockPath); } catch {}
+          continue;
+        }
+      } catch {}
+      if (Date.now() >= deadline) break;
+      sleepSyncMs(8);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (lockFd >= 0) {
+      try { closeSync(lockFd); } catch {}
+      try { unlinkSync(lockPath); } catch {}
+    }
+  }
+}
+
 export function readExtSubagentState(statePath = getExtSubagentStatePath()) {
   try {
     if (!existsSync(statePath)) return sanitizeExtSubagentState(DEFAULT_EXT_SUBAGENT_STATE);
@@ -468,36 +560,58 @@ export function writeExtSubagentState(next, statePath = getExtSubagentStatePath(
   return clean;
 }
 
+export function mutateExtSubagentState(mutator, statePath = getExtSubagentStatePath()) {
+  return withStateFileLock(statePath, () => {
+    const cur = readExtSubagentState(statePath);
+    const next = typeof mutator === 'function' ? mutator(cur) : cur;
+    if (!next || next === cur) return cur;
+    return writeExtSubagentState(next, statePath);
+  });
+}
+
 export function updateExtSubagentState(patch, statePath = getExtSubagentStatePath()) {
-  const cur = readExtSubagentState(statePath);
   const p = patch && typeof patch === 'object' ? patch : {};
-  const next = {
+  return mutateExtSubagentState(cur => ({
     ...cur,
     ...p,
     sessionOverrides: p.sessionOverrides ? { ...p.sessionOverrides } : cur.sessionOverrides,
     conversations: p.conversations ? { ...p.conversations } : cur.conversations,
     allowedModels: Array.isArray(p.allowedModels) ? [...p.allowedModels] : cur.allowedModels,
     rolePresets: Array.isArray(p.rolePresets) ? p.rolePresets : cur.rolePresets,
-  };
-  return writeExtSubagentState(next, statePath);
+  }), statePath);
 }
 
-export function isExtSubagentEffective(state, conversationId = '') {
+export function getFreshDraftOverride(state, now = Date.now()) {
+  const d = state?.pendingDraftOverride;
+  if (!d || typeof d !== 'object' || typeof d.enabled !== 'boolean') return null;
+  const ts = Number(d.updatedAt) || 0;
+  if (ts > 0 && now - ts > DRAFT_OVERRIDE_TTL_MS) return null;
+  return d.enabled;
+}
+
+export function isExtSubagentEffective(state, conversationId = '', { strictConversation = false } = {}) {
   if (!state || !state.moduleEnabled) return false;
   const cid = String(conversationId || '').trim();
   if (cid && state.sessionOverrides && Object.prototype.hasOwnProperty.call(state.sessionOverrides, cid)) {
     return Boolean(state.sessionOverrides[cid]);
   }
+  if (strictConversation && !cid) {
+    const draft = getFreshDraftOverride(state);
+    if (draft !== null) return draft;
+  }
   return Boolean(state.globalEnabled);
 }
 
-export function getConversationToggleState(state, conversationId = '') {
+export function getConversationToggleState(state, conversationId = '', { strictConversation = false } = {}) {
   const cid = String(conversationId || '').trim();
+  const isDraft = Boolean(strictConversation && !cid);
   const hasOverride = Boolean(cid && state?.sessionOverrides && Object.prototype.hasOwnProperty.call(state.sessionOverrides, cid));
-  const override = hasOverride ? Boolean(state.sessionOverrides[cid]) : null;
-  const effective = isExtSubagentEffective(state, cid);
+  const draftOverride = isDraft ? getFreshDraftOverride(state) : null;
+  const override = isDraft ? draftOverride : (hasOverride ? Boolean(state.sessionOverrides[cid]) : null);
+  const effective = isExtSubagentEffective(state, cid, { strictConversation });
   return {
     conversationId: cid,
+    isDraft,
     moduleEnabled: Boolean(state?.moduleEnabled),
     globalEnabled: Boolean(state?.globalEnabled),
     override,
@@ -505,17 +619,51 @@ export function getConversationToggleState(state, conversationId = '') {
   };
 }
 
+export function setDraftOverride(mode, statePath = getExtSubagentStatePath()) {
+  return mutateExtSubagentState(cur => {
+    const next = { ...cur };
+    if (mode === 'on' || mode === true) {
+      next.pendingDraftOverride = { enabled: true, updatedAt: Date.now() };
+      if (!cur.moduleEnabled) next.moduleEnabled = true;
+    } else if (mode === 'off' || mode === false) {
+      next.pendingDraftOverride = { enabled: false, updatedAt: Date.now() };
+    } else {
+      next.pendingDraftOverride = null;
+    }
+    return next;
+  }, statePath);
+}
+
+export function claimDraftOverrideForConversation(conversationId, statePath = getExtSubagentStatePath()) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return readExtSubagentState(statePath);
+  return mutateExtSubagentState(cur => {
+    const draft = getFreshDraftOverride(cur);
+    if (draft === null) return cur;
+    const hasOverride = Boolean(cur.sessionOverrides && Object.prototype.hasOwnProperty.call(cur.sessionOverrides, cid));
+    const hasConvHistory = Boolean(cur.conversations && Object.prototype.hasOwnProperty.call(cur.conversations, cid));
+    if (hasOverride || hasConvHistory) return cur;
+    const overrides = { ...cur.sessionOverrides, [cid]: draft };
+    return {
+      ...cur,
+      sessionOverrides: overrides,
+      pendingDraftOverride: null,
+    };
+  }, statePath);
+}
+
 export function setConversationOverride(conversationId, mode, statePath = getExtSubagentStatePath()) {
   const cid = String(conversationId || '').trim();
-  const cur = readExtSubagentState(statePath);
-  if (!cid) return cur;
-  const overrides = { ...cur.sessionOverrides };
-  if (mode === 'on' || mode === true) overrides[cid] = true;
-  else if (mode === 'off' || mode === false) overrides[cid] = false;
-  else delete overrides[cid];
-  const patch = { sessionOverrides: overrides, activeConversationId: cid };
-  if ((mode === 'on' || mode === true) && !cur.moduleEnabled) patch.moduleEnabled = true;
-  return writeExtSubagentState({ ...cur, ...patch }, statePath);
+  if (!cid) return setDraftOverride(mode, statePath);
+  return mutateExtSubagentState(cur => {
+    const overrides = { ...cur.sessionOverrides };
+    if (mode === 'on' || mode === true) overrides[cid] = true;
+    else if (mode === 'off' || mode === false) overrides[cid] = false;
+    else delete overrides[cid];
+    const next = { ...cur, sessionOverrides: overrides, activeConversationId: cid };
+    if ((mode === 'on' || mode === true) && !cur.moduleEnabled) next.moduleEnabled = true;
+    return next;
+  }, statePath);
 }
 
 export function readSavedDshApiKey(configDir = '') {
@@ -588,11 +736,73 @@ export function splitCordisPatchEntries(yamlText) {
   return entries;
 }
 
+const nativeAsarModelsCache = new Map();
+
+/**
+ * Lightweight read-only extraction of DeepSeek Harness's built-in official `DEFAULT_MODELS`
+ * from `<installDir>/resources/app.asar` (`@deepseek-ai/dsh-llm-deepseek/lib/index.js`).
+ * Pure Node.js, zero third-party deps, safe fallback to `DSH_MODEL_PRESETS`.
+ */
+export function readNativeDshOfficialModels(appAsarPath = '') {
+  const fp = String(appAsarPath || '').trim();
+  if (!fp || !existsSync(fp)) return [];
+  try {
+    const st = statSync(fp);
+    const cacheKey = `${fp}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    if (nativeAsarModelsCache.has(cacheKey)) return nativeAsarModelsCache.get(cacheKey);
+
+    const fd = openSync(fp, 'r');
+    try {
+      const hdr = Buffer.alloc(16);
+      if (readSync(fd, hdr, 0, 16, 0) < 16) return [];
+      const jsonLen = hdr.readUInt32LE(12);
+      if (!jsonLen || jsonLen > 32 * 1024 * 1024) return [];
+      const headerBuf = Buffer.alloc(jsonLen);
+      if (readSync(fd, headerBuf, 0, jsonLen, 16) < jsonLen) return [];
+      const baseOffset = 8 + hdr.readUInt32LE(4);
+      const tree = JSON.parse(headerBuf.toString('utf8'));
+      let node = tree;
+      for (const seg of ['dsh', 'node_modules', '@deepseek-ai', 'dsh-llm-deepseek', 'lib', 'index.js']) {
+        node = node?.files?.[seg];
+      }
+      if (!node || !node.size) return [];
+      const readLen = Math.min(Number(node.size), 12_000);
+      const slice = Buffer.alloc(readLen);
+      readSync(fd, slice, 0, readLen, baseOffset + Number(node.offset));
+      const text = slice.toString('utf8');
+      const blockMatch = /const\s+DEFAULT_MODELS\s*=\s*\[([\s\S]*?)\];/.exec(text);
+      if (!blockMatch) return [];
+      const parsed = [];
+      const itemRe = /\{([\s\S]*?)\}/g;
+      let m;
+      while ((m = itemRe.exec(blockMatch[1]))) {
+        const body = m[1];
+        const idM = /\bid\s*:\s*["']([^"']+)["']/.exec(body);
+        if (!idM) continue;
+        const id = sanitizeDshIdentifier(idM[1], '');
+        if (!id || parsed.some(x => x.id === id)) continue;
+        const nameM = /\bname\s*:\s*["']([^"']+)["']/.exec(body);
+        parsed.push({
+          id,
+          name: (nameM?.[1] || id).trim(),
+          nativeOfficial: true,
+        });
+      }
+      nativeAsarModelsCache.set(cacheKey, parsed);
+      return parsed;
+    } finally {
+      try { closeSync(fd); } catch {}
+    }
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Parse non-secret model catalog from DeepSeek Harness Desktop profile (`~/.dsh/profiles/desktop/cordis.patch.yml`).
  * Never exposes or stores API keys, tokens, cookies, or private URLs.
  */
-export function parseDesktopModelCatalog(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+export function parseDesktopModelCatalog(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'), { appAsarPath = '' } = {}) {
   const patchPath = join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml');
   const models = [];
   const seen = new Set();
@@ -710,45 +920,60 @@ export function parseDesktopModelCatalog(dshHome = process.env.DSH_HOME || join(
     } catch {}
   }
 
-  // Append official DeepSeek providers at the end (clearly tagged so users never confuse them with free Desktop models)
-  pushModel({
-    provider: 'deepseek-account',
-    providerLabel: 'DeepSeek 官方账号 (按量/账号额度)',
-    id: 'deepseek-chat',
-    name: 'DeepSeek Chat (官方)',
-    free: false,
-    creditMultiplier: null,
-    source: 'official',
-    isPaidOfficial: true,
-  });
-  pushModel({
-    provider: 'deepseek-account',
-    providerLabel: 'DeepSeek 官方账号 (按量/账号额度)',
-    id: 'deepseek-reasoner',
-    name: 'DeepSeek Reasoner (官方)',
-    free: false,
-    creditMultiplier: null,
-    source: 'official',
-    isPaidOfficial: true,
-  });
-  pushModel({
-    provider: 'deepseek-official',
-    providerLabel: 'DeepSeek API Key (付费按量)',
-    id: 'deepseek-chat',
-    name: 'DeepSeek Chat (API Key)',
-    free: false,
-    creditMultiplier: null,
-    source: 'official',
-    isPaidOfficial: true,
-  });
+  // Append official DeepSeek providers at the end (clearly tagged so users never confuse them with free Desktop models).
+  // Auto-merge native models discovered from installed DeepSeek Harness (`deepseek-flash`, `deepseek-v4-pro`, etc.)
+  // ahead of legacy compatibility aliases (`deepseek-chat`, `deepseek-reasoner`).
+  const nativeOfficial = readNativeDshOfficialModels(appAsarPath);
+  const officialSpecs = [];
+  const pushOfficialSpec = spec => {
+    const id = sanitizeDshIdentifier(spec?.id, '');
+    if (!id || officialSpecs.some(x => x.id === id)) return;
+    officialSpecs.push({
+      id,
+      name: String(spec?.name || id).trim(),
+      legacy: Boolean(spec?.legacy),
+    });
+  };
+  for (const nm of nativeOfficial) pushOfficialSpec(nm);
+  for (const pm of DSH_MODEL_PRESETS) pushOfficialSpec(pm);
 
-  // Sort: 0x Free Desktop models first -> low-multiplier Desktop models -> custom llm-pi-ai -> paid official last
+  for (const spec of officialSpecs) {
+    const tagSuffix = spec.legacy ? '旧别名' : '官方';
+    pushModel({
+      provider: 'deepseek-account',
+      providerLabel: 'DeepSeek 官方账号 (按量/账号额度)',
+      id: spec.id,
+      name: `${spec.name} (${tagSuffix})`,
+      free: false,
+      creditMultiplier: null,
+      source: 'official',
+      isPaidOfficial: true,
+      isLegacyOfficial: spec.legacy,
+    });
+  }
+  for (const spec of officialSpecs) {
+    const tagSuffix = spec.legacy ? 'API Key 旧别名' : 'API Key';
+    pushModel({
+      provider: 'deepseek-official',
+      providerLabel: 'DeepSeek API Key (付费按量)',
+      id: spec.id,
+      name: `${spec.name} (${tagSuffix})`,
+      free: false,
+      creditMultiplier: null,
+      source: 'official',
+      isPaidOfficial: true,
+      isLegacyOfficial: spec.legacy,
+    });
+  }
+
+  // Sort: 0x Free Desktop models first -> low-multiplier Desktop models -> custom llm-pi-ai -> native official -> legacy official
   const rankModel = m => {
     if (m.free && !m.isPaidOfficial) return m.provider === 'workbuddy-global' ? 0 : 1;
     if (!m.isPaidOfficial && m.source === 'llm-pi-ai') return 2;
     if (!m.isPaidOfficial && m.creditMultiplier !== null && m.creditMultiplier <= 0.15) return 3;
     if (!m.isPaidOfficial) return 4;
-    return 9;
+    if (!m.isLegacyOfficial) return m.id === 'deepseek-flash' ? 8 : 9;
+    return 10;
   };
   models.sort((a, b) => {
     const d = rankModel(a) - rankModel(b);
@@ -787,6 +1012,105 @@ export function parseDesktopModelCatalog(dshHome = process.env.DSH_HOME || join(
   };
 }
 
+/**
+ * Merge DeepSeek Harness Desktop catalog with Codex CLI and Generic OpenAI-Compatible APIs
+ * into one unified catalog.
+ */
+export function buildUnifiedModelCatalog(dshCatalog, state = {}, { codexDetected = null } = {}) {
+  const base = dshCatalog && typeof dshCatalog === 'object'
+    ? dshCatalog
+    : { patchPath: '', hasDesktopPatch: false, desktopDefault: { provider: '', model: '' }, providers: [], models: [], freeModels: [] };
+  const models = [];
+  const seen = new Set();
+  const push = item => {
+    const key = makeModelKey(item.provider, item.id);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    models.push({ ...item, key });
+  };
+
+  for (const m of (base.models || [])) {
+    push({ ...m, backend: m.backend || 'deepseek-harness' });
+  }
+
+  // 1. Official OpenAI Codex CLI models
+  const includeCodex = Boolean(
+    codexDetected?.installed
+    || state.backend === 'codex-cli'
+    || state.dshProvider === 'codex-cli',
+  );
+  if (includeCodex) {
+    const codexList = [];
+    if (codexDetected?.configuredModel) {
+      codexList.push({ id: codexDetected.configuredModel, name: `${codexDetected.configuredModel} (Codex 当前默认)` });
+    }
+    for (const cm of CODEX_DEFAULT_MODELS) {
+      if (!codexList.some(x => x.id === cm.id)) codexList.push(cm);
+    }
+    for (const cm of codexList) {
+      push({
+        provider: 'codex-cli',
+        providerLabel: '🧬 OpenAI Codex CLI (官方本地客户端)',
+        id: cm.id,
+        name: cm.name,
+        free: false,
+        creditMultiplier: null,
+        source: 'codex-cli',
+        backend: 'codex-cli',
+        isPaidOfficial: false,
+      });
+    }
+  }
+
+  // 2. Generic OpenAI-compatible API connections
+  for (const conn of (state.apiConnections || [])) {
+    if (conn.enabled === false) continue;
+    const provId = `api-${conn.id}`;
+    let isLocal = false;
+    try { isLocal = isLocalOrPrivateHost(new URL(conn.baseUrl).hostname); } catch {}
+    const connModels = Array.isArray(conn.models) && conn.models.length > 0 ? conn.models : [];
+    for (const cm of connModels) {
+      push({
+        provider: provId,
+        providerLabel: `🔌 ${conn.name}${isLocal ? ' (本地免费)' : ' (OpenAI API)'}`,
+        id: cm.id,
+        name: cm.name || cm.id,
+        free: isLocal,
+        creditMultiplier: isLocal ? 0 : null,
+        source: 'openai-api',
+        backend: 'openai-api',
+        isPaidOfficial: false,
+        contextTokens: cm.contextTokens || 0,
+      });
+    }
+  }
+
+  const providerMap = new Map();
+  for (const m of models) {
+    if (!providerMap.has(m.provider)) {
+      providerMap.set(m.provider, {
+        id: m.provider,
+        label: m.providerLabel,
+        source: m.source,
+        backend: m.backend || 'deepseek-harness',
+        isPaidOfficial: Boolean(m.isPaidOfficial),
+        totalCount: 0,
+        freeCount: 0,
+      });
+    }
+    const p = providerMap.get(m.provider);
+    p.totalCount++;
+    if (m.free) p.freeCount++;
+  }
+
+  return {
+    ...base,
+    providers: [...providerMap.values()],
+    models,
+    freeModels: models.filter(m => m.free && !m.isPaidOfficial),
+  };
+}
+
 export function pickDefaultModelTarget(state, catalog) {
   const list = Array.isArray(catalog?.models) ? catalog.models : [];
   // 1. User's explicit selection in plugin state
@@ -795,14 +1119,27 @@ export function pickDefaultModelTarget(state, catalog) {
     if (exact) return { provider: exact.provider, model: exact.id, meta: exact };
     return { provider: state.dshProvider, model: state.dshModel, meta: null };
   }
-  // 2. If user specifically selected deepseek-official or deepseek-account authMode
+  // 2. Active non-DSH backend explicit defaults
+  if (state?.backend === 'codex-cli') {
+    const found = list.find(m => m.provider === 'codex-cli');
+    return found
+      ? { provider: found.provider, model: found.id, meta: found }
+      : { provider: 'codex-cli', model: 'default', meta: null };
+  }
+  if (state?.backend === 'openai-api') {
+    const found = list.find(m => m.backend === 'openai-api' || String(m.provider || '').startsWith('api-'));
+    return found
+      ? { provider: found.provider, model: found.id, meta: found }
+      : { provider: 'openai-api', model: '', meta: null };
+  }
+  // 3. If user specifically selected deepseek-official or deepseek-account authMode
   if (state?.dshAuthMode === 'deepseek-official') {
-    return { provider: 'deepseek-official', model: sanitizeDshModel(state.dshModel, 'deepseek-chat'), meta: null };
+    return { provider: 'deepseek-official', model: sanitizeDshModel(state.dshModel, 'deepseek-flash'), meta: null };
   }
   if (state?.dshAuthMode === 'deepseek-account') {
-    return { provider: 'deepseek-account', model: sanitizeDshModel(state.dshModel, 'deepseek-chat'), meta: null };
+    return { provider: 'deepseek-account', model: sanitizeDshModel(state.dshModel, 'deepseek-flash'), meta: null };
   }
-  // 3. Auto-prefer verified Desktop 0x FREE model (e.g. workbuddy-global::deepseek-v4.1-flash)
+  // 4. Auto-prefer verified Desktop 0x FREE model (e.g. workbuddy-global::deepseek-v4.1-flash)
   const freeModels = Array.isArray(catalog?.freeModels) ? catalog.freeModels : list.filter(m => m.free && !m.isPaidOfficial);
   const preferredFree = freeModels.find(m => m.provider === 'workbuddy-global' && /deepseek/i.test(m.id))
     || freeModels.find(m => m.provider === 'workbuddy-global')
@@ -810,13 +1147,13 @@ export function pickDefaultModelTarget(state, catalog) {
   if (preferredFree) {
     return { provider: preferredFree.provider, model: preferredFree.id, meta: preferredFree };
   }
-  // 4. Desktop's own default model (non-paid)
+  // 5. Desktop's own default model (non-paid)
   if (catalog?.desktopDefault?.provider && catalog?.desktopDefault?.model) {
     const found = list.find(m => m.provider === catalog.desktopDefault.provider && m.id === catalog.desktopDefault.model);
     return { provider: catalog.desktopDefault.provider, model: catalog.desktopDefault.model, meta: found || null };
   }
-  // 5. Fallback
-  return { provider: 'deepseek-account', model: 'deepseek-chat', meta: null };
+  // 6. Fallback to current native DeepSeek Harness official default
+  return { provider: 'deepseek-account', model: 'deepseek-flash', meta: null };
 }
 
 export function getEffectiveAllowedModelKeys(state, catalog) {
@@ -950,6 +1287,7 @@ export function resolveDesktopBundleFromPath(candidatePath) {
         mode: 'electron-direct',
         installDir: cur,
         exePath,
+        appAsarPath,
         cliJsPath,
         dshCmdPath,
         displayPath: dshCmdPath,
@@ -1077,7 +1415,7 @@ export function detectDeepSeekHarness({ customPath = '', configDir = '', home = 
     break;
   }
 
-  const catalog = parseDesktopModelCatalog(dshHome);
+  const catalog = parseDesktopModelCatalog(dshHome, { appAsarPath: resolved?.appAsarPath || '' });
   const hasDesktopModels = catalog.models.some(m => !m.isPaidOfficial);
   const hasAccountHint = Boolean(hasCredentialsFile && (hasDesktopProfile || resolved?.mode === 'electron-direct'));
 
@@ -1088,6 +1426,7 @@ export function detectDeepSeekHarness({ customPath = '', configDir = '', home = 
     displayPath: resolved?.displayPath || '',
     installDir: resolved?.installDir || '',
     exePath: resolved?.exePath || '',
+    appAsarPath: resolved?.appAsarPath || '',
     cliJsPath: resolved?.cliJsPath || '',
     binPath: resolved?.binPath || resolved?.dshCmdPath || '',
     desktopVersion: resolved?.desktopVersion || '',
@@ -1119,12 +1458,12 @@ export function detectDeepSeekHarness({ customPath = '', configDir = '', home = 
 export function buildDshOverlayYaml({
   provider = '',
   authMode = 'desktop-models',
-  model = 'deepseek-chat',
+  model = 'deepseek-flash',
   hasAccountHint = true,
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
   platform = process.platform,
 } = {}) {
-  const safeModel = sanitizeDshIdentifier(model, 'deepseek-chat');
+  const safeModel = sanitizeDshIdentifier(model, 'deepseek-flash');
   const effProvider = sanitizeDshProvider(provider, '')
     || (authMode === 'deepseek-official' ? 'deepseek-official' : (hasAccountHint ? 'deepseek-account' : 'deepseek-official'));
 
@@ -1198,7 +1537,7 @@ export function ensureDshOverlayFile(configDir, opts) {
   return filePath;
 }
 
-export function buildProviderProxyEnv(provider, baseEnv = process.env) {
+export function buildProviderProxyEnv(provider, baseEnv = process.env, fallbackProxyUrl = '') {
   const env = { ...baseEnv };
   // Always ensure loopback addresses bypass HTTP_PROXY so local gateways (e.g. magpie:3425) never stall
   const existingNoProxy = String(env.NO_PROXY || env.no_proxy || '').trim();
@@ -1219,6 +1558,12 @@ export function buildProviderProxyEnv(provider, baseEnv = process.env) {
     delete env.ALL_PROXY;
     delete env.all_proxy;
     delete env.NODE_USE_ENV_PROXY;
+  } else if (provider === 'codex-cli' && fallbackProxyUrl && !env.HTTPS_PROXY && !env.https_proxy && !env.HTTP_PROXY && !env.http_proxy) {
+    // Forward No-TUN / Sidecar live proxy to official Codex CLI when shell env does not already specify one
+    env.HTTP_PROXY = fallbackProxyUrl;
+    env.HTTPS_PROXY = fallbackProxyUrl;
+    env.http_proxy = fallbackProxyUrl;
+    env.https_proxy = fallbackProxyUrl;
   }
   return env;
 }
@@ -1286,7 +1631,7 @@ export function parseDshJsonLine(line) {
 
 export function isRiskOrRateLimitError(errText) {
   const s = String(errText || '');
-  return /(429|401|403|rate.?limit|too many requests|unauthorized|authorization required|forbidden|quota.?exceeded|risk|banned|suspended|风控|限流)/i.test(s);
+  return /(429|401|403|rate.?limit|too many requests|unauthorized|authorization required|forbidden|quota.?exceeded|insufficient_quota|usage_limit|invalid_grant|risk|banned|suspended|风控|限流|额度已达上限)/i.test(s);
 }
 
 export function killProcessTree(pid) {
@@ -1382,7 +1727,10 @@ export function bridgeHttpRequest({ port, token, method = 'POST', path = '/bridg
 export function createExtSubagentManager({
   configDir = getExtSubagentDir(),
   getSettings = null,
+  getProxyUrl = null,
   onChanged = null,
+  httpRequestImpl = null,
+  requestJsonImpl = null,
 } = {}) {
   const statePath = getExtSubagentStatePath(configDir);
   const bridgePath = getExtSubagentBridgePath(configDir);
@@ -1393,15 +1741,27 @@ export function createExtSubagentManager({
   const activeSessionIds = new Set();
   const jobWaiters = new Map();
   const circuitBreakers = new Map(); // provider -> { until, reason, count }
+  const httpSessionStore = createHttpSessionStore();
   let nextDispatchReadyAt = 0;
   let cachedDetect = null;
   let cachedDetectAt = 0;
+  let cachedCodexDetect = null;
+  let cachedCodexDetectAt = 0;
   let cachedCatalog = null;
   let cachedCatalogAt = 0;
   let lastPingResult = null;
   let bridgeServer = null;
   let bridgeInfo = null;
   let notifyTimer = null;
+
+  const getProxyUrlSafe = () => {
+    try {
+      return typeof getProxyUrl === 'function' ? String(getProxyUrl() || '').trim() : '';
+    } catch {
+      return '';
+    }
+  };
+  const allSecretsToRedact = () => [readSavedDshApiKey(configDir), ...collectAllProviderSecrets(configDir)];
 
   try {
     if (existsSync(historyPath)) {
@@ -1445,11 +1805,32 @@ export function createExtSubagentManager({
     notifyTimer.unref?.();
   };
 
+  const detectCodex = ({ force = false } = {}) => {
+    const state = readExtSubagentState(statePath);
+    const now = Date.now();
+    if (!force && cachedCodexDetect && now - cachedCodexDetectAt < 15_000 && cachedCodexDetect._customPath === state.codexCliPath) {
+      return cachedCodexDetect;
+    }
+    if (force) cachedCatalog = null;
+    cachedCodexDetect = {
+      ...detectCodexCli({ customPath: state.codexCliPath }),
+      _customPath: state.codexCliPath,
+    };
+    cachedCodexDetectAt = now;
+    return cachedCodexDetect;
+  };
+
   const getCatalog = ({ force = false } = {}) => {
     const now = Date.now();
-    if (!force && cachedCatalog && now - cachedCatalogAt < 15_000) return cachedCatalog;
+    const state = readExtSubagentState(statePath);
+    const sig = JSON.stringify([state.backend, state.dshProvider, state.apiConnections]);
+    if (!force && cachedCatalog && now - cachedCatalogAt < 15_000 && cachedCatalog._sig === sig) return cachedCatalog;
     const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
-    cachedCatalog = parseDesktopModelCatalog(dshHome);
+    const det = cachedDetect || detect({ force: false });
+    const codexDet = cachedCodexDetect || detectCodex({ force: false });
+    const dshCat = parseDesktopModelCatalog(dshHome, { appAsarPath: det?.appAsarPath || '' });
+    cachedCatalog = buildUnifiedModelCatalog(dshCat, state, { codexDetected: codexDet });
+    cachedCatalog._sig = sig;
     cachedCatalogAt = now;
     return cachedCatalog;
   };
@@ -1457,35 +1838,51 @@ export function createExtSubagentManager({
   const syncFromSettings = (settingsObj = null) => {
     const s = settingsObj || (typeof getSettings === 'function' ? getSettings() : null);
     if (!s) return readExtSubagentState(statePath);
-    const cur = readExtSubagentState(statePath);
-    const patch = {};
-    if (typeof s.extSubagentEnabled === 'boolean' && cur.moduleEnabled !== s.extSubagentEnabled) patch.moduleEnabled = s.extSubagentEnabled;
-    if (typeof s.extSubagentGlobalEnabled === 'boolean' && cur.globalEnabled !== s.extSubagentGlobalEnabled) patch.globalEnabled = s.extSubagentGlobalEnabled;
-    if (typeof s.extSubagentBackend === 'string' && cur.backend !== s.extSubagentBackend) patch.backend = s.extSubagentBackend;
-    if (typeof s.extSubagentDshPath === 'string' && cur.dshCliPath !== s.extSubagentDshPath) { patch.dshCliPath = s.extSubagentDshPath; cachedDetect = null; }
-    if (typeof s.extSubagentAuthMode === 'string' && cur.dshAuthMode !== s.extSubagentAuthMode) patch.dshAuthMode = s.extSubagentAuthMode;
-    if (typeof s.extSubagentProvider === 'string' && cur.dshProvider !== s.extSubagentProvider) patch.dshProvider = s.extSubagentProvider;
-    if (typeof s.extSubagentModel === 'string' && cur.dshModel !== s.extSubagentModel) patch.dshModel = s.extSubagentModel;
-    if (typeof s.extSubagentRoutingPolicy === 'string' && cur.modelRoutingPolicy !== s.extSubagentRoutingPolicy) patch.modelRoutingPolicy = s.extSubagentRoutingPolicy;
-    if (Array.isArray(s.extSubagentAllowedModels)) {
-      const curStr = JSON.stringify(cur.allowedModels || []);
-      const nextStr = JSON.stringify(s.extSubagentAllowedModels);
-      if (curStr !== nextStr) patch.allowedModels = s.extSubagentAllowedModels;
-    }
-    if (Array.isArray(s.extSubagentRolePresets)) {
-      const curStr = JSON.stringify(cur.rolePresets || []);
-      const nextStr = JSON.stringify(s.extSubagentRolePresets);
-      if (curStr !== nextStr) patch.rolePresets = s.extSubagentRolePresets;
-    }
-    if (typeof s.extSubagentPermissionMode === 'string' && cur.permissionMode !== s.extSubagentPermissionMode) patch.permissionMode = s.extSubagentPermissionMode;
-    if (typeof s.extSubagentOrchestrationMode === 'string' && cur.orchestrationMode !== s.extSubagentOrchestrationMode) patch.orchestrationMode = s.extSubagentOrchestrationMode;
-    if (typeof s.extSubagentAutoReuseSession === 'boolean' && cur.autoSessionReuse !== s.extSubagentAutoReuseSession) patch.autoSessionReuse = s.extSubagentAutoReuseSession;
-    if (typeof s.extSubagentCustomDirective === 'string' && cur.customDirective !== s.extSubagentCustomDirective) patch.customDirective = s.extSubagentCustomDirective;
-    if (Number.isFinite(Number(s.extSubagentTimeoutSec)) && cur.timeoutSec !== Math.round(Number(s.extSubagentTimeoutSec))) patch.timeoutSec = Math.round(Number(s.extSubagentTimeoutSec));
-    if (Number.isFinite(Number(s.extSubagentMaxConcurrent)) && cur.maxConcurrent !== Math.round(Number(s.extSubagentMaxConcurrent))) patch.maxConcurrent = Math.round(Number(s.extSubagentMaxConcurrent));
-    if (Number.isFinite(Number(s.extSubagentCooldownSec)) && cur.cooldownSec !== Math.round(Number(s.extSubagentCooldownSec))) patch.cooldownSec = Math.round(Number(s.extSubagentCooldownSec));
-    if (Object.keys(patch).length > 0) return updateExtSubagentState(patch, statePath);
-    return cur;
+    let dshPathChanged = false;
+    let codexPathChanged = false;
+    let catalogDirty = false;
+    const result = mutateExtSubagentState(cur => {
+      const patch = {};
+      if (typeof s.extSubagentEnabled === 'boolean' && cur.moduleEnabled !== s.extSubagentEnabled) patch.moduleEnabled = s.extSubagentEnabled;
+      if (typeof s.extSubagentGlobalEnabled === 'boolean' && cur.globalEnabled !== s.extSubagentGlobalEnabled) patch.globalEnabled = s.extSubagentGlobalEnabled;
+      if (typeof s.extSubagentBackend === 'string' && cur.backend !== s.extSubagentBackend) { patch.backend = s.extSubagentBackend; catalogDirty = true; }
+      if (typeof s.extSubagentDshPath === 'string' && cur.dshCliPath !== s.extSubagentDshPath) { patch.dshCliPath = s.extSubagentDshPath; dshPathChanged = true; }
+      if (typeof s.extSubagentCodexPath === 'string' && cur.codexCliPath !== s.extSubagentCodexPath) { patch.codexCliPath = s.extSubagentCodexPath; codexPathChanged = true; }
+      if (Array.isArray(s.extSubagentApiConnections)) {
+        const nextConns = sanitizeApiConnections(s.extSubagentApiConnections);
+        if (JSON.stringify(cur.apiConnections || []) !== JSON.stringify(nextConns)) {
+          patch.apiConnections = nextConns;
+          catalogDirty = true;
+        }
+      }
+      if (typeof s.extSubagentAuthMode === 'string' && cur.dshAuthMode !== s.extSubagentAuthMode) patch.dshAuthMode = s.extSubagentAuthMode;
+      if (typeof s.extSubagentProvider === 'string' && cur.dshProvider !== s.extSubagentProvider) { patch.dshProvider = s.extSubagentProvider; catalogDirty = true; }
+      if (typeof s.extSubagentModel === 'string' && cur.dshModel !== s.extSubagentModel) patch.dshModel = s.extSubagentModel;
+      if (typeof s.extSubagentRoutingPolicy === 'string' && cur.modelRoutingPolicy !== s.extSubagentRoutingPolicy) patch.modelRoutingPolicy = s.extSubagentRoutingPolicy;
+      if (Array.isArray(s.extSubagentAllowedModels)) {
+        const curStr = JSON.stringify(cur.allowedModels || []);
+        const nextStr = JSON.stringify(s.extSubagentAllowedModels);
+        if (curStr !== nextStr) patch.allowedModels = [...s.extSubagentAllowedModels];
+      }
+      if (Array.isArray(s.extSubagentRolePresets)) {
+        const curStr = JSON.stringify(cur.rolePresets || []);
+        const nextStr = JSON.stringify(s.extSubagentRolePresets);
+        if (curStr !== nextStr) patch.rolePresets = s.extSubagentRolePresets;
+      }
+      if (typeof s.extSubagentPermissionMode === 'string' && cur.permissionMode !== s.extSubagentPermissionMode) patch.permissionMode = s.extSubagentPermissionMode;
+      if (typeof s.extSubagentOrchestrationMode === 'string' && cur.orchestrationMode !== s.extSubagentOrchestrationMode) patch.orchestrationMode = s.extSubagentOrchestrationMode;
+      if (typeof s.extSubagentAutoReuseSession === 'boolean' && cur.autoSessionReuse !== s.extSubagentAutoReuseSession) patch.autoSessionReuse = s.extSubagentAutoReuseSession;
+      if (typeof s.extSubagentCustomDirective === 'string' && cur.customDirective !== s.extSubagentCustomDirective) patch.customDirective = s.extSubagentCustomDirective;
+      if (Number.isFinite(Number(s.extSubagentTimeoutSec)) && cur.timeoutSec !== Math.round(Number(s.extSubagentTimeoutSec))) patch.timeoutSec = Math.round(Number(s.extSubagentTimeoutSec));
+      if (Number.isFinite(Number(s.extSubagentMaxConcurrent)) && cur.maxConcurrent !== Math.round(Number(s.extSubagentMaxConcurrent))) patch.maxConcurrent = Math.round(Number(s.extSubagentMaxConcurrent));
+      if (Number.isFinite(Number(s.extSubagentCooldownSec)) && cur.cooldownSec !== Math.round(Number(s.extSubagentCooldownSec))) patch.cooldownSec = Math.round(Number(s.extSubagentCooldownSec));
+      if (Object.keys(patch).length > 0) return { ...cur, ...patch };
+      return cur;
+    }, statePath);
+    if (dshPathChanged) cachedDetect = null;
+    if (codexPathChanged) cachedCodexDetect = null;
+    if (catalogDirty || dshPathChanged || codexPathChanged) cachedCatalog = null;
+    return result;
   };
 
   const detect = ({ force = false } = {}) => {
@@ -1568,7 +1965,7 @@ export function createExtSubagentManager({
   });
 
   const pushJobEvent = (job, kind, title, detail = '') => {
-    const cleanDetail = redactSecrets(String(detail || '').trim(), [readSavedDshApiKey(configDir)]);
+    const cleanDetail = redactSecrets(String(detail || '').trim(), allSecretsToRedact());
     const ev = {
       ts: Date.now(),
       kind,
@@ -1656,14 +2053,6 @@ export function createExtSubagentManager({
       };
     }
 
-    const detected = detect({ force: false });
-    if (!detected.installed) {
-      return {
-        ok: false,
-        error: '未检测到 DeepSeek Harness CLI (dsh)。请确认已安装 DeepSeek Harness 桌面版或在控制面板手动填写路径。',
-      };
-    }
-
     const catalog = getCatalog({ force: false });
     const target = resolveEffectiveModelTarget({
       state,
@@ -1676,6 +2065,45 @@ export function createExtSubagentManager({
     });
     const effProvider = target.provider;
     const effModel = target.model;
+    const effBackend = resolveBackendForProvider(effProvider, state.backend);
+
+    let detected = null;
+    let codexDetected = null;
+    let matchedApiConn = null;
+    if (effBackend === 'deepseek-harness') {
+      detected = detect({ force: false });
+      if (!detected.installed) {
+        return {
+          ok: false,
+          error: '未检测到 DeepSeek Harness CLI (dsh)。请安装 DeepSeek Harness 桌面版，或在面板切换到 Codex CLI / OpenAI 兼容 API 后端。',
+        };
+      }
+    } else if (effBackend === 'codex-cli') {
+      codexDetected = detectCodex({ force: false });
+      if (!codexDetected.installed) {
+        return {
+          ok: false,
+          error: '未检测到官方 OpenAI Codex CLI (codex)。请先执行 `npm i -g @openai/codex` 并运行 `codex login`，或在高级选项中指定路径。',
+        };
+      }
+    } else if (effBackend === 'openai-api') {
+      const slug = effProvider.startsWith('api-') ? effProvider.slice(4) : '';
+      matchedApiConn = (state.apiConnections || []).find(c => c.id === slug && c.enabled !== false)
+        || (state.apiConnections || []).find(c => c.enabled !== false)
+        || null;
+      if (!matchedApiConn || !matchedApiConn.baseUrl) {
+        return {
+          ok: false,
+          error: '尚未配置可用的 OpenAI 兼容 API 连接，请在「子代理」面板中添加 Base URL、API Key 与模型。',
+        };
+      }
+      if (!effModel) {
+        return {
+          ok: false,
+          error: `OpenAI API 连接「${matchedApiConn.name}」尚未选定模型，请先拉取或填写模型 ID。`,
+        };
+      }
+    }
 
     // Anti-ban circuit breaker check (for non-panel automated calls)
     const activeBreaker = circuitBreakers.get(effProvider);
@@ -1684,12 +2112,13 @@ export function createExtSubagentManager({
       return {
         ok: false,
         circuitOpen: true,
-        error: `防风控自动熔断：通道 "${effProvider}" 刚触发鉴权/限流错误（${activeBreaker.reason}），已自动冷却剩余 ${secLeft}s，禁止自动重试；请在控制面板切换其他免费模型或手动重置熔断。`,
+        error: `防风控自动熔断：通道 "${effProvider}" 刚触发鉴权/限流错误（${activeBreaker.reason}），已自动冷却剩余 ${secLeft}s，禁止自动重试；请在控制面板切换其他模型或手动重置熔断。`,
       };
     }
 
     // Reserve concurrency slot atomically BEFORE staggered delay so 2 parallel calls never race
-    const jobId = 'dsh-' + randomUUID().slice(0, 8);
+    const idPrefix = effBackend === 'codex-cli' ? 'cdx-' : effBackend === 'openai-api' ? 'api-' : 'dsh-';
+    const jobId = idPrefix + randomUUID().slice(0, 8);
     if (activeRunIds.size >= state.maxConcurrent) {
       return {
         ok: false,
@@ -1774,30 +2203,47 @@ export function createExtSubagentManager({
         permissionMode: effPerm,
       });
 
-    const overlayPath = ensureDshOverlayFile(configDir, {
-      provider: effProvider,
-      authMode: authMode || state.dshAuthMode,
-      model: effModel,
-      hasAccountHint: detected.hasAccountHint,
-      dshHome: detected.dshHome,
-      platform: process.platform,
-    });
-
     const savedKey = readSavedDshApiKey(configDir);
-    const envOverrides = {};
-    if (savedKey && effProvider === 'deepseek-official') {
-      envOverrides.DEEPSEEK_API_KEY = savedKey;
+    let overlayPath = '';
+    let envOverrides = {};
+    let spec = null;
+    try {
+      if (effBackend === 'deepseek-harness') {
+        overlayPath = ensureDshOverlayFile(configDir, {
+          provider: effProvider,
+          authMode: authMode || state.dshAuthMode,
+          model: effModel,
+          hasAccountHint: detected.hasAccountHint,
+          dshHome: detected.dshHome,
+          platform: process.platform,
+        });
+        if (savedKey && effProvider === 'deepseek-official') {
+          envOverrides.DEEPSEEK_API_KEY = savedKey;
+        }
+        spec = buildDshSpawnSpec({
+          detected,
+          overlayPath,
+          permissionMode: effPerm,
+          sessionId: effectiveSessionId,
+          extraDirs,
+          envOverrides,
+          provider: effProvider,
+        });
+      } else if (effBackend === 'codex-cli') {
+        spec = buildCodexSpawnSpec({
+          detected: codexDetected,
+          permissionMode: effPerm,
+          model: effModel,
+          sessionId: effectiveSessionId,
+          extraDirs,
+          env: buildProviderProxyEnv('codex-cli', process.env, getProxyUrlSafe()),
+        });
+      }
+    } catch (err) {
+      activeRunIds.delete(jobId);
+      if (effectiveSessionId) activeSessionIds.delete(effectiveSessionId);
+      return { ok: false, error: err?.message || String(err) };
     }
-
-    const spec = buildDshSpawnSpec({
-      detected,
-      overlayPath,
-      permissionMode: effPerm,
-      sessionId: effectiveSessionId,
-      extraDirs,
-      envOverrides,
-      provider: effProvider,
-    });
 
     const dirtyBefore = effPerm !== 'read-only' ? captureGitDirtyFiles(resolvedCwd) : null;
     const job = {
@@ -1805,7 +2251,7 @@ export function createExtSubagentManager({
       conversationId: targetConvId,
       role: displayRole,
       roleId: matchedRole?.id || '',
-      backend: 'deepseek-harness',
+      backend: effBackend,
       provider: effProvider,
       model: effModel,
       modelName: target.meta?.name || effModel,
@@ -1850,16 +2296,18 @@ export function createExtSubagentManager({
       let sawFinal = false;
       let finalizing = false;
       let toolCallCount = 0;
+      let killTimer = null;
       let finalExitTimer = null;
       let softTimer = null;
       let finTimer = null;
       let child = null;
       let finChild = null;
+      const recordedFiles = new Set();
 
       const finish = (status, errMsg = '') => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        if (killTimer) clearTimeout(killTimer);
         if (softTimer) clearTimeout(softTimer);
         if (finTimer) clearTimeout(finTimer);
         if (finalExitTimer) clearTimeout(finalExitTimer);
@@ -1870,9 +2318,10 @@ export function createExtSubagentManager({
         job.status = status;
         job.phase = status;
         job.endedAt = Date.now();
-        if (errMsg && !job.error) job.error = redactSecrets(errMsg, [savedKey]);
+        const secrets = allSecretsToRedact();
+        if (errMsg && !job.error) job.error = redactSecrets(errMsg, secrets);
         if (!job.finalText && accumulatedText) {
-          job.finalText = redactSecrets(accumulatedText, [savedKey]);
+          job.finalText = redactSecrets(accumulatedText, secrets);
         }
         if (status === 'error' && isRiskOrRateLimitError(job.error)) {
           const prev = circuitBreakers.get(effProvider);
@@ -1885,51 +2334,58 @@ export function createExtSubagentManager({
         } else if (status === 'completed') {
           circuitBreakers.delete(effProvider);
         }
+        const mergedFiles = new Set(recordedFiles);
         if (dirtyBefore) {
           const dirtyAfter = captureGitDirtyFiles(resolvedCwd);
           if (dirtyAfter) {
-            job.changedFiles = [...dirtyAfter].filter(f => !dirtyBefore.has(f)).slice(0, 80);
+            for (const f of dirtyAfter) {
+              if (!dirtyBefore.has(f)) mergedFiles.add(f);
+            }
           }
         }
+        job.changedFiles = [...mergedFiles].slice(0, 80);
         if (targetConvId) {
           try {
-            const curSt = readExtSubagentState(statePath);
-            const prev = curSt.conversations?.[targetConvId] || {};
             const promptTok = computePromptTokens(job.usage);
             const hitPct = computeCacheHitPct(job.usage);
             const countAsRealTask = !job.isPing && (status === 'completed' || job.usage.totalTokens > 0);
-            const nextSticky = { ...(prev.stickySessions || {}) };
-            // Preserve warm session on both completed AND timeout so caller can resume cached context immediately
-            if (!job.isPing && (status === 'completed' || status === 'timeout') && job.sessionId) {
-              const prevEntry = nextSticky[stickyKey];
-              const sameSid = prevEntry && prevEntry.sessionId === job.sessionId;
-              nextSticky[stickyKey] = {
-                sessionId: job.sessionId,
-                updatedAt: Date.now(),
-                totalTokens: job.usage.totalTokens || prevEntry?.totalTokens || 0,
-                turns: sameSid ? (Number(prevEntry.turns) || 1) + 1 : 1,
-                cwd: resolvedCwd || prev.cwd || '',
-                modelKey: makeModelKey(effProvider, effModel),
-                roleId: matchedRole?.id || '',
-                permissionMode: effPerm,
+            mutateExtSubagentState(curSt => {
+              const prev = curSt.conversations?.[targetConvId] || {};
+              const nextSticky = { ...(prev.stickySessions || {}) };
+              // Preserve warm session on both completed AND timeout so caller can resume cached context immediately
+              if (!job.isPing && (status === 'completed' || status === 'timeout') && job.sessionId) {
+                const prevEntry = nextSticky[stickyKey];
+                const sameSid = prevEntry && prevEntry.sessionId === job.sessionId;
+                nextSticky[stickyKey] = {
+                  sessionId: job.sessionId,
+                  updatedAt: Date.now(),
+                  totalTokens: job.usage.totalTokens || prevEntry?.totalTokens || 0,
+                  turns: sameSid ? (Number(prevEntry.turns) || 1) + 1 : 1,
+                  cwd: resolvedCwd || prev.cwd || '',
+                  modelKey: makeModelKey(effProvider, effModel),
+                  roleId: matchedRole?.id || '',
+                  permissionMode: effPerm,
+                };
+              }
+              return {
+                ...curSt,
+                conversations: {
+                  ...curSt.conversations,
+                  [targetConvId]: {
+                    ...prev,
+                    cwd: resolvedCwd || prev.cwd || '',
+                    lastSeenAt: Date.now(),
+                    lastSessionId: (!job.isPing && job.sessionId) ? job.sessionId : (prev.lastSessionId || ''),
+                    totalRuns: (Number(prev.totalRuns) || 0) + (countAsRealTask ? 1 : 0),
+                    totalTokens: (Number(prev.totalTokens) || 0) + (countAsRealTask ? (job.usage.totalTokens || 0) : 0),
+                    totalPromptTokens: (Number(prev.totalPromptTokens) || 0) + (countAsRealTask ? promptTok : 0),
+                    totalCacheReadTokens: (Number(prev.totalCacheReadTokens) || 0) + (countAsRealTask ? (job.usage.cacheReadTokens || 0) : 0),
+                    lastCacheHitPct: (countAsRealTask && promptTok > 0) ? hitPct : (Number(prev.lastCacheHitPct) || 0),
+                    stickySessions: nextSticky,
+                  },
+                },
               };
-            }
-            const nextConvs = {
-              ...curSt.conversations,
-              [targetConvId]: {
-                ...prev,
-                cwd: resolvedCwd || prev.cwd || '',
-                lastSeenAt: Date.now(),
-                lastSessionId: (!job.isPing && job.sessionId) ? job.sessionId : (prev.lastSessionId || ''),
-                totalRuns: (Number(prev.totalRuns) || 0) + (countAsRealTask ? 1 : 0),
-                totalTokens: (Number(prev.totalTokens) || 0) + (countAsRealTask ? (job.usage.totalTokens || 0) : 0),
-                totalPromptTokens: (Number(prev.totalPromptTokens) || 0) + (countAsRealTask ? promptTok : 0),
-                totalCacheReadTokens: (Number(prev.totalCacheReadTokens) || 0) + (countAsRealTask ? (job.usage.cacheReadTokens || 0) : 0),
-                lastCacheHitPct: (countAsRealTask && promptTok > 0) ? hitPct : (Number(prev.lastCacheHitPct) || 0),
-                stickySessions: nextSticky,
-              },
-            };
-            updateExtSubagentState({ conversations: nextConvs }, statePath);
+            }, statePath);
           } catch {}
         }
         persistHistory();
@@ -2078,6 +2534,233 @@ export function createExtSubagentManager({
         return true;
       };
 
+      // Branch A: Pure-Node OpenAI-Compatible API Agent Loop
+      if (effBackend === 'openai-api') {
+        const ac = new AbortController();
+        runningProcs.set(jobId, { abortController: ac, pid: 0, job });
+        emitChanged(true);
+
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒`);
+          ac.abort(new Error(`执行超时（>${Math.round(effTimeoutMs / 1000)}s）`));
+        }, effTimeoutMs + 2000);
+        killTimer.unref?.();
+
+        (async () => {
+          const apiKey = getApiConnectionKey(matchedApiConn.id, configDir);
+          const baseUrl = matchedApiConn.baseUrl;
+          const isOfficialOpenAi = /^https:\/\/api\.openai\.com(\/|$)/i.test(baseUrl);
+          const wireApi = matchedApiConn.wireApi === 'auto'
+            ? (isOfficialOpenAi ? 'responses' : 'chat')
+            : matchedApiConn.wireApi;
+          const reasoningEffort = matchedApiConn.reasoningEffort || '';
+          const result = await runOpenAiAgentLoop({
+            wireApi,
+            baseUrl,
+            apiKey,
+            model: effModel,
+            reasoningEffort,
+            prompt: composedPrompt,
+            cwd: resolvedCwd,
+            permissionMode: effPerm,
+            sessionId: effectiveSessionId,
+            isPing: effIsPing,
+            sessionStore: httpSessionStore,
+            autoFinalizePrompt: AUTO_FINALIZE_PROMPT,
+            maxSteps: timeoutPlan.maxExplorationSteps,
+            softTimeoutMs: timeoutPlan.softTimeoutMs,
+            totalTimeoutMs: effTimeoutMs,
+            proxyUrl: getProxyUrlSafe(),
+            signal: ac.signal,
+            httpRequestImpl,
+            onSession: sid => {
+              job.sessionId = sid;
+              activeSessionIds.add(sid);
+              job.phase = 'session_ready';
+              emitChanged(false);
+            },
+            onPhase: (ph, stp) => {
+              job.phase = ph;
+              if (Number.isInteger(stp)) job.step = stp;
+              emitChanged(false);
+            },
+            onEvent: (kind, title, detail) => {
+              pushJobEvent(job, kind, title, detail);
+              emitChanged(false);
+            },
+            onUsage: u => {
+              if (!u) return;
+              job.usage.inputTokens += Number(u.inputTokens) || 0;
+              job.usage.outputTokens += Number(u.outputTokens) || 0;
+              job.usage.cacheReadTokens += Number(u.cacheReadTokens) || 0;
+              job.usage.cacheWriteTokens += Number(u.cacheWriteTokens) || 0;
+              job.usage.totalTokens += Number(u.totalTokens) || 0;
+              emitChanged(false);
+            },
+            onChangedFile: rel => {
+              if (rel) recordedFiles.add(rel);
+            },
+          });
+          job.sessionId = result.sessionId || job.sessionId;
+          job.autoFinalized = Boolean(result.autoFinalized);
+          if (result.finalText) job.finalText = redactSecrets(result.finalText, allSecretsToRedact());
+          const cPct = computeCacheHitPct(job.usage);
+          pushJobEvent(job, 'status', '执行完成', `总计 ${job.usage.totalTokens} tok (输入缓存 ${cPct}% · ${job.usage.cacheReadTokens}/${computePromptTokens(job.usage)})`);
+          finish('completed');
+        })().catch(err => {
+          if (settled) return;
+          if (job.status === 'aborted') {
+            finish('aborted', job.error || '用户手动中止');
+          } else if (/超时/.test(err?.message || '')) {
+            finish('timeout', err.message);
+          } else {
+            const msg = err?.message || String(err);
+            pushJobEvent(job, 'error', '执行失败', msg);
+            finish('error', msg);
+          }
+        });
+        return;
+      }
+
+      // Branch B: Official OpenAI Codex CLI (`codex exec --json`)
+      if (effBackend === 'codex-cli') {
+        try {
+          child = spawn(spec.command, spec.args, {
+            cwd: resolvedCwd,
+            env: spec.env,
+            shell: spec.shell,
+            windowsHide: spec.windowsHide,
+            detached: process.platform !== 'win32',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        } catch (err) {
+          pushJobEvent(job, 'error', '启动失败', err.message);
+          finish('error', `无法启动 codex 进程：${err.message}`);
+          return;
+        }
+        job.pid = child.pid || 0;
+        runningProcs.set(jobId, { child, pid: child.pid || 0, job });
+        emitChanged(true);
+
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          const sidHint = job.sessionId ? `（已保留 Codex 会话 session_id=${job.sessionId}）` : '';
+          pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
+          killProcessTree(child.pid);
+          finish('timeout', `Codex CLI 子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s）${sidHint}`);
+        }, effTimeoutMs);
+        killTimer.unref?.();
+
+        const handleCodexLine = line => {
+          const ev = parseCodexJsonLine(line);
+          if (!ev) return;
+          if (ev.type === 'thread.started' && ev.thread_id) {
+            job.sessionId = String(ev.thread_id);
+            activeSessionIds.add(job.sessionId);
+            job.phase = 'session_ready';
+          } else if (ev.type === 'turn.started') {
+            job.step += 1;
+            job.phase = 'thinking';
+          } else if (ev.type === 'item.started' && ev.item) {
+            const it = ev.item;
+            if (it.type === 'command_execution') {
+              job.phase = 'tool:shell';
+              pushJobEvent(job, 'tool_call', '调用工具 shell', String(it.command || '').slice(0, 220));
+            } else if (it.type === 'mcp_tool_call') {
+              job.phase = `tool:${it.tool || 'mcp'}`;
+              pushJobEvent(job, 'tool_call', `调用工具 ${it.tool || 'mcp'}`, JSON.stringify(it.arguments || '').slice(0, 220));
+            }
+          } else if (ev.type === 'item.completed' && ev.item) {
+            const it = ev.item;
+            if (it.type === 'reasoning' && it.text) {
+              pushJobEvent(job, 'thinking', `思考中 (Step ${job.step || 1})`, it.text);
+            } else if (it.type === 'command_execution') {
+              const okStr = it.exit_code === 0 ? '完成' : `exit ${it.exit_code ?? '?'}`;
+              pushJobEvent(job, 'tool_result', `工具返回 (${okStr})`, String(it.aggregated_output || '').slice(0, 220));
+            } else if (it.type === 'file_change') {
+              const changes = Array.isArray(it.changes) ? it.changes : [];
+              for (const ch of changes) {
+                if (ch?.path) recordedFiles.add(String(ch.path));
+              }
+              pushJobEvent(job, 'tool_result', '文件已修改', changes.map(c => c.path).filter(Boolean).join(', '));
+            } else if (it.type === 'agent_message' && it.text) {
+              accumulatedText = String(it.text);
+              job.finalText = redactSecrets(accumulatedText, allSecretsToRedact());
+              job.phase = 'responding';
+              pushJobEvent(job, 'text', '生成回复', accumulatedText);
+            } else if (it.type === 'error' && it.message) {
+              job.error = redactSecrets(String(it.message), allSecretsToRedact());
+              pushJobEvent(job, 'error', 'Codex 报错', job.error);
+            }
+          } else if (ev.type === 'turn.completed') {
+            sawFinal = true;
+            if (ev.usage && typeof ev.usage === 'object') {
+              const cached = Number(ev.usage.cached_input_tokens) || 0;
+              const inRaw = Number(ev.usage.input_tokens) || 0;
+              const outTok = Number(ev.usage.output_tokens) || 0;
+              job.usage.inputTokens += Math.max(0, inRaw - cached);
+              job.usage.cacheReadTokens += cached;
+              job.usage.outputTokens += outTok;
+              job.usage.totalTokens += inRaw + outTok;
+            }
+          } else if (ev.type === 'turn.failed' || ev.type === 'error') {
+            const msg = ev.error?.message || ev.message || 'Codex 执行失败';
+            job.error = redactSecrets(String(msg), allSecretsToRedact());
+            pushJobEvent(job, 'error', 'Codex 失败', job.error);
+          }
+          emitChanged(false);
+        };
+
+        const codexStdoutDec = new StringDecoder('utf8');
+        child.stdout?.on('data', chunk => {
+          stdoutBuf += codexStdoutDec.write(chunk);
+          let idx;
+          while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+            const line = stdoutBuf.slice(0, idx);
+            stdoutBuf = stdoutBuf.slice(idx + 1);
+            handleCodexLine(line);
+          }
+        });
+        child.stderr?.on('data', chunk => {
+          const txt = chunk.toString('utf8');
+          stderrBuf = (stderrBuf + txt).slice(-4000);
+          const cleaned = redactSecrets(txt.trim(), allSecretsToRedact());
+          if (cleaned && /error|failed|unauthorized|401|403|429|limit|login/i.test(cleaned)) {
+            pushJobEvent(job, 'stderr', 'Codex 诊断', cleaned);
+            emitChanged(false);
+          }
+        });
+        child.on('error', err => {
+          pushJobEvent(job, 'error', 'Codex 进程异常', err.message);
+          finish('error', err.message);
+        });
+        child.on('close', code => {
+          stdoutBuf += codexStdoutDec.end();
+          if (stdoutBuf.trim()) handleCodexLine(stdoutBuf.trim());
+          if (settled) return;
+          if (job.status === 'aborted') {
+            finish('aborted', job.error || '用户手动中止');
+            return;
+          }
+          if ((code === 0 || sawFinal) && !job.error) {
+            const cPct = computeCacheHitPct(job.usage);
+            pushJobEvent(job, 'status', '执行完成', `总计 ${job.usage.totalTokens} tok (输入缓存 ${cPct}% · ${job.usage.cacheReadTokens}/${computePromptTokens(job.usage)})`);
+            finish('completed');
+          } else {
+            const fallbackErr = job.error || redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' | '), allSecretsToRedact()) || `Codex 异常退出 (exit ${code})`;
+            pushJobEvent(job, 'error', `失败 (exit ${code})`, fallbackErr);
+            finish('error', fallbackErr);
+          }
+        });
+        try {
+          child.stdin?.write(composedPrompt, 'utf8');
+          child.stdin?.end();
+        } catch {}
+        return;
+      }
+
+      // Branch C: DeepSeek Harness CLI (`dsh`)
       try {
         child = spawn(spec.command, spec.args, {
           cwd: resolvedCwd,
@@ -2107,7 +2790,7 @@ export function createExtSubagentManager({
         softTimer.unref?.();
       }
 
-      const killTimer = setTimeout(() => {
+      killTimer = setTimeout(() => {
         if (settled || finalizing) return;
         const sidHint = job.sessionId ? `（已保留热会话 session_id=${job.sessionId}，可直接续接追问汇总）` : '';
         pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
@@ -2193,9 +2876,10 @@ export function createExtSubagentManager({
         emitChanged(false);
       };
 
+      const dshStdoutDec = new StringDecoder('utf8');
       child.stdout?.on('data', chunk => {
         if (finalizing) return;
-        stdoutBuf += chunk.toString('utf8');
+        stdoutBuf += dshStdoutDec.write(chunk);
         let idx;
         while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
           const line = stdoutBuf.slice(0, idx);
@@ -2223,6 +2907,7 @@ export function createExtSubagentManager({
 
       child.on('close', code => {
         if (finalizing) return;
+        stdoutBuf += dshStdoutDec.end();
         if (stdoutBuf.trim()) handleLine(stdoutBuf.trim());
         if (settled || finalizing) return;
         if (job.status === 'aborted') {
@@ -2296,8 +2981,11 @@ export function createExtSubagentManager({
     }
     rec.job.status = 'aborted';
     rec.job.error = '用户已手动中止该外部子代理任务';
-    pushJobEvent(rec.job, 'error', '用户手动中止', '正在终止子进程树...');
-    killProcessTree(rec.pid);
+    pushJobEvent(rec.job, 'error', '用户手动中止', rec.abortController ? '正在中止网络请求与工具循环...' : '正在终止子进程树...');
+    if (rec.abortController) {
+      try { rec.abortController.abort(new Error('用户已手动中止该外部子代理任务')); } catch {}
+    }
+    if (rec.pid) killProcessTree(rec.pid);
     emitChanged(true);
     return { ok: true, stopped: true, job: formatJobSummary(rec.job) };
   };
@@ -2377,29 +3065,134 @@ export function createExtSubagentManager({
   };
 
   const resetStickySessions = (conversationId = '') => {
-    const state = readExtSubagentState(statePath);
-    const cid = String(conversationId || state.activeConversationId || '').trim();
-    const nextConvs = { ...(state.conversations || {}) };
-    if (cid && nextConvs[cid]) {
-      nextConvs[cid] = { ...nextConvs[cid], stickySessions: {}, lastSessionId: '' };
-    } else if (!cid) {
-      for (const k of Object.keys(nextConvs)) {
-        nextConvs[k] = { ...nextConvs[k], stickySessions: {}, lastSessionId: '' };
+    httpSessionStore.clear();
+    mutateExtSubagentState(cur => {
+      const cid = String(conversationId || cur.activeConversationId || '').trim();
+      const nextConvs = { ...(cur.conversations || {}) };
+      if (cid && nextConvs[cid]) {
+        nextConvs[cid] = { ...nextConvs[cid], stickySessions: {}, lastSessionId: '' };
+      } else if (!cid) {
+        for (const k of Object.keys(nextConvs)) {
+          nextConvs[k] = { ...nextConvs[k], stickySessions: {}, lastSessionId: '' };
+        }
       }
-    }
-    updateExtSubagentState({ conversations: nextConvs }, statePath);
+      return { ...cur, conversations: nextConvs };
+    }, statePath);
     emitChanged(true);
     return { ok: true };
   };
 
-  const getSnapshot = (conversationId = '', { forceDetect = false } = {}) => {
+  const upsertApiConnection = ({
+    id = '',
+    name = '',
+    baseUrl = '',
+    apiKey = undefined,
+    clearApiKey = false,
+    wireApi = 'auto',
+    reasoningEffort = '',
+    models = undefined,
+    enabled = true,
+  } = {}) => {
+    const normalizedUrl = normalizeOpenAiBaseUrl(baseUrl);
+    let slug = sanitizeConnSlug(id || name, '');
+    if (!slug) {
+      try {
+        const u = new URL(normalizedUrl);
+        slug = sanitizeConnSlug(u.hostname.replace(/^www\./, ''), '');
+      } catch {}
+    }
+    if (!slug) slug = `custom-${randomBytes(3).toString('hex')}`;
+    const curState = readExtSubagentState(statePath);
+    const existing = (curState.apiConnections || []).find(c => c.id === slug);
+    const nextModels = Array.isArray(models)
+      ? models
+      : (existing?.models || []);
+    const nextEntry = {
+      id: slug,
+      name: String(name || existing?.name || slug).trim().slice(0, 40) || slug,
+      baseUrl: normalizedUrl,
+      wireApi: ['auto', 'chat', 'responses'].includes(wireApi) ? wireApi : (existing?.wireApi || 'auto'),
+      reasoningEffort: ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(reasoningEffort)
+        ? reasoningEffort
+        : (existing?.reasoningEffort || ''),
+      models: nextModels,
+      enabled: enabled !== false,
+    };
+    const merged = sanitizeApiConnections([
+      ...(curState.apiConnections || []).filter(c => c.id !== slug),
+      nextEntry,
+    ]);
+    if (clearApiKey) {
+      saveApiConnectionKey(slug, '', configDir);
+    } else if (typeof apiKey === 'string' && apiKey.trim()) {
+      saveApiConnectionKey(slug, apiKey.trim(), configDir);
+    }
+    const nextState = mutateExtSubagentState(cur => ({ ...cur, apiConnections: merged }), statePath);
+    cachedCatalog = null;
+    emitChanged(true);
+    return { ok: true, id: slug, connections: nextState.apiConnections };
+  };
+
+  const deleteApiConnection = connId => {
+    const slug = sanitizeConnSlug(connId, '');
+    if (!slug) return { ok: false, error: '无效的连接 ID' };
+    deleteApiConnectionKey(slug, configDir);
+    const nextState = mutateExtSubagentState(cur => ({
+      ...cur,
+      apiConnections: (cur.apiConnections || []).filter(c => c.id !== slug),
+    }), statePath);
+    cachedCatalog = null;
+    emitChanged(true);
+    return { ok: true, id: slug, connections: nextState.apiConnections };
+  };
+
+  const discoverApiConnectionModels = async ({ connId = '', baseUrl = '', apiKey = '' } = {}) => {
+    const slug = sanitizeConnSlug(connId, '');
+    const curState = readExtSubagentState(statePath);
+    const existing = slug ? (curState.apiConnections || []).find(c => c.id === slug) : null;
+    const effUrl = String(baseUrl || existing?.baseUrl || '').trim();
+    if (!effUrl) throw new Error('请先填写有效的 API Base URL');
+    const effKey = String(apiKey || '').trim() || (slug ? getApiConnectionKey(slug, configDir) : '');
+    const models = await discoverOpenAiModels({
+      baseUrl: effUrl,
+      apiKey: effKey,
+      proxyUrl: getProxyUrlSafe(),
+      requestJsonImpl,
+    });
+    if (existing) {
+      const updated = (curState.apiConnections || []).map(c => c.id === slug ? { ...c, models } : c);
+      mutateExtSubagentState(cur => ({ ...cur, apiConnections: sanitizeApiConnections(updated) }), statePath);
+      cachedCatalog = null;
+      emitChanged(true);
+    }
+    return { ok: true, connId: slug, models, count: models.length };
+  };
+
+  const getSnapshot = (conversationId = '', { forceDetect = false, strictConversation = false } = {}) => {
     const state = readExtSubagentState(statePath);
-    const cid = String(conversationId || state.activeConversationId || '').trim();
-    const toggle = getConversationToggleState(state, cid);
+    const explicitCid = String(conversationId || '').trim();
+    const cid = strictConversation ? explicitCid : String(explicitCid || state.activeConversationId || '').trim();
+    const toggle = getConversationToggleState(state, cid, { strictConversation });
     const detected = detect({ force: forceDetect });
+    const codexDetected = detectCodex({ force: forceDetect });
     const catalog = getCatalog({ force: forceDetect });
     const effTarget = pickDefaultModelTarget(state, catalog);
+    const effBackend = resolveBackendForProvider(effTarget.provider, state.backend);
     const effAllowedKeys = getEffectiveAllowedModelKeys(state, catalog);
+    const apiConnectionsView = (state.apiConnections || []).map(c => {
+      const savedK = getApiConnectionKey(c.id, configDir);
+      let isLocal = false;
+      try { isLocal = isLocalOrPrivateHost(new URL(c.baseUrl).hostname); } catch {}
+      return {
+        ...c,
+        provider: `api-${c.id}`,
+        isLocal,
+        hasApiKey: Boolean(savedK),
+        apiKeyMasked: savedK ? maskSecret(savedK) : '',
+      };
+    });
+    const anyApiReady = apiConnectionsView.some(c => c.enabled !== false && (c.models || []).length > 0);
+    const anyBackendReady = Boolean(detected.installed || codexDetected.installed || anyApiReady);
     const convJobs = listJobs({ conversationId: cid, limit: 12 });
     const allJobs = listJobs({ conversationId: '', limit: 16 });
     const runningJobs = allJobs.filter(j => j.status === 'running');
@@ -2481,7 +3274,10 @@ export function createExtSubagentManager({
 
     return {
       ...toggle,
+      sessionOverrides: { ...(state.sessionOverrides || {}) },
+      pendingDraftOverride: getFreshDraftOverride(state),
       backend: state.backend,
+      effectiveBackend: effBackend,
       backends: EXT_SUBAGENT_BACKENDS,
       routingPolicies: MODEL_ROUTING_POLICIES,
       orchestrationModes: ORCHESTRATION_MODES,
@@ -2493,6 +3289,9 @@ export function createExtSubagentManager({
       effectiveAllowedModels: effAllowedKeys,
       rolePresets: state.rolePresets,
       dshCliPath: state.dshCliPath,
+      codexCliPath: state.codexCliPath,
+      apiConnections: apiConnectionsView,
+      apiPresets: OPENAI_API_PRESETS,
       dshAuthMode: state.dshAuthMode,
       dshProvider: effTarget.provider,
       dshModel: effTarget.model,
@@ -2531,6 +3330,8 @@ export function createExtSubagentManager({
         lastCacheHitPct: totLastHitPct,
       },
       detected,
+      codexDetected,
+      anyBackendReady,
       lastPing: lastPingResult,
       bridgeReady: Boolean(bridgeInfo?.port),
       runningCount: runningJobs.length,
@@ -2634,11 +3435,20 @@ export function createExtSubagentManager({
     updateState: patch => {
       const next = updateExtSubagentState(patch, statePath);
       if (patch && 'dshCliPath' in patch) cachedDetect = null;
+      if (patch && 'codexCliPath' in patch) cachedCodexDetect = null;
+      if (patch && ('backend' in patch || 'apiConnections' in patch)) {
+        cachedCatalog = null;
+      }
       emitChanged(true);
       return next;
     },
     setConversationOverride: (convId, mode) => {
       const next = setConversationOverride(convId, mode, statePath);
+      emitChanged(true);
+      return next;
+    },
+    setDraftOverride: mode => {
+      const next = setDraftOverride(mode, statePath);
       emitChanged(true);
       return next;
     },
@@ -2648,7 +3458,11 @@ export function createExtSubagentManager({
       emitChanged(true);
       return res;
     },
+    upsertApiConnection,
+    deleteApiConnection,
+    discoverApiConnectionModels,
     detect,
+    detectCodex,
     getCatalog,
     resetCircuitBreaker,
     resetStickySessions,
